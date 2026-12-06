@@ -57,7 +57,8 @@ typedef enum SageAssetType {
     SAGE_ASSET_SUBPACK = 6,
     SAGE_ASSET_AUDIO_BANK = 7,
     SAGE_ASSET_SCHEMA = 8,
-    SAGE_ASSET_TEXSTORE = 9
+    SAGE_ASSET_TEXSTORE = 9,
+    SAGE_ASSET_COLLIDER = 10
 } SageAssetType;
 
 const char* sage_asset_type_name(SageAssetType type);
@@ -395,6 +396,16 @@ typedef struct SageMeshAssetView {
     SageMesh2Lod lods[SAGE_ASSET_MAX_MESH_LODS];
 } SageMeshAssetView;
 
+typedef struct SageColliderAssetView {
+    uint32_t kind;            /* SagePhysBlobKind (Jolt mesh BVH or convex hull) */
+    uint32_t vertex_count;
+    uint32_t triangle_count;
+    float aabb_min[3];
+    float aabb_max[3];
+    const uint8_t* blob_bytes; /* Borrowed SAGEPHY1 blob ready for sage_phys_body_add_baked() */
+    size_t blob_size;
+} SageColliderAssetView;
+
 typedef struct SageAudioAssetView {
     uint32_t sample_rate_hz;
     uint32_t channels;
@@ -568,6 +579,9 @@ SageResult sage_asset_get_audio_bank(const SageAssetManager* manager,
 SageResult sage_asset_get_schema(const SageAssetManager* manager,
                                  SageAssetHandle handle,
                                  SageSchemaView* out_view);
+SageResult sage_asset_get_collider(const SageAssetManager* manager,
+                                   SageAssetHandle handle,
+                                   SageColliderAssetView* out_view);
 
 SageResult sage_asset_fill_gpu_shader_desc(const SageShaderAssetView* view,
                                            SageGpuInkFragmentFn optional_ink_fn,

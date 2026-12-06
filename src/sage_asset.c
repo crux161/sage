@@ -39,6 +39,7 @@ const char* sage_asset_type_name(SageAssetType type) {
         case SAGE_ASSET_AUDIO_BANK: return "audio_bank";
         case SAGE_ASSET_SCHEMA:     return "schema";
         case SAGE_ASSET_TEXSTORE:   return "texstore";
+        case SAGE_ASSET_COLLIDER:   return "collider";
         default:                    return "blob";
     }
 }
@@ -290,6 +291,47 @@ static SageResult read_v2_chunk_range(SageAssetManager* mgr,
     dst = (uint8_t*)sage_alloc(&mgr->allocator, expected_total);
     if (!dst) return SAGE_ERR_NOMEM;
 
+    /* Fast path: coalesce contiguous multi-chunk reads into a single VFS I/O call. */
+    uint8_t* span_buf = NULL;
+    uint64_t span_start = 0u;
+    size_t span_bytes = 0u;
+    if (chunk_count > 1u) {
+        const SagePack2Chunk* first = &mp->v2_chunks[first_chunk];
+        uint64_t min_off = first->file_offset;
+        uint64_t max_end = first->file_offset + (uint64_t)first->compressed_size;
+        int monotonic = 1;
+        for (i = 1u; i < chunk_count; ++i) {
+            const SagePack2Chunk* ch = &mp->v2_chunks[first_chunk + i];
+            uint64_t end = ch->file_offset + (uint64_t)ch->compressed_size;
+            if (ch->file_offset < min_off || end < ch->file_offset) {
+                monotonic = 0;
+                break;
+            }
+            if (end > max_end) max_end = end;
+        }
+        if (monotonic && max_end > min_off &&
+            (mp->slice_size == 0u || max_end <= mp->slice_size)) {
+            uint64_t span64 = max_end - min_off;
+            uint64_t cap64 = (uint64_t)expected_total + (uint64_t)chunk_count * 4096u + 4096u;
+            if (span64 <= cap64) {
+                span_buf = (uint8_t*)sage_alloc(&mgr->allocator, (size_t)span64);
+                if (span_buf) {
+                    size_t got = 0u;
+                    if (sage_vfs_read_range(mp->vfs, mp->pack_path,
+                                            (size_t)(mp->slice_offset + min_off),
+                                            span_buf, (size_t)span64, &got) == SAGE_OK &&
+                        got == (size_t)span64) {
+                        span_start = min_off;
+                        span_bytes = (size_t)span64;
+                    } else {
+                        sage_free(&mgr->allocator, span_buf);
+                        span_buf = NULL;
+                    }
+                }
+            }
+        }
+    }
+
     for (i = 0u; i < chunk_count; ++i) {
         const SagePack2Chunk* ch = &mp->v2_chunks[first_chunk + i];
         uint64_t abs_off = mp->slice_offset + ch->file_offset;
@@ -305,7 +347,31 @@ static SageResult read_v2_chunk_range(SageAssetManager* mgr,
             break;
         }
 
-        if (ch->codec == SAGE_PACK_COMP_NONE) {
+        if (span_buf &&
+            ch->file_offset >= span_start &&
+            (ch->file_offset - span_start) + (uint64_t)ch->compressed_size <= (uint64_t)span_bytes) {
+            const uint8_t* src = span_buf + (size_t)(ch->file_offset - span_start);
+            if (ch->codec == SAGE_PACK_COMP_NONE) {
+                if (ch->compressed_size != ch->uncompressed_size) {
+                    res = SAGE_ERR_ARGUMENT;
+                    break;
+                }
+                memcpy(dst + cursor, src, ch->uncompressed_size);
+            } else {
+                size_t dec = 0u;
+                if (ch->codec == SAGE_PACK_COMP_LZ4) {
+                    dec = sage_lz4_decompress(src, ch->compressed_size,
+                                              dst + cursor, ch->uncompressed_size);
+                } else if (ch->codec == SAGE_PACK_COMP_ZSTD) {
+                    dec = sage_zstd_decompress(src, ch->compressed_size,
+                                               dst + cursor, ch->uncompressed_size);
+                }
+                if (dec != ch->uncompressed_size) {
+                    res = SAGE_ERR_ARGUMENT;
+                    break;
+                }
+            }
+        } else if (ch->codec == SAGE_PACK_COMP_NONE) {
             if (ch->compressed_size != ch->uncompressed_size) {
                 res = SAGE_ERR_ARGUMENT;
                 break;
@@ -350,6 +416,8 @@ static SageResult read_v2_chunk_range(SageAssetManager* mgr,
         }
         cursor += ch->uncompressed_size;
     }
+
+    sage_free(&mgr->allocator, span_buf);
 
     if (res != SAGE_OK || cursor != expected_total) {
         sage_free(&mgr->allocator, dst);
@@ -1695,5 +1763,36 @@ SageResult sage_schema_read_str(const SageSchemaView* schema,
     memcpy(&off, p, sizeof(uint32_t));
     if (off >= schema->string_table_size) return SAGE_ERR_ARGUMENT;
     *out_str = schema->string_table + off;
+    return SAGE_OK;
+}
+
+SageResult sage_asset_get_collider(const SageAssetManager* mgr,
+                                   SageAssetHandle h,
+                                   SageColliderAssetView* out_view) {
+    AssetSlot* s = lookup_slot(mgr, h);
+    SagePhysBlobHeader hdr;
+    if (!s || s->state != SAGE_ASSET_STATE_READY ||
+        s->type != SAGE_ASSET_COLLIDER || !out_view) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    if (!s->data || s->data_size <= sizeof(hdr)) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    memcpy(&hdr, s->data, sizeof(hdr));
+    if (memcmp(hdr.magic, SAGE_PHYS_BLOB_MAGIC, 8u) != 0 ||
+        hdr.version != SAGE_PHYS_BLOB_VERSION ||
+        hdr.payload_bytes == 0u ||
+        sizeof(hdr) + (size_t)hdr.payload_bytes != s->data_size) {
+        return SAGE_ERR_ARGUMENT;
+    }
+
+    memset(out_view, 0, sizeof(*out_view));
+    out_view->kind = hdr.kind;
+    out_view->vertex_count = hdr.vertex_count;
+    out_view->triangle_count = hdr.triangle_count;
+    memcpy(out_view->aabb_min, hdr.aabb_min, sizeof(hdr.aabb_min));
+    memcpy(out_view->aabb_max, hdr.aabb_max, sizeof(hdr.aabb_max));
+    out_view->blob_bytes = s->data;
+    out_view->blob_size = s->data_size;
     return SAGE_OK;
 }

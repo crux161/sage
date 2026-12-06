@@ -1313,6 +1313,40 @@ extern "C" int32_t sage_phys_overlap_aabb(const SagePhysicsWorld* physics,
     return cb.count;
 }
 
+extern "C" SageResult sage_phys_bake_triangle_mesh(const float* positions_xyz,
+                                                   uint32_t vertex_count,
+                                                   const uint32_t* indices,
+                                                   uint32_t index_count,
+                                                   uint8_t** out_blob,
+                                                   size_t* out_size) {
+    (void)positions_xyz; (void)vertex_count; (void)indices; (void)index_count;
+    if (out_blob) *out_blob = nullptr;
+    if (out_size) *out_size = 0u;
+    return SAGE_ERR_PHYSICS;
+}
+
+extern "C" SageResult sage_phys_bake_convex_hull(const float* points_xyz,
+                                                 uint32_t point_count,
+                                                 uint8_t** out_blob,
+                                                 size_t* out_size) {
+    (void)points_xyz; (void)point_count;
+    if (out_blob) *out_blob = nullptr;
+    if (out_size) *out_size = 0u;
+    return SAGE_ERR_PHYSICS;
+}
+
+extern "C" void sage_phys_blob_free(void* blob) {
+    std::free(blob);
+}
+
+extern "C" SageResult sage_phys_body_add_baked(SagePhysicsWorld* physics,
+                                               SageEntity entity,
+                                               const void* blob,
+                                               size_t blob_size) {
+    (void)physics; (void)entity; (void)blob; (void)blob_size;
+    return SAGE_ERR_PHYSICS;
+}
+
 extern "C" SageResult sage_phys_last_error(const SagePhysicsWorld* physics) {
     return physics ? physics->last_error : SAGE_ERR_ARGUMENT;
 }

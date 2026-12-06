@@ -12,6 +12,7 @@
 #ifndef SAGE_PHYS_H
 #define SAGE_PHYS_H
 
+#include <stddef.h>
 #include "sage_ecs.h"
 
 #ifdef __cplusplus
@@ -131,6 +132,50 @@ SageResult sage_phys_body_add_heightfield(SagePhysicsWorld* physics,
                                           uint32_t grid_size,
                                           float cell_size_m,
                                           float height_scale);
+
+/* =========================================================================
+ * Pre-baked Binary Collider Blobs (SAGEPHY1 — zero-build runtime restore)
+ * =========================================================================*/
+#define SAGE_PHYS_BLOB_MAGIC   "SAGEPHY1"
+#define SAGE_PHYS_BLOB_VERSION 1u
+
+typedef enum SagePhysBlobKind {
+    SAGE_PHYS_BLOB_JOLT_MESH        = 1u,
+    SAGE_PHYS_BLOB_JOLT_CONVEX_HULL = 2u
+} SagePhysBlobKind;
+
+typedef struct SagePhysBlobHeader {
+    char     magic[8];       /* "SAGEPHY1" */
+    uint32_t version;        /* SAGE_PHYS_BLOB_VERSION (1) */
+    uint32_t kind;           /* SagePhysBlobKind */
+    uint32_t vertex_count;
+    uint32_t triangle_count;
+    float    aabb_min[3];
+    float    aabb_max[3];
+    uint32_t payload_bytes;
+    uint32_t payload_crc32;
+} SagePhysBlobHeader;
+
+/* Offline/runtime pre-baking: builds Jolt BVH or convex hull and serializes
+ * into a self-contained SAGEPHY1 blob. Free with sage_phys_blob_free(). */
+SageResult sage_phys_bake_triangle_mesh(const float* positions_xyz,
+                                        uint32_t vertex_count,
+                                        const uint32_t* indices,
+                                        uint32_t index_count,
+                                        uint8_t** out_blob,
+                                        size_t* out_size);
+SageResult sage_phys_bake_convex_hull(const float* points_xyz,
+                                      uint32_t point_count,
+                                      uint8_t** out_blob,
+                                      size_t* out_size);
+void sage_phys_blob_free(void* blob);
+
+/* Zero-build runtime restore from a SAGEPHY1 blob (e.g. mmap/SAGEPAK2). */
+SageResult sage_phys_body_add_baked(SagePhysicsWorld* physics,
+                                    SageEntity entity,
+                                    const void* blob,
+                                    size_t blob_size);
+
 SageResult sage_phys_body_remove(SagePhysicsWorld* physics, SageEntity entity);
 
 SageResult sage_phys_body_set_velocity(SagePhysicsWorld* physics,

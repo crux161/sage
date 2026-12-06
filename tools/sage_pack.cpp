@@ -17,6 +17,7 @@
  *     cold debug string trailer) and audits VRAM mip budgets (--budget).
  */
 #include "sage/sage_asset.h"
+#include "sage/sage_bistro_format.h"
 #include "sage/sage_ecs.h"
 #include "sage/sage_phys.h"
 
@@ -548,6 +549,243 @@ static bool pack_mesh_v2(const std::string& gltf_path,
 }
 
 /* =========================================================================
+ * 3b. Offline Jolt Physics Collider Baker (SAGEPHY1 -> SAGEPAK2)
+ * =========================================================================*/
+static bool collider_name_contains_ci(const char* hay, const char* needle) {
+    size_t nlen = std::strlen(needle);
+    if (nlen == 0u) return true;
+    for (size_t i = 0u; hay[i] != '\0'; ++i) {
+        size_t j = 0u;
+        while (j < nlen && hay[i + j] != '\0') {
+            char a = hay[i + j];
+            char b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            ++j;
+        }
+        if (j == nlen) return true;
+    }
+    return false;
+}
+
+static bool is_non_solid_bistro_mesh(const char* name) {
+    return collider_name_contains_ci(name, "foliage") ||
+           collider_name_contains_ci(name, "leaves") ||
+           collider_name_contains_ci(name, "flower") ||
+           collider_name_contains_ci(name, "ivy") ||
+           collider_name_contains_ci(name, "stringlight") ||
+           collider_name_contains_ci(name, "emissive") ||
+           collider_name_contains_ci(name, "bulb") ||
+           collider_name_contains_ci(name, "chains") ||
+           collider_name_contains_ci(name, "curtain") ||
+           collider_name_contains_ci(name, "cutlery") ||
+           collider_name_contains_ci(name, "ashtray");
+}
+
+static bool load_gltf_collider_geom(const std::string& gltf_path,
+                                    std::vector<float>& out_xyz,
+                                    std::vector<uint32_t>& out_indices) {
+    cgltf_options opts = {};
+    cgltf_data* data = nullptr;
+    if (cgltf_parse_file(&opts, gltf_path.c_str(), &data) != cgltf_result_success) {
+        std::fprintf(stderr, "sage_pack: failed to parse glTF '%s' for collider\n", gltf_path.c_str());
+        return false;
+    }
+    if (cgltf_load_buffers(&opts, data, gltf_path.c_str()) != cgltf_result_success) {
+        cgltf_free(data);
+        return false;
+    }
+
+    out_xyz.clear();
+    out_indices.clear();
+    for (cgltf_size m = 0; m < data->meshes_count; ++m) {
+        const cgltf_mesh& mesh = data->meshes[m];
+        for (cgltf_size p = 0; p < mesh.primitives_count; ++p) {
+            const cgltf_primitive& prim = mesh.primitives[p];
+            if (prim.type != cgltf_primitive_type_triangles) continue;
+            const cgltf_accessor* pos_acc = nullptr;
+            for (cgltf_size a = 0; a < prim.attributes_count; ++a) {
+                if (prim.attributes[a].type == cgltf_attribute_type_position) {
+                    pos_acc = prim.attributes[a].data;
+                    break;
+                }
+            }
+            if (!pos_acc) continue;
+            uint32_t base_v = (uint32_t)(out_xyz.size() / 3u);
+            for (cgltf_size i = 0; i < pos_acc->count; ++i) {
+                float pos[3] = { 0.0f, 0.0f, 0.0f };
+                cgltf_accessor_read_float(pos_acc, i, pos, 3);
+                out_xyz.push_back(pos[0]);
+                out_xyz.push_back(pos[1]);
+                out_xyz.push_back(pos[2]);
+            }
+            if (prim.indices) {
+                for (cgltf_size i = 0; i + 2 < prim.indices->count; i += 3) {
+                    uint32_t i0 = (uint32_t)cgltf_accessor_read_index(prim.indices, i + 0);
+                    uint32_t i1 = (uint32_t)cgltf_accessor_read_index(prim.indices, i + 1);
+                    uint32_t i2 = (uint32_t)cgltf_accessor_read_index(prim.indices, i + 2);
+                    if (i0 == i1 || i1 == i2 || i2 == i0) continue;
+                    out_indices.push_back(base_v + i0);
+                    out_indices.push_back(base_v + i1);
+                    out_indices.push_back(base_v + i2);
+                }
+            } else {
+                for (cgltf_size i = 0; i + 2 < pos_acc->count; i += 3) {
+                    out_indices.push_back(base_v + (uint32_t)i + 0u);
+                    out_indices.push_back(base_v + (uint32_t)i + 1u);
+                    out_indices.push_back(base_v + (uint32_t)i + 2u);
+                }
+            }
+        }
+    }
+    cgltf_free(data);
+    return !out_xyz.empty() && out_indices.size() >= 3u;
+}
+
+static bool load_sagebistro_collider_geom(const std::string& bistro_path,
+                                          std::vector<float>& out_xyz,
+                                          std::vector<uint32_t>& out_indices) {
+    std::vector<uint8_t> file;
+    if (!read_file_bytes(bistro_path, file) || file.size() < sizeof(SageBistroHeader)) {
+        std::fprintf(stderr, "sage_pack: failed to read '%s'\n", bistro_path.c_str());
+        return false;
+    }
+    SageBistroHeader hdr = {};
+    std::memcpy(&hdr, file.data(), sizeof(hdr));
+    if (std::memcmp(hdr.magic, SAGE_BISTRO_MAGIC, 8u) != 0 || hdr.version != SAGE_BISTRO_VERSION) {
+        std::fprintf(stderr, "sage_pack: unsupported SAGEBST1 version in '%s'\n", bistro_path.c_str());
+        return false;
+    }
+    size_t tex_off = sizeof(SageBistroHeader);
+    size_t mesh_off = tex_off + (size_t)hdr.texture_count * sizeof(SageBistroTextureEntry);
+    size_t table_end = mesh_off + (size_t)hdr.mesh_count * sizeof(SageBistroMeshEntry);
+    if (table_end > file.size()) return false;
+
+    const SageBistroMeshEntry* meshes =
+        reinterpret_cast<const SageBistroMeshEntry*>(file.data() + mesh_off);
+
+    out_xyz.clear();
+    out_indices.clear();
+    std::vector<uint8_t> vb_buf;
+    std::vector<uint8_t> ib_buf;
+    uint32_t included_meshes = 0u;
+
+    for (uint32_t i = 0u; i < hdr.mesh_count; ++i) {
+        const SageBistroMeshEntry& me = meshes[i];
+        if (me.vertex_count < 3u || me.index_count < 3u) continue;
+        if (me.aabb_min[1] >= 5.5f || is_non_solid_bistro_mesh(me.name)) continue;
+        if (me.vb_offset + me.vb_compressed_size > file.size() ||
+            me.ib_offset + me.ib_compressed_size > file.size()) continue;
+
+        vb_buf.resize(me.vb_uncompressed_size);
+        ib_buf.resize(me.ib_uncompressed_size);
+        int got_vb = LZ4_decompress_safe((const char*)(file.data() + me.vb_offset),
+                                         (char*)vb_buf.data(),
+                                         (int)me.vb_compressed_size,
+                                         (int)me.vb_uncompressed_size);
+        int got_ib = LZ4_decompress_safe((const char*)(file.data() + me.ib_offset),
+                                         (char*)ib_buf.data(),
+                                         (int)me.ib_compressed_size,
+                                         (int)me.ib_uncompressed_size);
+        if (got_vb != (int)me.vb_uncompressed_size || got_ib != (int)me.ib_uncompressed_size) {
+            continue;
+        }
+        const SageMeshVertex* verts = reinterpret_cast<const SageMeshVertex*>(vb_buf.data());
+        const uint32_t* indices = reinterpret_cast<const uint32_t*>(ib_buf.data());
+
+        uint32_t base_v = (uint32_t)(out_xyz.size() / 3u);
+        out_xyz.reserve(out_xyz.size() + (size_t)me.vertex_count * 3u);
+        for (uint32_t v = 0u; v < me.vertex_count; ++v) {
+            out_xyz.push_back(verts[v].position[0]);
+            out_xyz.push_back(verts[v].position[1]);
+            out_xyz.push_back(verts[v].position[2]);
+        }
+        out_indices.reserve(out_indices.size() + me.index_count);
+        for (uint32_t k = 0u; k + 2u < me.index_count; k += 3u) {
+            uint32_t i0 = indices[k + 0u];
+            uint32_t i1 = indices[k + 1u];
+            uint32_t i2 = indices[k + 2u];
+            if (i0 >= me.vertex_count || i1 >= me.vertex_count || i2 >= me.vertex_count) continue;
+            if (i0 == i1 || i1 == i2 || i2 == i0) continue;
+            out_indices.push_back(base_v + i0);
+            out_indices.push_back(base_v + i1);
+            out_indices.push_back(base_v + i2);
+        }
+        included_meshes++;
+    }
+
+    std::printf("sage_pack [collider]: merged %u/%u solid meshes from '%s' (%zu verts, %zu tris)\n",
+                included_meshes, hdr.mesh_count, bistro_path.c_str(),
+                out_xyz.size() / 3u, out_indices.size() / 3u);
+    return !out_xyz.empty() && out_indices.size() >= 3u;
+}
+
+static bool load_collider_input(const std::string& input_path,
+                                std::vector<float>& out_xyz,
+                                std::vector<uint32_t>& out_indices) {
+    bool is_bistro = false;
+    FILE* f = std::fopen(input_path.c_str(), "rb");
+    if (f) {
+        char magic[8] = {};
+        if (std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, SAGE_BISTRO_MAGIC, 8) == 0) {
+            is_bistro = true;
+        }
+        std::fclose(f);
+    }
+    if (is_bistro) {
+        return load_sagebistro_collider_geom(input_path, out_xyz, out_indices);
+    }
+    return load_gltf_collider_geom(input_path, out_xyz, out_indices);
+}
+
+static bool pack_collider_mesh(const std::string& input_path, std::vector<uint8_t>& out_virt) {
+    std::vector<float> xyz;
+    std::vector<uint32_t> indices;
+    if (!load_collider_input(input_path, xyz, indices)) return false;
+
+    uint8_t* blob = nullptr;
+    size_t blob_size = 0u;
+    SageResult res = sage_phys_bake_triangle_mesh(
+        xyz.data(), (uint32_t)(xyz.size() / 3u),
+        indices.data(), (uint32_t)indices.size(),
+        &blob, &blob_size);
+    if (res != SAGE_OK || !blob || blob_size == 0u) {
+        std::fprintf(stderr, "sage_pack: sage_phys_bake_triangle_mesh failed (%d) for '%s'\n",
+                     (int)res, input_path.c_str());
+        sage_phys_blob_free(blob);
+        return false;
+    }
+    out_virt.assign(blob, blob + blob_size);
+    sage_phys_blob_free(blob);
+    std::printf("sage_pack [SAGEPHY1 mesh]: baked '%s' -> %zu B Jolt BVH (%zu verts, %zu tris)\n",
+                input_path.c_str(), blob_size, xyz.size() / 3u, indices.size() / 3u);
+    return true;
+}
+
+static bool pack_collider_hull(const std::string& input_path, std::vector<uint8_t>& out_virt) {
+    std::vector<float> xyz;
+    std::vector<uint32_t> indices;
+    if (!load_collider_input(input_path, xyz, indices)) return false;
+
+    uint8_t* blob = nullptr;
+    size_t blob_size = 0u;
+    SageResult res = sage_phys_bake_convex_hull(
+        xyz.data(), (uint32_t)(xyz.size() / 3u), &blob, &blob_size);
+    if (res != SAGE_OK || !blob || blob_size == 0u) {
+        std::fprintf(stderr, "sage_pack: sage_phys_bake_convex_hull failed (%d) for '%s'\n",
+                     (int)res, input_path.c_str());
+        sage_phys_blob_free(blob);
+        return false;
+    }
+    out_virt.assign(blob, blob + blob_size);
+    sage_phys_blob_free(blob);
+    std::printf("sage_pack [SAGEPHY1 hull]: baked '%s' -> %zu B Jolt ConvexHull (%zu pts)\n",
+                input_path.c_str(), blob_size, xyz.size() / 3u);
+    return true;
+}
+
+/* =========================================================================
  * 4. Multi-stream QOA Audio Bank compiler (SAGEAUD1)
  * =========================================================================*/
 static bool pack_audio_bank(const std::vector<std::pair<std::string, std::string>>& items,
@@ -1063,6 +1301,22 @@ int main(int argc, char** argv) {
             a.preferred_codec = SAGE_PACK_COMP_LZ4;
             if (!pack_mesh_v2(gltf, a.virt, a.phys)) return 1;
             items.push_back(std::move(a));
+        } else if (std::strcmp(argv[i], "--collider-mesh") == 0 && i + 2 < argc) {
+            PendingAsset a = {};
+            a.vpath = normalize_vpath(argv[++i]);
+            std::string src = argv[++i];
+            a.type = SAGE_ASSET_COLLIDER;
+            a.preferred_codec = SAGE_PACK_COMP_LZ4;
+            if (!pack_collider_mesh(src, a.virt)) return 1;
+            items.push_back(std::move(a));
+        } else if (std::strcmp(argv[i], "--collider-hull") == 0 && i + 2 < argc) {
+            PendingAsset a = {};
+            a.vpath = normalize_vpath(argv[++i]);
+            std::string src = argv[++i];
+            a.type = SAGE_ASSET_COLLIDER;
+            a.preferred_codec = SAGE_PACK_COMP_LZ4;
+            if (!pack_collider_hull(src, a.virt)) return 1;
+            items.push_back(std::move(a));
         } else if (std::strcmp(argv[i], "--audio-bank") == 0 && i + 2 < argc) {
             PendingAsset a = {};
             a.vpath = normalize_vpath(argv[++i]);
@@ -1119,7 +1373,7 @@ int main(int argc, char** argv) {
     }
 
     if (output_path.empty() || items.empty()) {
-        std::fprintf(stderr, "Usage: sage_pack --output <out.sagepack> [--shader|--texture|--mesh|--audio-bank|--schema|--blob|--pong-scene|--subpack|--patch-base|--budget]\n");
+        std::fprintf(stderr, "Usage: sage_pack --output <out.sagepack> [--shader|--texture|--mesh|--collider-mesh|--collider-hull|--audio-bank|--schema|--blob|--pong-scene|--subpack|--patch-base|--budget]\n");
         return 1;
     }
 

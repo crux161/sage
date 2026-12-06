@@ -59,6 +59,8 @@ struct BistroMeshRuntime {
 struct BistroState {
     const char* pack_dir;
     const char* scene_file;
+    const char* phys_pack_file;
+    const char* phys_asset_path;
     int bench_mode;
     int32_t shadows_enabled;
 
@@ -86,6 +88,8 @@ struct BistroState {
     BistroMeshRuntime* meshes;
     uint32_t mesh_count;
     uint32_t collider_mesh_count;
+    uint32_t collider_tri_count;
+    int phys_prebaked;
     double load_ms;
     double phys_ms;
 
@@ -358,10 +362,44 @@ static SageResult load_bistro_scene(BistroState* st, SageApp* app, SageVfs* vfs)
         sage_free(NULL, scratch);
     }
 
-    /* Upload all LZ4-compressed material mesh buckets & register street-level Jolt static colliders */
+    /* Upload all LZ4-compressed material mesh buckets & load pre-baked Jolt BVH collider */
     SageWorld* world = sage_app_world(app);
     SagePhysicsWorld* phys = sage_app_physics(app);
     uint64_t phys_ns = 0u;
+
+    /* Fast path: mount offline-baked SAGEPHY1 BVH from SAGEPAK2 (zero runtime BVH build) */
+    if (phys && world && st->assets && st->phys_pack_file && st->phys_asset_path) {
+        uint64_t pt0 = sage_platform_time_ns(st->platform);
+        if (sage_asset_mount_pack(st->assets, vfs, st->phys_pack_file) == SAGE_OK) {
+            SageAssetHandle h_col = SAGE_ASSET_INVALID_HANDLE;
+            SageColliderAssetView col_view = {};
+            if (sage_asset_load(st->assets, st->phys_asset_path, SAGE_ASSET_COLLIDER, &h_col) == SAGE_OK &&
+                sage_asset_get_collider(st->assets, h_col, &col_view) == SAGE_OK) {
+                SageEntity e = sage_ecs_entity_create(world);
+                if (e != 0u) {
+                    SageTransform tf;
+                    sage_transform_identity(&tf);
+                    SagePhysicsBody pb = {};
+                    pb.shape = SAGE_PHYSICS_SHAPE_MESH;
+                    pb.flags = SAGE_PHYSICS_BODY_STATIC;
+                    pb.mass_kg = 0.0f;
+                    pb.friction = 0.75f;
+                    pb.restitution = 0.05f;
+                    sage_ecs_transform_set(world, e, &tf);
+                    sage_ecs_physics_body_set(world, e, &pb);
+                    if (sage_phys_body_add_baked(phys, e, col_view.blob_bytes, col_view.blob_size) == SAGE_OK) {
+                        st->phys_prebaked = 1;
+                        st->collider_mesh_count = 1u;
+                        st->collider_tri_count = col_view.triangle_count;
+                    }
+                }
+                (void)sage_asset_release(st->assets, h_col);
+            }
+        }
+        if (st->phys_prebaked) {
+            phys_ns += sage_platform_time_ns(st->platform) - pt0;
+        }
+    }
 
     st->mesh_count = st->header.mesh_count;
     if (st->mesh_count > 0u) {
@@ -436,8 +474,8 @@ static SageResult load_bistro_scene(BistroState* st, SageApp* app, SageVfs* vfs)
             rt.cast_shadow = me.cast_shadow;
             rt.tri_count = me.index_count / 3u;
 
-            /* Build Jolt static triangle-mesh colliders for reachable street/building/prop meshes */
-            if (phys && world && !st->bench_mode &&
+            /* Fallback only if offline-baked SAGEPAK2 collider pack is absent */
+            if (phys && world && !st->phys_prebaked && !st->bench_mode &&
                 me.aabb_min[1] < 5.5f && me.index_count >= 3u &&
                 !is_non_solid_collider_mesh(me.name) &&
                 st->collider_mesh_count < 160u) {
@@ -468,6 +506,7 @@ static SageResult load_bistro_scene(BistroState* st, SageApp* app, SageVfs* vfs)
                         if (sage_phys_body_add_triangle_mesh(phys, e, col_xyz, me.vertex_count,
                                                              indices, me.index_count) == SAGE_OK) {
                             st->collider_mesh_count++;
+                            st->collider_tri_count += me.index_count / 3u;
                         }
                     }
                 }
@@ -483,10 +522,17 @@ static SageResult load_bistro_scene(BistroState* st, SageApp* app, SageVfs* vfs)
     uint64_t t1 = sage_platform_time_ns(st->platform);
     st->load_ms = (double)(t1 - t0) * 1e-6;
     st->phys_ms = (double)phys_ns * 1e-6;
-    std::printf("Loaded %s in %.1f ms (%u meshes, %u PBR+normal textures, %u tris, %u streetlamps, %u Jolt colliders in %.1f ms)\n",
-                st->scene_file, st->load_ms, st->mesh_count, st->texture_count,
-                st->header.total_triangles, st->header.light_count,
-                st->collider_mesh_count, st->phys_ms);
+    if (st->phys_prebaked) {
+        std::printf("Loaded %s in %.1f ms (%u meshes, %u PBR+normal textures, %u tris, %u streetlamps, pre-baked Jolt BVH %u tris in %.1f ms)\n",
+                    st->scene_file, st->load_ms, st->mesh_count, st->texture_count,
+                    st->header.total_triangles, st->header.light_count,
+                    st->collider_tri_count, st->phys_ms);
+    } else {
+        std::printf("Loaded %s in %.1f ms (%u meshes, %u PBR+normal textures, %u tris, %u streetlamps, runtime Jolt colliders: %u meshes in %.1f ms)\n",
+                    st->scene_file, st->load_ms, st->mesh_count, st->texture_count,
+                    st->header.total_triangles, st->header.light_count,
+                    st->collider_mesh_count, st->phys_ms);
+    }
     return SAGE_OK;
 }
 
@@ -977,8 +1023,9 @@ extern "C" void bistro_shutdown(SageApp* app, void* ud) {
         std::printf("  Backend:        %s (%s)\n",
                     gpu ? sage_gpu_backend_name(gi.backend) : "Ink",
                     gpu ? gi.device_name : "CPU Software");
-        std::printf("  Load Time:      %.1f ms (Jolt colliders: %u meshes in %.1f ms)\n",
-                    st->load_ms, st->collider_mesh_count, st->phys_ms);
+        std::printf("  Load Time:      %.1f ms (%s Jolt BVH: %u tris in %.1f ms)\n",
+                    st->load_ms, st->phys_prebaked ? "pre-baked SAGEPAK2" : "runtime",
+                    st->collider_tri_count, st->phys_ms);
         std::printf("  Frames:         %llu | Avg FPS: %.2f\n",
                     (unsigned long long)st->frames_rendered, avg_fps);
         std::printf("  Frame Time:     avg=%.2f ms | p50=%.2f ms | p95=%.2f ms | p99=%.2f ms\n",
@@ -1014,6 +1061,8 @@ int main(int argc, char** argv) {
     const char* pack_dir = ".";
 #endif
     const char* scene_file = "bistro_exterior.sagebistro";
+    const char* phys_pack_file = "bistro_exterior_phys.sagepack";
+    const char* phys_asset_path = "colliders/bistro_exterior";
     int32_t shadows_enabled = 1;
     int vsync_explicit = 0;
 
@@ -1034,8 +1083,12 @@ int main(int argc, char** argv) {
             vsync_explicit = 1;
         } else if (std::strcmp(argv[i], "--interior") == 0) {
             scene_file = "bistro_interior.sagebistro";
+            phys_pack_file = "bistro_interior_phys.sagepack";
+            phys_asset_path = "colliders/bistro_interior";
         } else if (std::strncmp(argv[i], "--scene=", 8) == 0) {
             scene_file = argv[i] + 8;
+        } else if (std::strncmp(argv[i], "--phys-pack=", 12) == 0) {
+            phys_pack_file = argv[i] + 12;
         } else if (std::strncmp(argv[i], "--pack-dir=", 11) == 0) {
             pack_dir = argv[i] + 11;
         } else if (std::strncmp(argv[i], "--width=", 8) == 0) {
@@ -1113,6 +1166,8 @@ int main(int argc, char** argv) {
     BistroState state = {};
     state.pack_dir = pack_dir;
     state.scene_file = scene_file;
+    state.phys_pack_file = phys_pack_file;
+    state.phys_asset_path = phys_asset_path;
     state.bench_mode = (app_cfg.bench_seconds > 0.0) ? 1 : 0;
     state.shadows_enabled = shadows_enabled;
 

@@ -426,6 +426,61 @@ static int test_demo_sagepack2(const char* pack_dir, const char* pack_name) {
         sage_ecs_world_destroy(world);
     }
 
+    /* 7. Pre-baked SAGEPHY1 Jolt colliders (mesh BVH + convex hull) */
+    if (strcmp(sage_phys_backend_name(), "jolt") == 0) {
+        SageAssetHandle h_col_mesh = SAGE_ASSET_INVALID_HANDLE;
+        SageAssetHandle h_col_hull = SAGE_ASSET_INVALID_HANDLE;
+        SageColliderAssetView cv_mesh, cv_hull;
+        SageWorldConfig wcfg = { 16u, 1.0f / 60.0f, 8u };
+        SagePhysicsConfig pcfg = { {0.0f, -9.81f, 0.0f}, 16u };
+        SageWorld* world = sage_ecs_world_create(&wcfg);
+        SagePhysicsWorld* phys = sage_phys_world_create(&pcfg);
+        SageEntity e_mesh, e_hull;
+        SageTransform tf;
+        SagePhysicsBody pb;
+        SageRayHit hit;
+        float from_a[3] = { 0.0f, 5.0f, 0.0f }, to_a[3] = { 0.0f, -5.0f, 0.0f };
+        float from_b[3] = { 5.0f, 5.0f, 0.0f }, to_b[3] = { 5.0f, -5.0f, 0.0f };
+
+        CHECK(world && phys);
+        CHECK(sage_phys_world_bind(phys, world) == SAGE_OK);
+        CHECK(sage_asset_load(mgr, "colliders/arena_cube", SAGE_ASSET_COLLIDER, &h_col_mesh) == SAGE_OK);
+        CHECK(sage_asset_get_collider(mgr, h_col_mesh, &cv_mesh) == SAGE_OK);
+        CHECK(cv_mesh.kind == SAGE_PHYS_BLOB_JOLT_MESH && cv_mesh.triangle_count == 12u);
+        CHECK(cv_mesh.blob_bytes != NULL && cv_mesh.blob_size > sizeof(SagePhysBlobHeader));
+
+        CHECK(sage_asset_load(mgr, "colliders/arena_cube_hull", SAGE_ASSET_COLLIDER, &h_col_hull) == SAGE_OK);
+        CHECK(sage_asset_get_collider(mgr, h_col_hull, &cv_hull) == SAGE_OK);
+        CHECK(cv_hull.kind == SAGE_PHYS_BLOB_JOLT_CONVEX_HULL && cv_hull.vertex_count >= 8u);
+
+        e_mesh = sage_ecs_entity_create(world);
+        sage_transform_identity(&tf);
+        memset(&pb, 0, sizeof(pb));
+        pb.shape = SAGE_PHYSICS_SHAPE_MESH;
+        pb.flags = SAGE_PHYSICS_BODY_STATIC;
+        pb.friction = 0.7f;
+        CHECK(sage_ecs_transform_set(world, e_mesh, &tf) == SAGE_OK);
+        CHECK(sage_ecs_physics_body_set(world, e_mesh, &pb) == SAGE_OK);
+        CHECK(sage_phys_body_add_baked(phys, e_mesh, cv_mesh.blob_bytes, cv_mesh.blob_size) == SAGE_OK);
+
+        e_hull = sage_ecs_entity_create(world);
+        sage_transform_identity(&tf);
+        tf.position_m[0] = 5.0f;
+        memset(&pb, 0, sizeof(pb));
+        pb.shape = SAGE_PHYSICS_SHAPE_BOX;
+        pb.flags = SAGE_PHYSICS_BODY_STATIC;
+        pb.friction = 0.7f;
+        CHECK(sage_ecs_transform_set(world, e_hull, &tf) == SAGE_OK);
+        CHECK(sage_ecs_physics_body_set(world, e_hull, &pb) == SAGE_OK);
+        CHECK(sage_phys_body_add_baked(phys, e_hull, cv_hull.blob_bytes, cv_hull.blob_size) == SAGE_OK);
+
+        CHECK(sage_phys_raycast(phys, from_a, to_a, &hit) == SAGE_OK && hit.entity == e_mesh);
+        CHECK(sage_phys_raycast(phys, from_b, to_b, &hit) == SAGE_OK && hit.entity == e_hull);
+
+        sage_phys_world_destroy(phys);
+        sage_ecs_world_destroy(world);
+    }
+
     printf("sage_asset_test: demo.sagepack [SAGEPAK2] verified (%zu bytes, nested subpack, "
            "%ux%u+%ux%u ASTC+BC7+mip-tail, SAGEMSH2 %u verts/%u meshlets, "
            "SAGEAUD1 QOA %u streams+O(1) seek, SAGEBIN1 '%s', 6 scene entities)\n",
@@ -441,10 +496,93 @@ static int test_demo_sagepack2(const char* pack_dir, const char* pack_name) {
     return 0;
 }
 
+static int test_baked_collider_roundtrip(void) {
+    static const float floor_verts[12] = {
+        -10.0f, 0.0f, -10.0f,
+         10.0f, 0.0f, -10.0f,
+         10.0f, 0.0f,  10.0f,
+        -10.0f, 0.0f,  10.0f
+    };
+    static const uint32_t floor_idx[6] = { 0u, 2u, 1u, 0u, 3u, 2u };
+    static const float hull_pts[24] = {
+        -0.5f, -0.5f, -0.5f,  0.5f, -0.5f, -0.5f,  0.5f,  0.5f, -0.5f, -0.5f,  0.5f, -0.5f,
+        -0.5f, -0.5f,  0.5f,  0.5f, -0.5f,  0.5f,  0.5f,  0.5f,  0.5f, -0.5f,  0.5f,  0.5f
+    };
+    uint8_t* mesh_blob = NULL;
+    uint8_t* hull_blob = NULL;
+    size_t mesh_sz = 0u, hull_sz = 0u;
+    SageWorldConfig wcfg = { 16u, 1.0f / 60.0f, 8u };
+    SagePhysicsConfig pcfg = { {0.0f, -9.81f, 0.0f}, 16u };
+    SageWorld* world;
+    SagePhysicsWorld* phys;
+    SageEntity e_floor, e_box;
+    SageTransform tf;
+    SagePhysicsBody pb;
+    SageRayHit hit;
+    const SageTransform* after_tf;
+    float ray_from[3] = { 0.0f, 3.0f, 0.0f }, ray_to[3] = { 0.0f, -3.0f, 0.0f };
+    int step;
+
+    if (strcmp(sage_phys_backend_name(), "jolt") != 0) return 0;
+
+    CHECK(sage_phys_bake_triangle_mesh(floor_verts, 4u, floor_idx, 6u, &mesh_blob, &mesh_sz) == SAGE_OK);
+    CHECK(mesh_blob != NULL && mesh_sz > sizeof(SagePhysBlobHeader));
+    CHECK(sage_phys_bake_convex_hull(hull_pts, 8u, &hull_blob, &hull_sz) == SAGE_OK);
+    CHECK(hull_blob != NULL && hull_sz > sizeof(SagePhysBlobHeader));
+
+    world = sage_ecs_world_create(&wcfg);
+    phys = sage_phys_world_create(&pcfg);
+    CHECK(world && phys);
+    CHECK(sage_phys_world_bind(phys, world) == SAGE_OK);
+
+    /* Corrupt a payload byte and verify CRC32 fails closed. */
+    e_floor = sage_ecs_entity_create(world);
+    sage_transform_identity(&tf);
+    memset(&pb, 0, sizeof(pb));
+    pb.shape = SAGE_PHYSICS_SHAPE_MESH;
+    pb.flags = SAGE_PHYSICS_BODY_STATIC;
+    pb.friction = 0.8f;
+    CHECK(sage_ecs_transform_set(world, e_floor, &tf) == SAGE_OK);
+    CHECK(sage_ecs_physics_body_set(world, e_floor, &pb) == SAGE_OK);
+    mesh_blob[sizeof(SagePhysBlobHeader)] ^= 0xFFu;
+    CHECK(sage_phys_body_add_baked(phys, e_floor, mesh_blob, mesh_sz) == SAGE_ERR_ARGUMENT);
+    mesh_blob[sizeof(SagePhysBlobHeader)] ^= 0xFFu;
+    CHECK(sage_phys_body_add_baked(phys, e_floor, mesh_blob, mesh_sz) == SAGE_OK);
+
+    CHECK(sage_phys_raycast(phys, ray_from, ray_to, &hit) == SAGE_OK);
+    CHECK(hit.entity == e_floor && fabsf(hit.point_m[1]) < 0.05f);
+
+    /* Dynamic convex hull drops onto baked static floor mesh and rests cleanly. */
+    e_box = sage_ecs_entity_create(world);
+    sage_transform_identity(&tf);
+    tf.position_m[1] = 2.0f;
+    memset(&pb, 0, sizeof(pb));
+    pb.shape = SAGE_PHYSICS_SHAPE_BOX;
+    pb.mass_kg = 2.0f;
+    pb.friction = 0.7f;
+    pb.restitution = 0.05f;
+    CHECK(sage_ecs_transform_set(world, e_box, &tf) == SAGE_OK);
+    CHECK(sage_ecs_physics_body_set(world, e_box, &pb) == SAGE_OK);
+    CHECK(sage_phys_body_add_baked(phys, e_box, hull_blob, hull_sz) == SAGE_OK);
+
+    for (step = 0; step < 90; ++step) {
+        CHECK(sage_ecs_advance(world, 1.0f / 60.0f) == SAGE_OK);
+    }
+    after_tf = sage_ecs_transform_get(world, e_box);
+    CHECK(after_tf != NULL && after_tf->position_m[1] > 0.35f && after_tf->position_m[1] < 0.75f);
+
+    sage_phys_world_destroy(phys);
+    sage_ecs_world_destroy(world);
+    sage_phys_blob_free(mesh_blob);
+    sage_phys_blob_free(hull_blob);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (test_lz4_and_hashes() != 0) return 1;
     if (test_scene_roundtrip() != 0) return 1;
     if (test_in_memory_pack2_async_hot_reload_and_patch() != 0) return 1;
+    if (test_baked_collider_roundtrip() != 0) return 1;
     if (argc >= 3) {
         if (test_demo_sagepack2(argv[1], argv[2]) != 0) return 1;
     }

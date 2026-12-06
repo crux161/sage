@@ -535,6 +535,13 @@ if(NOT CMAKE_CROSSCOMPILING)
         VERBATIM
     )
 
+    set(SAGE_DEMO_COLLIDER_ARGS "")
+    if(SAGE_PHYSICS_BACKEND_UPPER STREQUAL "JOLT")
+        set(SAGE_DEMO_COLLIDER_ARGS
+            --collider-mesh colliders/arena_cube "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
+            --collider-hull colliders/arena_cube_hull "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf")
+    endif()
+
     set(SAGE_DEMO_PACK_FILE "${CMAKE_CURRENT_BINARY_DIR}/demo.sagepack")
     add_custom_command(
         OUTPUT "${SAGE_DEMO_PACK_FILE}"
@@ -634,6 +641,7 @@ if(NOT CMAKE_CROSSCOMPILING)
             --subpack subpacks/sprites.sagepack "${SAGE_SPRITES_SUBPACK_FILE}"
             --subpack subpacks/cell_0_0.sagepack "${SAGE_CELL00_SUBPACK_FILE}"
             --mesh meshes/arena_cube "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
+            ${SAGE_DEMO_COLLIDER_ARGS}
             --audio-bank audio/demo_bank
                 "impact=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/impact.wav"
                 "munch=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/munch.wav"

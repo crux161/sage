@@ -5,6 +5,8 @@
 #include <Jolt/RegisterTypes.h>
 #include <Jolt/Core/Factory.h>
 #include <Jolt/Core/JobSystemSingleThreaded.h>
+#include <Jolt/Core/StreamIn.h>
+#include <Jolt/Core/StreamOut.h>
 #include <Jolt/Core/TempAllocator.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyFilter.h>
@@ -1037,6 +1039,358 @@ extern "C" SageResult sage_phys_body_add_heightfield(SagePhysicsWorld* physics,
     static_body.flags |= SAGE_PHYSICS_BODY_STATIC;
     static_body.mass_kg = 0.0f;
     return add_body_with_shape(physics, entity, &static_body, transform, res.Get());
+}
+
+namespace {
+
+static_assert(sizeof(SagePhysBlobHeader) == 56u, "SagePhysBlobHeader must be tightly packed (56 bytes)");
+
+uint32_t sage_phys_crc32(const uint8_t* data, size_t len) {
+    static uint32_t t[4][256];
+    static std::once_flag once;
+    std::call_once(once, []() {
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            uint32_t c = i;
+            for (int bit = 0; bit < 8; ++bit) {
+                c = (c >> 1u) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(c & 1u)));
+            }
+            t[0][i] = c;
+        }
+        for (uint32_t i = 0u; i < 256u; ++i) {
+            t[1][i] = (t[0][i] >> 8u) ^ t[0][t[0][i] & 0xFFu];
+            t[2][i] = (t[1][i] >> 8u) ^ t[0][t[1][i] & 0xFFu];
+            t[3][i] = (t[2][i] >> 8u) ^ t[0][t[2][i] & 0xFFu];
+        }
+    });
+    uint32_t crc = 0xFFFFFFFFu;
+    size_t i = 0u;
+    while (i + 4u <= len) {
+        uint32_t w = (uint32_t)data[i] |
+                     ((uint32_t)data[i + 1u] << 8u) |
+                     ((uint32_t)data[i + 2u] << 16u) |
+                     ((uint32_t)data[i + 3u] << 24u);
+        crc ^= w;
+        crc = t[3][crc & 0xFFu] ^
+              t[2][(crc >> 8u) & 0xFFu] ^
+              t[1][(crc >> 16u) & 0xFFu] ^
+              t[0][(crc >> 24u) & 0xFFu];
+        i += 4u;
+    }
+    while (i < len) {
+        crc = t[0][(crc ^ data[i++]) & 0xFFu] ^ (crc >> 8u);
+    }
+    return ~crc;
+}
+
+class SageMemStreamOut final : public JPH::StreamOut {
+public:
+    uint8_t* data = nullptr;
+    size_t size = 0u;
+    size_t capacity = 0u;
+    bool failed = false;
+
+    explicit SageMemStreamOut(size_t initial_capacity) {
+        if (initial_capacity > 0u) {
+            data = static_cast<uint8_t*>(std::malloc(initial_capacity));
+            if (data) {
+                capacity = initial_capacity;
+            } else {
+                failed = true;
+            }
+        }
+    }
+
+    ~SageMemStreamOut() override {
+        std::free(data);
+    }
+
+    void WriteBytes(const void* inData, size_t inNumBytes) override {
+        if (failed || inNumBytes == 0u) return;
+        if (!inData) {
+            failed = true;
+            return;
+        }
+        if (inNumBytes > (size_t)(-1) - size) {
+            failed = true;
+            return;
+        }
+        const size_t needed = size + inNumBytes;
+        if (needed > capacity) {
+            size_t next_cap = capacity ? capacity * 2u : 4096u;
+            while (next_cap < needed) {
+                if (next_cap > ((size_t)(-1) >> 1u)) {
+                    next_cap = needed;
+                    break;
+                }
+                next_cap *= 2u;
+            }
+            uint8_t* next = static_cast<uint8_t*>(std::realloc(data, next_cap));
+            if (!next) {
+                failed = true;
+                return;
+            }
+            data = next;
+            capacity = next_cap;
+        }
+        std::memcpy(data + size, inData, inNumBytes);
+        size += inNumBytes;
+    }
+
+    bool IsFailed() const override { return failed; }
+
+    uint8_t* release(size_t* out_size) {
+        uint8_t* ptr = data;
+        if (out_size) *out_size = size;
+        data = nullptr;
+        size = 0u;
+        capacity = 0u;
+        return ptr;
+    }
+};
+
+class SageMemStreamIn final : public JPH::StreamIn {
+public:
+    const uint8_t* data = nullptr;
+    size_t size = 0u;
+    size_t cursor = 0u;
+    bool eof = false;
+    bool failed = false;
+
+    SageMemStreamIn(const uint8_t* ptr, size_t len)
+        : data(ptr), size(len) {}
+
+    void ReadBytes(void* outData, size_t inNumBytes) override {
+        if (failed || eof || inNumBytes == 0u) return;
+        if (!outData) {
+            failed = true;
+            return;
+        }
+        if (inNumBytes > size - cursor) {
+            eof = true;
+            failed = true;
+            std::memset(outData, 0, inNumBytes);
+            return;
+        }
+        std::memcpy(outData, data + cursor, inNumBytes);
+        cursor += inNumBytes;
+    }
+
+    bool IsEOF() const override { return eof; }
+    bool IsFailed() const override { return failed; }
+};
+
+SageResult serialize_jolt_shape_blob(const JPH::Shape* shape,
+                                     SagePhysBlobKind kind,
+                                     uint32_t vertex_count,
+                                     uint32_t triangle_count,
+                                     uint8_t** out_blob,
+                                     size_t* out_size) {
+    if (!shape || !out_blob || !out_size) return SAGE_ERR_ARGUMENT;
+    *out_blob = nullptr;
+    *out_size = 0u;
+
+    SageMemStreamOut stream(sizeof(SagePhysBlobHeader) + 4096u);
+    if (stream.IsFailed()) return SAGE_ERR_NOMEM;
+
+    SagePhysBlobHeader hdr;
+    std::memset(&hdr, 0, sizeof(hdr));
+    stream.WriteBytes(&hdr, sizeof(hdr));
+
+    JPH::Shape::ShapeToIDMap shape_map;
+    JPH::Shape::MaterialToIDMap material_map;
+    shape->SaveWithChildren(stream, shape_map, material_map);
+    if (stream.IsFailed() || stream.size <= sizeof(SagePhysBlobHeader)) {
+        return SAGE_ERR_PHYSICS;
+    }
+
+    const size_t payload_bytes = stream.size - sizeof(SagePhysBlobHeader);
+    if (payload_bytes > 0xFFFFFFFFu) {
+        return SAGE_ERR_LIMIT;
+    }
+
+    const JPH::AABox bounds = shape->GetLocalBounds();
+    std::memcpy(hdr.magic, SAGE_PHYS_BLOB_MAGIC, 8u);
+    hdr.version = SAGE_PHYS_BLOB_VERSION;
+    hdr.kind = (uint32_t)kind;
+    hdr.vertex_count = vertex_count;
+    hdr.triangle_count = triangle_count;
+    hdr.aabb_min[0] = bounds.mMin.GetX();
+    hdr.aabb_min[1] = bounds.mMin.GetY();
+    hdr.aabb_min[2] = bounds.mMin.GetZ();
+    hdr.aabb_max[0] = bounds.mMax.GetX();
+    hdr.aabb_max[1] = bounds.mMax.GetY();
+    hdr.aabb_max[2] = bounds.mMax.GetZ();
+    hdr.payload_bytes = (uint32_t)payload_bytes;
+    hdr.payload_crc32 = sage_phys_crc32(stream.data + sizeof(SagePhysBlobHeader), payload_bytes);
+    std::memcpy(stream.data, &hdr, sizeof(hdr));
+
+    *out_blob = stream.release(out_size);
+    return SAGE_OK;
+}
+
+} // namespace
+
+extern "C" SageResult sage_phys_bake_triangle_mesh(const float* positions_xyz,
+                                                   uint32_t vertex_count,
+                                                   const uint32_t* indices,
+                                                   uint32_t index_count,
+                                                   uint8_t** out_blob,
+                                                   size_t* out_size) {
+    if (!positions_xyz || !indices || !out_blob || !out_size ||
+        vertex_count < 3u || index_count < 3u || (index_count % 3u) != 0u) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    *out_blob = nullptr;
+    *out_size = 0u;
+
+    if (!jolt_runtime_acquire()) return SAGE_ERR_NOMEM;
+    SageResult result = SAGE_OK;
+    {
+        JPH::VertexList verts;
+        verts.reserve(vertex_count);
+        for (uint32_t i = 0u; i < vertex_count; ++i) {
+            const float x = positions_xyz[i * 3u + 0u];
+            const float y = positions_xyz[i * 3u + 1u];
+            const float z = positions_xyz[i * 3u + 2u];
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+                result = SAGE_ERR_ARGUMENT;
+                break;
+            }
+            verts.push_back(JPH::Float3(x, y, z));
+        }
+
+        if (result == SAGE_OK) {
+            JPH::IndexedTriangleList tris;
+            tris.reserve(index_count / 3u);
+            for (uint32_t i = 0u; i < index_count; i += 3u) {
+                if (indices[i] >= vertex_count ||
+                    indices[i + 1u] >= vertex_count ||
+                    indices[i + 2u] >= vertex_count) {
+                    result = SAGE_ERR_ARGUMENT;
+                    break;
+                }
+                tris.push_back(JPH::IndexedTriangle(indices[i], indices[i + 1u], indices[i + 2u]));
+            }
+
+            if (result == SAGE_OK) {
+                JPH::MeshShapeSettings mesh_settings(verts, tris);
+                JPH::ShapeSettings::ShapeResult sr = mesh_settings.Create();
+                if (sr.HasError() || sr.Get() == nullptr) {
+                    result = SAGE_ERR_PHYSICS;
+                } else {
+                    result = serialize_jolt_shape_blob(sr.Get(),
+                                                       SAGE_PHYS_BLOB_JOLT_MESH,
+                                                       vertex_count,
+                                                       index_count / 3u,
+                                                       out_blob,
+                                                       out_size);
+                }
+            }
+        }
+    }
+    jolt_runtime_release();
+    return result;
+}
+
+extern "C" SageResult sage_phys_bake_convex_hull(const float* points_xyz,
+                                                 uint32_t point_count,
+                                                 uint8_t** out_blob,
+                                                 size_t* out_size) {
+    if (!points_xyz || !out_blob || !out_size || point_count < 4u) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    *out_blob = nullptr;
+    *out_size = 0u;
+
+    if (!jolt_runtime_acquire()) return SAGE_ERR_NOMEM;
+    SageResult result = SAGE_OK;
+    {
+        JPH::Array<JPH::Vec3> pts;
+        pts.reserve(point_count);
+        for (uint32_t i = 0u; i < point_count; ++i) {
+            const float x = points_xyz[i * 3u + 0u];
+            const float y = points_xyz[i * 3u + 1u];
+            const float z = points_xyz[i * 3u + 2u];
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+                result = SAGE_ERR_ARGUMENT;
+                break;
+            }
+            pts.push_back(JPH::Vec3(x, y, z));
+        }
+
+        if (result == SAGE_OK) {
+            JPH::ConvexHullShapeSettings hull_settings(pts, JPH::cDefaultConvexRadius);
+            JPH::ShapeSettings::ShapeResult sr = hull_settings.Create();
+            if (sr.HasError() || sr.Get() == nullptr) {
+                result = SAGE_ERR_PHYSICS;
+            } else {
+                const JPH::Shape::Stats stats = sr.Get()->GetStats();
+                result = serialize_jolt_shape_blob(sr.Get(),
+                                                   SAGE_PHYS_BLOB_JOLT_CONVEX_HULL,
+                                                   point_count,
+                                                   (uint32_t)stats.mNumTriangles,
+                                                   out_blob,
+                                                   out_size);
+            }
+        }
+    }
+    jolt_runtime_release();
+    return result;
+}
+
+extern "C" void sage_phys_blob_free(void* blob) {
+    std::free(blob);
+}
+
+extern "C" SageResult sage_phys_body_add_baked(SagePhysicsWorld* physics,
+                                               SageEntity entity,
+                                               const void* blob,
+                                               size_t blob_size) {
+    if (!physics || !physics->ecs_world || !blob || blob_size <= sizeof(SagePhysBlobHeader)) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    if (sage_ecs_world_is_advancing(physics->ecs_world)) return SAGE_ERR_BUSY;
+    if (!sage_ecs_entity_alive(physics->ecs_world, entity)) return SAGE_ERR_INVALID_ENTITY;
+
+    const SagePhysicsBody* body = sage_ecs_physics_body_get(physics->ecs_world, entity);
+    const SageTransform* transform = sage_ecs_transform_get(physics->ecs_world, entity);
+    if (!body || !transform) return SAGE_ERR_NOT_FOUND;
+    if (body->backend_handle != 0 || !valid_body_scalars(*body) || !finite_transform(*transform)) {
+        return SAGE_ERR_ARGUMENT;
+    }
+
+    SagePhysBlobHeader hdr;
+    std::memcpy(&hdr, blob, sizeof(hdr));
+    if (std::memcmp(hdr.magic, SAGE_PHYS_BLOB_MAGIC, 8u) != 0 ||
+        hdr.version != SAGE_PHYS_BLOB_VERSION ||
+        hdr.payload_bytes == 0u ||
+        sizeof(SagePhysBlobHeader) + (size_t)hdr.payload_bytes != blob_size) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    if (hdr.kind != SAGE_PHYS_BLOB_JOLT_MESH && hdr.kind != SAGE_PHYS_BLOB_JOLT_CONVEX_HULL) {
+        return SAGE_ERR_ARGUMENT;
+    }
+
+    const uint8_t* payload = static_cast<const uint8_t*>(blob) + sizeof(SagePhysBlobHeader);
+    if (sage_phys_crc32(payload, (size_t)hdr.payload_bytes) != hdr.payload_crc32) {
+        return SAGE_ERR_ARGUMENT;
+    }
+
+    SageMemStreamIn stream_in(payload, (size_t)hdr.payload_bytes);
+    JPH::Shape::IDToShapeMap shape_map;
+    JPH::Shape::IDToMaterialMap material_map;
+    JPH::Shape::ShapeResult sr = JPH::Shape::sRestoreWithChildren(stream_in, shape_map, material_map);
+    if (stream_in.IsFailed() || stream_in.IsEOF() || sr.HasError() || sr.Get() == nullptr) {
+        return SAGE_ERR_PHYSICS;
+    }
+
+    if (hdr.kind == SAGE_PHYS_BLOB_JOLT_MESH || sr.Get()->MustBeStatic()) {
+        SagePhysicsBody static_body = *body;
+        static_body.flags |= SAGE_PHYSICS_BODY_STATIC;
+        static_body.mass_kg = 0.0f;
+        return add_body_with_shape(physics, entity, &static_body, transform, sr.Get());
+    }
+    return add_body_with_shape(physics, entity, body, transform, sr.Get());
 }
 
 extern "C" SageResult sage_phys_body_remove(SagePhysicsWorld* physics, SageEntity entity) {
