@@ -371,6 +371,12 @@ target_compile_features(sage_stream PUBLIC c_std_99)
 set_target_properties(sage_stream PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_stream PUBLIC sage_rt sage_render3d sage_asset sage_phys sage_jobs sage_platform sage_ecs)
 
+add_library(sage_ai STATIC src/sage_nav.c src/sage_ai.c)
+target_include_directories(sage_ai PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_ai PUBLIC c_std_99)
+set_target_properties(sage_ai PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_ai PUBLIC sage_stream sage_sky sage_render3d sage_phys sage_platform sage_ecs)
+
 # ---------------------------------------------------------------------------
 # Offline asset compiler & .sagepack archive builder (host tool)
 # ---------------------------------------------------------------------------
@@ -739,6 +745,17 @@ if(SAGE_BUILD_SDL3_DEMO)
     if(TARGET sage_demo_pack)
         add_dependencies(sage_openworld_demo sage_demo_pack)
     endif()
+
+    add_executable(sage_city_demo examples/city_demo.cpp)
+    target_compile_features(sage_city_demo PRIVATE cxx_std_11)
+    set_target_properties(sage_city_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_city_demo)
+    target_compile_definitions(sage_city_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_city_demo PRIVATE sage_platform_sdl3 sage_ai sage_sky sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_city_demo sage_demo_pack)
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -855,6 +872,11 @@ if(SAGE_BUILD_TESTS)
         add_test(NAME sage_stream_test COMMAND sage_stream_test)
     endif()
 
+    add_executable(sage_ai_test tests/sage_ai_test.c)
+    target_compile_features(sage_ai_test PRIVATE c_std_99)
+    target_link_libraries(sage_ai_test PRIVATE sage_ai sage_stream sage_sky sage_phys sage_ecs)
+    add_test(NAME sage_ai_test COMMAND sage_ai_test)
+
     set(SAGE_CORE_ARCHIVE_FILES
         "$<TARGET_FILE:sage_ecs>"
         "$<TARGET_FILE:sage_jobs>"
@@ -877,6 +899,7 @@ if(SAGE_BUILD_TESTS)
         "$<TARGET_FILE:sage_radio>"
         "$<TARGET_FILE:sage_rt>"
         "$<TARGET_FILE:sage_stream>"
+        "$<TARGET_FILE:sage_ai>"
     )
     string(JOIN " " SAGE_CORE_ARCHIVES_ARG ${SAGE_CORE_ARCHIVE_FILES})
     add_test(

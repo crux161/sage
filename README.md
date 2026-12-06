@@ -125,17 +125,24 @@ MLO-style interior room & portal occlusion volumes, 6-plane frustum + 64×36
 software Hi-Z occlusion culling, and continuous heightfield terrain with ASTC
 splat maps and matching Jolt/Bullet heightfield physics tiles.
 
+`sage_ai` ([sage_ai.h](include/sage/sage_ai.h)) delivers M10 AI, Navigation &
+Ambient Population: pure-C99 navmesh baking with area-cost zones, binary-heap A*
++ string-pulling smoothing, RVO crowd local avoidance, sight-cone + `sage_phys`
+LOS & audio stimulus perception, data-oriented `SageUtilityTree` evaluation, and
+cell/radius-coupled ambient pedestrians & signaled lane-graph traffic reacting
+to horns, collisions, and `SageWeatherState` (`sage_city_demo`).
+
 Build the subsystems and SDL3 demos (`sage_sdl3_demo`, `sage_arena3d_demo`,
 `sage_sky_demo`, `sage_vehicle_demo`, `sage_ragdoll_demo`, `sage_audio_demo`,
-`sage_rt_demo`, and `sage_openworld_demo`) with:
+`sage_rt_demo`, `sage_openworld_demo`, and `sage_city_demo`) with:
 
 ```sh
 cmake -S . -B build \
   -DCMAKE_PREFIX_PATH="$(brew --prefix sdl3)" \
   -DSAGE_BUILD_SDL3_DEMO=ON \
   -DSAGE_BUILD_SDL3_AUDIO=ON
-cmake --build build --target sage_sdl3_demo sage_arena3d_demo sage_sky_demo sage_vehicle_demo sage_ragdoll_demo sage_audio_demo sage_rt_demo sage_openworld_demo
-./build/sage_openworld_demo --backend=vulkan
+cmake --build build --target sage_sdl3_demo sage_arena3d_demo sage_sky_demo sage_vehicle_demo sage_ragdoll_demo sage_audio_demo sage_rt_demo sage_openworld_demo sage_city_demo
+./build/sage_city_demo --backend=vulkan
 ```
 
 For a build without SDL3, leave both SDL3 options off and build/test the core targets:

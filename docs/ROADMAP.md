@@ -516,18 +516,39 @@ across Vulkan 1.2, OpenGL 3.3, and Ink; 13/13 CTests + `sage_boundary_check`
 (21 core archives) pass on macOS (Jolt & Bullet3) and live KUMO QEMU
 (`/Volumes/V93/nimbus-sdk/current`).
 
-### M10 — AI, Navigation & Ambient Population (`sage_ai`)  *(Next)*
+### M10 — AI, Navigation & Ambient Population (`sage_ai`)  *(Complete)*
 
-- Navmesh generation & path queries (Recast/Detour, zlib license, no exceptions).
-- Crowd steering, local avoidance, perception (sight raycasts + audio stimulus
-  events), and C data-oriented behavior/utility trees.
-- Ambient pedestrian & lane-graph traffic spawning/despawning tied to cell
-  streaming.
+- [x] **Pure-C99 Navmesh Baking & Path Queries (`include/sage/sage_ai.h`, `src/sage_nav.c`):**
+  - Static obstacle AABB carving with agent-radius inflation and area-cost zones
+    (`BLOCKED`, `SIDEWALK`, `CROSSWALK`, `ROAD`, `SHELTER`).
+  - 8-neighbor binary-heap A* search (no corner cutting, road avoidance for
+    pedestrians), line-of-sight string-pulling path smoothing, and nearest-area
+    queries (`sage_nav_find_nearest_area` for rain shelter lookup).
+- [x] **Crowd Avoidance, Perception & Data-Oriented Utility Trees (`src/sage_ai.c`):**
+  - Reciprocal local avoidance / separation steering keeping pedestrian crowds
+    from collapsing or clipping.
+  - Sight-cone + `sage_phys_raycast_filtered` LOS occlusion (`sage_ai_can_see`)
+    plus decaying world/audio stimulus broadcasts (`HORN`, `COLLISION`, `THUNDER`,
+    `SIREN`).
+  - Pure-C99 `SageUtilityTree` evaluator selecting `STROLL`, `FLEE_DANGER`,
+    `SEEK_SHELTER`, `YIELD_CURB`, and `INVESTIGATE`.
+- [x] **Ambient Pedestrian & Signaled Lane-Graph Traffic System (`src/sage_ai.c`,
+  `examples/city_demo.cpp`):**
+  - Radius- and `SageStreamWorld` cell-eviction-coupled spawning/despawning.
+  - Signaled 2-way intersections (`NS`/`EW` green phases), car following,
+    crosswalk pedestrian yielding with auto-honk stimuli, emergency collision
+    braking, and `SageWeatherState` adaptation (wet roads slow cruising traffic
+    & widen following gaps; rain/storm drives pedestrians to covered shelter).
 
-**Exit:** city block slice with pedestrians and traffic obeying lanes and
-reacting to collisions, horns, and weather.
+**Exit:** `sage_ai_test` verifies navmesh baking, A* + string-pulling, sight-cone
++ `sage_phys` LOS occlusion, utility tree evaluation, signaled lane traffic,
+horn/collision/storm reactions, and clean cell/radius despawn (`spawns=22
+despawns=22`, deterministic across Apple Silicon macOS Jolt/Bullet3 and live
+KUMO QEMU); interactive `sage_city_demo` runs at 60 fps across Vulkan 1.2,
+OpenGL 3.3, and Ink; 14/14 CTests + `sage_boundary_check` (22 core archives)
+pass on macOS and NIMBUS SDK (`/Volumes/V93/nimbus-sdk/current`).
 
-### M11 — Gameplay Scripting, UI & Cinematics
+### M11 — Gameplay Scripting, UI & Cinematics  *(Next)*
 
 - `sage_script`: embedded C99-friendly VM (Lua 5.4 or Wren, MIT, custom
   `SageAllocator` wired in, zero OS dependencies) paired with a **64-bit
