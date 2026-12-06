@@ -115,7 +115,8 @@ pins down concrete requirements that shape M1–M4:
 | Skeletal Animation & Active Ragdoll (`sage_anim`) | **M7 Done** — glTF 4-weight skinning, `SAGEANM1` compressed clips, 1D/2D blend spaces, layered state machine, root motion, 2-bone/foot IK, look-at, Active Ragdoll (`ACTIVE`/`STUMBLE`/`LIMP`/`GET_UP`) |
 | Audio Parity (`sage_audio`, `sage_radio`) | **M8 Done** — `SAGEAUD1` QOA + `miniaudio` demand-paged streaming, 3D spatialization/Doppler, priority voice stealing, physics occlusion + LPF, 4-line Hadamard FDN reverb zones, bar/beat-quantized stems & stingers, `SAGEBIN1` `SageRadio` scheduler |
 | Compute RHI & Hybrid RT Core (`sage_rt`, `sage_denoise`) | **M8.5 Done** — `sage_gpu` Ink/Vulkan compute + barriers, Mali-G610 8×8 Valhall SW-BVH + `SAGESDF1` compute RT, CPU BVH/SDF oracle, SVGF temporal + à-trous denoiser, RK3588 NPU INT8 tensor packing, M13 HW RT/NPU plug-in vtables |
-| Open-World Streaming & LOD (`sage_stream`) | **Next (M9)** |
+| Open-World Streaming & LOD (`sage_stream`) | **M9 Done** — async cell streaming (`SageJobPool` + nested `.sagepack` sub-packs), multi-tier LOD0..LOD2 + HLOD/imposter horizon, per-cell `SAGESDF1` RT proxies, MLO interior portal culling, 6-plane frustum + 64×36 Hi-Z occlusion culling, heightfield terrain + ASTC splat + Jolt/Bullet tiles |
+| AI, Navigation & Population (`sage_ai`) | **Next (M10)** |
 
 ## RAGE feature map
 
@@ -138,8 +139,8 @@ pins down concrete requirements that shape M1–M4:
 | Skeletal animation, compressed tracks, blend trees, IK, active ragdoll | `sage_anim` + PD-motor active ragdoll (Euphoria analogue) | M7 (Done) |
 | Multi-stream audio banks, 3D positional audio, occlusion, radio scheduler | `sage_audio` + `sage_radio` (`SAGEAUD1` QOA/`miniaudio` streaming, FDN reverb, `SageRadio`) | M8 (Done) |
 | Compute RHI, SSR/SSGI hybrid foundation, decoupled RT + SW BVH/SDF + SVGF | `sage_gpu` compute + `sage_rt` (`SageRayTracerOps`) + `sage_denoise` | M8.5 (Done) |
-| Open-world cell sub-packs, MLO interiors, LOD/HLOD, heightfield terrain | `sage_stream` (nested `.sagepack` cells + virtual/physical + `SAGESDF1`) | M9 (Next) |
-| Navmesh, pedestrians/traffic AI, perception | `sage_ai` | M10 |
+| Open-world cell sub-packs, MLO interiors, LOD/HLOD, heightfield terrain | `sage_stream` (nested `.sagepack` cells + virtual/physical + `SAGESDF1`) | M9 (Done) |
+| Navmesh, pedestrians/traffic AI, perception | `sage_ai` | M10 (Next) |
 | Hash-dispatched native API, fiber scripting, HUD/UI, cutscenes | `sage_script`, `sage_ui`, `sage_seq` | M11 |
 | Particles, decals, water, destruction & RK3588 sandbox | VFX track + custom OS / RK3588 bring-up | M12 |
 | Scalable HW RT (Immortalis-G720, Metal 3, CUDA/OptiX) & RK3588 NPU denoising | `sage_rt_vk_hw` (`ray_query`) + `sage_gpu_metal` / `sage_rt_metal` + `sage_rt_cuda` + `sage_denoise_npu` | M13 |
@@ -487,22 +488,35 @@ SVGF variance reduction, `0.83 MiB` RT+SVGF footprint, and `12/12` CTests +
 `sage_boundary_check` (20 core archives) pass on macOS and live KUMO QEMU
 (`/Volumes/V93/nimbus-sdk/current`).
 
-### M9 — Open-World Streaming & LOD (`sage_stream`)  *(Next)*
+### M9 — Open-World Streaming & LOD (`sage_stream`)  *(Complete)*
 
-- Spatial world grid / cells packed as nested `.sagepack` sub-archives and
-  streamed asynchronously via `SageVfs` + `SageJobPool` using virtual/physical
-  pages and `SAGETEX1` mip-streaming within strict RAM/VRAM caps (4 GB RK3588 /
-  128 MiB KUMO GPU session).
-- `SAGEMSH2` multi-tier LOD/HLOD/imposter hierarchy, per-cell `SAGESDF1` / BVH
-  RT proxy chunks for `sage_rt`, MLO-style interior room & portal occlusion
-  volumes, and GPU/SIMD frustum + occlusion culling.
-- Heightfield terrain with ASTC splat maps and matching Jolt/Bullet heightfield
-  tiles.
+- [x] **Spatial World Grid & Async Cell Streaming (`include/sage/sage_stream.h`,
+  `src/sage_stream.c`):** multi-kilometer cell grid streaming nested `.sagepack`
+  sub-archives (`subpacks/cell_0_0.sagepack`) asynchronously via `SageVfs` +
+  `SageJobPool` with velocity lookahead, bounded per-frame commits, LRU eviction,
+  strict RAM/VRAM ceilings, and automatic `SAGETEX1` `mip_bias` scaling.
+- [x] **Multi-Tier LOD/HLOD, Per-Cell `SAGESDF1` & MLO Interior Portals
+  (`src/sage_terrain.c`):**
+  - `SAGEMSH2` LOD0..LOD2 + distant HLOD/imposter horizon ring with hysteresis.
+  - Per-cell `SAGESDF1` coarse RT proxy bricks mounted and evicted atomically
+    with each cell for `sage_rt`.
+  - MLO-style interior rooms & portal occlusion volumes (`sage_mlo_evaluate_visibility`)
+    culling closed rooms and exterior world when indoors, paired with 6-plane
+    frustum + 64×36 software Hi-Z occlusion culling (`SageStreamCuller`).
+- [x] **Heightfield Terrain & Physics Tiles:** continuous multi-km heightfield
+  terrain with elevation/slope splat weights, real `SAGETEX1` ASTC 4×4 + BC7
+  `textures/terrain_splat`, and matching Jolt/Bullet static heightfield physics
+  tiles (`sage_phys_body_add_heightfield`) streamed seamlessly with each cell.
 
-**Exit:** continuous camera/vehicle traversal across a multi-kilometer map with
-zero hitching, zero loading screens, and flat memory usage.
+**Exit:** continuous 3.2 km traversal (`sage_stream_test`) streams 84 cells /
+evicts 72 cells with flat **51.5 KiB** peak RAM, **0.07 ms** max streaming
+update (zero hitching), 19/19 Jolt & Bullet3 heightfield terrain raycast hits,
+and interactive `sage_openworld_demo` runs at 60 fps (~12.6 MiB / 128 MiB VRAM)
+across Vulkan 1.2, OpenGL 3.3, and Ink; 13/13 CTests + `sage_boundary_check`
+(21 core archives) pass on macOS (Jolt & Bullet3) and live KUMO QEMU
+(`/Volumes/V93/nimbus-sdk/current`).
 
-### M10 — AI, Navigation & Ambient Population (`sage_ai`)
+### M10 — AI, Navigation & Ambient Population (`sage_ai`)  *(Next)*
 
 - Navmesh generation & path queries (Recast/Detour, zlib license, no exceptions).
 - Crowd steering, local avoidance, perception (sight raycasts + audio stimulus

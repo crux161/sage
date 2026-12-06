@@ -365,6 +365,12 @@ target_compile_features(sage_rt PUBLIC c_std_99)
 set_target_properties(sage_rt PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_rt PUBLIC sage_render3d sage_asset sage_gpu sage_jobs sage_platform sage_ecs)
 
+add_library(sage_stream STATIC src/sage_stream.c src/sage_terrain.c)
+target_include_directories(sage_stream PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_stream PUBLIC c_std_99)
+set_target_properties(sage_stream PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_stream PUBLIC sage_rt sage_render3d sage_asset sage_phys sage_jobs sage_platform sage_ecs)
+
 # ---------------------------------------------------------------------------
 # Offline asset compiler & .sagepack archive builder (host tool)
 # ---------------------------------------------------------------------------
@@ -441,6 +447,21 @@ if(NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cheese-001.png"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/neko-001.png"
         COMMENT "Packing nested sprites.sagepack (SAGETEX1 real ASTC 4x4 + BC7 + RGBA8 mip-tail)"
+        VERBATIM
+    )
+
+    set(SAGE_CELL00_SUBPACK_FILE "${CMAKE_CURRENT_BINARY_DIR}/cell_0_0.sagepack")
+    add_custom_command(
+        OUTPUT "${SAGE_CELL00_SUBPACK_FILE}"
+        COMMAND sage_pack
+            --output "${SAGE_CELL00_SUBPACK_FILE}"
+            --texture textures/terrain_splat "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/terrain_splat.png"
+            --mesh meshes/cell00_prop "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
+        DEPENDS
+            sage_pack
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/terrain_splat.png"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
+        COMMENT "Packing nested cell_0_0.sagepack (ASTC 4x4 terrain splat + SAGEMSH2 cell LODs)"
         VERBATIM
     )
 
@@ -522,7 +543,9 @@ if(NOT CMAKE_CROSSCOMPILING)
                 "-"
                 "-"
             --texture textures/cloud_map "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cloud_map.png"
+            --texture textures/terrain_splat "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/terrain_splat.png"
             --subpack subpacks/sprites.sagepack "${SAGE_SPRITES_SUBPACK_FILE}"
+            --subpack subpacks/cell_0_0.sagepack "${SAGE_CELL00_SUBPACK_FILE}"
             --mesh meshes/arena_cube "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
             --audio-bank audio/demo_bank
                 "impact=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/impact.wav"
@@ -552,6 +575,8 @@ if(NOT CMAKE_CROSSCOMPILING)
         DEPENDS
             sage_pack
             "${SAGE_SPRITES_SUBPACK_FILE}"
+            "${SAGE_CELL00_SUBPACK_FILE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/terrain_splat.png"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.vert"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.vert.glsl330"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.vert.essl310"
@@ -703,6 +728,17 @@ if(SAGE_BUILD_SDL3_DEMO)
     if(TARGET sage_demo_pack)
         add_dependencies(sage_rt_demo sage_demo_pack)
     endif()
+
+    add_executable(sage_openworld_demo examples/openworld_demo.cpp)
+    target_compile_features(sage_openworld_demo PRIVATE cxx_std_11)
+    set_target_properties(sage_openworld_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_openworld_demo)
+    target_compile_definitions(sage_openworld_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_openworld_demo PRIVATE sage_platform_sdl3 sage_stream sage_vehicle sage_sky sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_openworld_demo sage_demo_pack)
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -808,6 +844,17 @@ if(SAGE_BUILD_TESTS)
         add_test(NAME sage_rt_test COMMAND sage_rt_test)
     endif()
 
+    add_executable(sage_stream_test tests/sage_stream_test.c)
+    target_compile_features(sage_stream_test PRIVATE c_std_99)
+    target_link_libraries(sage_stream_test PRIVATE sage_stream sage_asset sage_phys sage_jobs sage_ecs)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_stream_test sage_demo_pack)
+        add_test(NAME sage_stream_test
+                 COMMAND sage_stream_test "${CMAKE_CURRENT_BINARY_DIR}" "demo.sagepack")
+    else()
+        add_test(NAME sage_stream_test COMMAND sage_stream_test)
+    endif()
+
     set(SAGE_CORE_ARCHIVE_FILES
         "$<TARGET_FILE:sage_ecs>"
         "$<TARGET_FILE:sage_jobs>"
@@ -829,6 +876,7 @@ if(SAGE_BUILD_TESTS)
         "$<TARGET_FILE:sage_anim>"
         "$<TARGET_FILE:sage_radio>"
         "$<TARGET_FILE:sage_rt>"
+        "$<TARGET_FILE:sage_stream>"
     )
     string(JOIN " " SAGE_CORE_ARCHIVES_ARG ${SAGE_CORE_ARCHIVE_FILES})
     add_test(

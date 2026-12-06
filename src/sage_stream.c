@@ -1,0 +1,612 @@
+/*
+ * SAGE M9 Open-World Cell Streaming Manager (sage_stream.c, pure C99).
+ *
+ * Streams spatial world cells asynchronously via SageJobPool, mounts optional
+ * nested SAGEPAK2 cell sub-packs via SageAssetManager, manages matching
+ * Jolt/Bullet heightfield physics tiles and per-cell SAGESDF1 RT proxies,
+ * enforces flat RAM/VRAM budgets via LRU eviction & automatic SAGETEX1
+ * mip_bias scaling, and submits LOD0..LOD2 + HLOD/imposter geometry through
+ * SageStreamCuller and optional SageMloVisibility.
+ */
+#include "sage/sage_stream.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static uint64_t sw_now_ns(void) {
+#if defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    }
+#endif
+    return 0u;
+}
+
+static uint32_t cell_hash(int32_t cx, int32_t cz, uint32_t seed, uint32_t salt) {
+    uint32_t h = (uint32_t)cx * 374761393u ^ (uint32_t)cz * 668265263u ^
+                 seed * 1442695041u ^ salt * 2246822519u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return h ^ (h >> 16u);
+}
+
+static float hash_u01(int32_t cx, int32_t cz, uint32_t seed, uint32_t salt) {
+    return (float)(cell_hash(cx, cz, seed, salt) & 0xFFFFu) * (1.0f / 65536.0f);
+}
+
+/* =========================================================================
+ * Asynchronous Cell Preparation Job (runs off main thread on SageJobPool)
+ * =========================================================================*/
+typedef struct CellPrepJob {
+    int32_t cell_x;
+    int32_t cell_z;
+    float cell_size_m;
+    uint32_t world_seed;
+    int32_t build_sdf;
+    SageAllocator allocator;
+    SageWorldCell prepared;
+    SageMeshVertex* mesh_verts;
+    uint32_t mesh_vcount;
+    uint32_t* mesh_inds;
+    uint32_t mesh_icount;
+    int valid;
+} CellPrepJob;
+
+static void prepare_cell_data(CellPrepJob* job) {
+    SageWorldCell* cell = &job->prepared;
+    memset(cell, 0, sizeof(*cell));
+    cell->cell_x = job->cell_x;
+    cell->cell_z = job->cell_z;
+    cell->state = SAGE_CELL_LOADING;
+
+    sage_terrain_build_tile(job->cell_x, job->cell_z, job->cell_size_m,
+                            job->world_seed, &cell->terrain);
+
+    /* Generate deterministic world props (buildings, towers, boulders) outside highway lane */
+    uint32_t pcount = 6u + (cell_hash(job->cell_x, job->cell_z, job->world_seed, 1u) % 5u);
+    if (pcount > SAGE_STREAM_MAX_CELL_PROPS) pcount = SAGE_STREAM_MAX_CELL_PROPS;
+    cell->prop_count = 0u;
+    for (uint32_t i = 0u; i < pcount; ++i) {
+        float ux = hash_u01(job->cell_x, job->cell_z, job->world_seed, 10u + i * 7u);
+        float uz = hash_u01(job->cell_x, job->cell_z, job->world_seed, 11u + i * 7u);
+        float wx = cell->terrain.origin_x + ux * job->cell_size_m;
+        float wz = cell->terrain.origin_z + uz * job->cell_size_m;
+        /* Keep central highway clear (|X| > 12m) so vehicles can cruise unobstructed */
+        if (fabsf(wx) < 12.0f) wx += (wx >= 0.0f ? 15.0f : -15.0f);
+        float wy = sage_terrain_sample_height(wx, wz, job->world_seed);
+
+        SageCellProp* pr = &cell->props[cell->prop_count++];
+        memset(pr, 0, sizeof(*pr));
+        float sx = 3.5f + hash_u01(job->cell_x, job->cell_z, job->world_seed, 12u + i * 7u) * 8.0f;
+        float sy = 4.5f + hash_u01(job->cell_x, job->cell_z, job->world_seed, 13u + i * 7u) * 16.0f;
+        float sz = 3.5f + hash_u01(job->cell_x, job->cell_z, job->world_seed, 14u + i * 7u) * 8.0f;
+        pr->pos[0] = wx;
+        pr->pos[1] = wy + sy * 0.5f - 0.5f;
+        pr->pos[2] = wz;
+        pr->scale[0] = sx; pr->scale[1] = sy; pr->scale[2] = sz;
+        pr->yaw_rad = hash_u01(job->cell_x, job->cell_z, job->world_seed, 15u + i * 7u) * 6.283185f;
+        pr->bounding_radius_m = 0.5f * sqrtf(sx * sx + sy * sy + sz * sz);
+        pr->last_lod = SAGE_LOD_1;
+        pr->is_occluder = (sx >= 6.0f && sy >= 8.0f) ? 1 : 0;
+
+        /* District color palette */
+        float tint = hash_u01(job->cell_x, job->cell_z, job->world_seed, 16u + i * 7u);
+        if (tint < 0.33f) {
+            pr->color_rgb[0] = 0.72f; pr->color_rgb[1] = 0.58f; pr->color_rgb[2] = 0.46f;
+        } else if (tint < 0.66f) {
+            pr->color_rgb[0] = 0.44f; pr->color_rgb[1] = 0.52f; pr->color_rgb[2] = 0.62f;
+        } else {
+            pr->color_rgb[0] = 0.34f; pr->color_rgb[1] = 0.56f; pr->color_rgb[2] = 0.36f;
+        }
+    }
+
+    /* Cell-wide HLOD cluster proxy */
+    float mid_x = cell->terrain.origin_x + job->cell_size_m * 0.5f;
+    float mid_z = cell->terrain.origin_z + job->cell_size_m * 0.5f;
+    float mid_h = 0.5f * (cell->terrain.min_height_m + cell->terrain.max_height_m);
+    cell->hlod_center[0] = mid_x;
+    cell->hlod_center[1] = mid_h;
+    cell->hlod_center[2] = mid_z;
+    cell->hlod_scale[0] = job->cell_size_m * 0.96f;
+    cell->hlod_scale[1] = fmaxf(4.0f, cell->terrain.max_height_m - cell->terrain.min_height_m + 3.0f);
+    cell->hlod_scale[2] = job->cell_size_m * 0.96f;
+    cell->hlod_color[0] = 0.38f;
+    cell->hlod_color[1] = 0.48f;
+    cell->hlod_color[2] = 0.38f;
+
+    /* Build renderable terrain vertex/index buffers off main thread */
+    (void)sage_terrain_build_mesh_data(&cell->terrain, &job->allocator,
+                                       &job->mesh_verts, &job->mesh_vcount,
+                                       &job->mesh_inds, &job->mesh_icount);
+
+    /* Optional per-cell SAGESDF1 coarse RT proxy (8x4x8 = 256 floats = 1 KiB) */
+    if (job->build_sdf) {
+        SageRtScene* tmp_sc = sage_rt_scene_create(cell->prop_count + 2u, &job->allocator);
+        if (tmp_sc) {
+            for (uint32_t i = 0u; i < cell->prop_count; ++i) {
+                const SageCellProp* pr = &cell->props[i];
+                float mn[3] = { pr->pos[0] - pr->scale[0]*0.5f, pr->pos[1] - pr->scale[1]*0.5f, pr->pos[2] - pr->scale[2]*0.5f };
+                float mx[3] = { pr->pos[0] + pr->scale[0]*0.5f, pr->pos[1] + pr->scale[1]*0.5f, pr->pos[2] + pr->scale[2]*0.5f };
+                sage_rt_scene_add_box(tmp_sc, mn, mx, pr->color_rgb, 0.7f, 0.0f, NULL);
+            }
+            float smin[3] = { cell->terrain.origin_x, cell->terrain.min_height_m - 2.0f, cell->terrain.origin_z };
+            float smax[3] = { cell->terrain.origin_x + job->cell_size_m,
+                              cell->terrain.max_height_m + 18.0f,
+                              cell->terrain.origin_z + job->cell_size_m };
+            if (sage_rt_scene_bake_sdf(tmp_sc, smin, smax, 8u, 4u, 8u) == SAGE_OK) {
+                const SageRtSdfBrick* b = sage_rt_scene_sdf(tmp_sc);
+                if (b && b->distances) {
+                    cell->sdf.allocator = job->allocator;
+                    cell->sdf.header = b->header;
+                    cell->sdf.distances = (float*)sage_alloc(&job->allocator, b->header.physical_bytes);
+                    if (cell->sdf.distances) {
+                        memcpy(cell->sdf.distances, b->distances, b->header.physical_bytes);
+                        cell->has_sdf = 1;
+                    }
+                }
+            }
+            sage_rt_scene_destroy(tmp_sc);
+        }
+    }
+
+    cell->ram_bytes = sizeof(SageWorldCell) +
+                      (cell->has_sdf ? (uint64_t)cell->sdf.header.physical_bytes : 0u);
+    cell->vram_bytes = (uint64_t)job->mesh_vcount * sizeof(SageMeshVertex) +
+                       (uint64_t)job->mesh_icount * sizeof(uint32_t);
+    job->valid = 1;
+}
+
+static void prepare_jobs_parallel(uint32_t begin_i, uint32_t end_i, uint32_t tid, void* raw) {
+    CellPrepJob* jobs = (CellPrepJob*)raw;
+    (void)tid;
+    for (uint32_t i = begin_i; i < end_i; ++i) {
+        prepare_cell_data(&jobs[i]);
+    }
+}
+
+/* =========================================================================
+ * SageStreamWorld Lifecycle & Streaming Update
+ * =========================================================================*/
+struct SageStreamWorld {
+    SageAllocator allocator;
+    SageStreamConfig cfg;
+    SageWorldCell slots[SAGE_STREAM_MAX_RESIDENT_CELLS];
+    int slot_used[SAGE_STREAM_MAX_RESIDENT_CELLS];
+    uint64_t frame_counter;
+    SageStreamStats stats;
+};
+
+SageStreamConfig sage_stream_config_default(void) {
+    SageStreamConfig c;
+    memset(&c, 0, sizeof(c));
+    c.cell_size_m = 128.0f;
+    c.load_radius_cells = 2;
+    c.hlod_radius_cells = 5;
+    c.max_resident_cells = 25u;
+    c.max_commits_per_frame = 2u;
+    c.lookahead_seconds = 1.25f;
+    c.ram_budget_bytes = 16u * 1024u * 1024u;
+    c.vram_budget_bytes = 64u * 1024u * 1024u;
+    c.world_seed = 1337u;
+    c.enable_physics_tiles = 1;
+    c.enable_cell_sdf = 1;
+    return c;
+}
+
+SageStreamWorld* sage_stream_create(const SageStreamConfig* config,
+                                    const SageAllocator* allocator) {
+    SageAllocator alloc = allocator ? *allocator : sage_allocator_default();
+    SageStreamWorld* sw = (SageStreamWorld*)sage_calloc(&alloc, 1u, sizeof(*sw));
+    if (!sw) return NULL;
+    sw->allocator = alloc;
+    sw->cfg = config ? *config : sage_stream_config_default();
+    if (sw->cfg.cell_size_m < 16.0f) sw->cfg.cell_size_m = 128.0f;
+    if (sw->cfg.max_resident_cells == 0u || sw->cfg.max_resident_cells > SAGE_STREAM_MAX_RESIDENT_CELLS) {
+        sw->cfg.max_resident_cells = 25u;
+    }
+    if (sw->cfg.max_commits_per_frame == 0u) sw->cfg.max_commits_per_frame = 1u;
+    return sw;
+}
+
+static void evict_slot(SageStreamWorld* sw, uint32_t idx) {
+    if (!sw->slot_used[idx]) return;
+    SageWorldCell* c = &sw->slots[idx];
+
+    if (sw->cfg.physics && sw->cfg.ecs_world && c->terrain.physics_entity != SAGE_NULL_ENTITY) {
+        (void)sage_phys_body_remove(sw->cfg.physics, c->terrain.physics_entity);
+        (void)sage_ecs_entity_destroy(sw->cfg.ecs_world, c->terrain.physics_entity);
+        c->terrain.physics_entity = SAGE_NULL_ENTITY;
+        if (sw->stats.physics_tiles_active > 0u) sw->stats.physics_tiles_active--;
+    }
+    if (sw->cfg.render3d && c->terrain.render_mesh != 0u) {
+        sage_r3d_mesh_destroy(sw->cfg.render3d, c->terrain.render_mesh);
+        c->terrain.render_mesh = 0u;
+    }
+    if (c->has_sdf) {
+        sage_rt_sdf_destroy(&c->sdf);
+        c->has_sdf = 0;
+        if (sw->stats.sdf_bricks_active > 0u) sw->stats.sdf_bricks_active--;
+    }
+    if (sw->stats.ram_used_bytes >= c->ram_bytes) sw->stats.ram_used_bytes -= c->ram_bytes;
+    else sw->stats.ram_used_bytes = 0u;
+    if (sw->stats.vram_used_bytes >= c->vram_bytes) sw->stats.vram_used_bytes -= c->vram_bytes;
+    else sw->stats.vram_used_bytes = 0u;
+
+    memset(c, 0, sizeof(*c));
+    sw->slot_used[idx] = 0;
+    if (sw->stats.resident_cells > 0u) sw->stats.resident_cells--;
+    sw->stats.total_evictions++;
+}
+
+void sage_stream_destroy(SageStreamWorld* sw) {
+    if (!sw) return;
+    for (uint32_t i = 0u; i < SAGE_STREAM_MAX_RESIDENT_CELLS; ++i) {
+        if (sw->slot_used[i]) evict_slot(sw, i);
+    }
+    SageAllocator alloc = sw->allocator;
+    sage_free(&alloc, sw);
+}
+
+static int find_slot_index(const SageStreamWorld* sw, int32_t cx, int32_t cz) {
+    for (uint32_t i = 0u; i < SAGE_STREAM_MAX_RESIDENT_CELLS; ++i) {
+        if (sw->slot_used[i] && sw->slots[i].cell_x == cx && sw->slots[i].cell_z == cz) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static int find_free_or_lru_slot(SageStreamWorld* sw, int32_t fcx, int32_t fcz) {
+    for (uint32_t i = 0u; i < sw->cfg.max_resident_cells; ++i) {
+        if (!sw->slot_used[i]) return (int)i;
+    }
+    /* Evict farthest / oldest resident cell */
+    int best = -1;
+    int32_t best_dist2 = -1;
+    uint64_t best_frame = UINT64_MAX;
+    for (uint32_t i = 0u; i < sw->cfg.max_resident_cells; ++i) {
+        int32_t dx = sw->slots[i].cell_x - fcx;
+        int32_t dz = sw->slots[i].cell_z - fcz;
+        int32_t d2 = dx * dx + dz * dz;
+        if (d2 > best_dist2 || (d2 == best_dist2 && sw->slots[i].last_used_frame < best_frame)) {
+            best_dist2 = d2;
+            best_frame = sw->slots[i].last_used_frame;
+            best = (int)i;
+        }
+    }
+    if (best >= 0) evict_slot(sw, (uint32_t)best);
+    return best;
+}
+
+static void commit_prepared_cell(SageStreamWorld* sw, CellPrepJob* job, uint32_t slot_idx) {
+    SageWorldCell* dst = &sw->slots[slot_idx];
+    *dst = job->prepared;
+    dst->state = SAGE_CELL_RESIDENT;
+    dst->last_used_frame = sw->frame_counter;
+    sw->slot_used[slot_idx] = 1;
+
+    /* Mount optional nested SAGEPAK2 sub-pack if present in mounted pack (e.g. subpacks/cell_0_0.sagepack) */
+    if (sw->cfg.assets) {
+        char spath[64];
+        snprintf(spath, sizeof(spath), "subpacks/cell_%d_%d.sagepack", dst->cell_x, dst->cell_z);
+        if (sage_asset_mount_subpack(sw->cfg.assets, spath) == SAGE_OK) {
+            dst->subpack_mounted = 1;
+            sw->stats.subpacks_mounted++;
+        }
+    }
+
+    /* Upload terrain mesh to sage_render3d if active */
+    if (sw->cfg.render3d && job->mesh_verts && job->mesh_inds) {
+        SageMeshAssetView mv;
+        memset(&mv, 0, sizeof(mv));
+        mv.vertex_count = job->mesh_vcount;
+        mv.index_count = job->mesh_icount;
+        mv.vertices = job->mesh_verts;
+        mv.indices = job->mesh_inds;
+        float half = sw->cfg.cell_size_m * 0.5f;
+        mv.aabb_min[0] = -half; mv.aabb_min[1] = dst->terrain.min_height_m; mv.aabb_min[2] = -half;
+        mv.aabb_max[0] =  half; mv.aabb_max[1] = dst->terrain.max_height_m; mv.aabb_max[2] =  half;
+        (void)sage_r3d_mesh_create_from_view(sw->cfg.render3d, &mv, &dst->terrain.render_mesh);
+    }
+
+    /* Spawn matching Jolt / Bullet3 static heightfield physics tile */
+    if (sw->cfg.enable_physics_tiles && sw->cfg.physics && sw->cfg.ecs_world) {
+        SageEntity e = sage_ecs_entity_create(sw->cfg.ecs_world);
+        if (e != SAGE_NULL_ENTITY) {
+            SageTransform tf;
+            sage_transform_identity(&tf);
+            tf.position_m[0] = dst->terrain.origin_x + sw->cfg.cell_size_m * 0.5f;
+            tf.position_m[1] = 0.0f;
+            tf.position_m[2] = dst->terrain.origin_z + sw->cfg.cell_size_m * 0.5f;
+            SagePhysicsBody pb;
+            memset(&pb, 0, sizeof(pb));
+            pb.shape = SAGE_PHYSICS_SHAPE_HEIGHTFIELD;
+            pb.flags = SAGE_PHYSICS_BODY_STATIC;
+            pb.collision_layer = SAGE_PHYS_LAYER_STATIC;
+            pb.collision_mask = SAGE_PHYS_MASK_ALL;
+            pb.friction = 0.88f;
+            pb.material_tag = 10u;
+            (void)sage_ecs_transform_set(sw->cfg.ecs_world, e, &tf);
+            (void)sage_ecs_physics_body_set(sw->cfg.ecs_world, e, &pb);
+            float sample_step = sw->cfg.cell_size_m / (float)(dst->terrain.grid_size - 1u);
+            if (sage_phys_body_add_heightfield(sw->cfg.physics, e,
+                                               dst->terrain.heights,
+                                               dst->terrain.grid_size,
+                                               sample_step, 1.0f) == SAGE_OK) {
+                dst->terrain.physics_entity = e;
+                sw->stats.physics_tiles_active++;
+            } else {
+                (void)sage_ecs_entity_destroy(sw->cfg.ecs_world, e);
+            }
+        }
+    }
+
+    sw->stats.resident_cells++;
+    sw->stats.total_loads_completed++;
+    if (dst->has_sdf) sw->stats.sdf_bricks_active++;
+    sw->stats.ram_used_bytes += dst->ram_bytes;
+    sw->stats.vram_used_bytes += dst->vram_bytes;
+    if (sw->stats.ram_used_bytes > sw->stats.ram_peak_bytes) {
+        sw->stats.ram_peak_bytes = sw->stats.ram_used_bytes;
+    }
+    if (sw->stats.vram_used_bytes > sw->stats.vram_peak_bytes) {
+        sw->stats.vram_peak_bytes = sw->stats.vram_used_bytes;
+    }
+}
+
+void sage_stream_update(SageStreamWorld* sw,
+                        const float focus_pos[3],
+                        const float focus_vel[3],
+                        float dt_seconds) {
+    uint64_t t0 = sw_now_ns();
+    (void)dt_seconds;
+    if (!sw || !focus_pos) return;
+    sw->frame_counter++;
+
+    /* Predictive focus point along camera/vehicle velocity */
+    float px = focus_pos[0] + (focus_vel ? focus_vel[0] * sw->cfg.lookahead_seconds : 0.0f);
+    float pz = focus_pos[2] + (focus_vel ? focus_vel[2] * sw->cfg.lookahead_seconds : 0.0f);
+    int32_t fcx = (int32_t)floorf(px / sw->cfg.cell_size_m);
+    int32_t fcz = (int32_t)floorf(pz / sw->cfg.cell_size_m);
+    sw->stats.focus_cell_x = fcx;
+    sw->stats.focus_cell_z = fcz;
+
+    /* 1. Evict out-of-range cells (beyond load_radius + 1) to keep memory flat! */
+    int32_t evict_r = sw->cfg.load_radius_cells + 1;
+    for (uint32_t i = 0u; i < SAGE_STREAM_MAX_RESIDENT_CELLS; ++i) {
+        if (!sw->slot_used[i]) continue;
+        int32_t dx = abs(sw->slots[i].cell_x - fcx);
+        int32_t dz = abs(sw->slots[i].cell_z - fcz);
+        if (dx > evict_r || dz > evict_r) {
+            evict_slot(sw, i);
+        }
+    }
+
+    /* 2. Collect missing cells inside load_radius, sorted closest-first */
+    int32_t r = sw->cfg.load_radius_cells;
+    typedef struct PendingCoord { int32_t cx, cz, dist2; } PendingCoord;
+    PendingCoord missing[SAGE_STREAM_MAX_RESIDENT_CELLS];
+    uint32_t missing_count = 0u;
+
+    for (int32_t dz = -r; dz <= r; ++dz) {
+        for (int32_t dx = -r; dx <= r; ++dx) {
+            int32_t cx = fcx + dx;
+            int32_t cz = fcz + dz;
+            int slot = find_slot_index(sw, cx, cz);
+            if (slot >= 0) {
+                sw->slots[slot].last_used_frame = sw->frame_counter;
+            } else if (missing_count < SAGE_STREAM_MAX_RESIDENT_CELLS) {
+                missing[missing_count].cx = cx;
+                missing[missing_count].cz = cz;
+                missing[missing_count].dist2 = dx * dx + dz * dz;
+                missing_count++;
+            }
+        }
+    }
+
+    /* Simple insertion sort by dist2 (at most 49 items) */
+    for (uint32_t i = 1u; i < missing_count; ++i) {
+        PendingCoord key = missing[i];
+        int j = (int)i - 1;
+        while (j >= 0 && missing[j].dist2 > key.dist2) {
+            missing[j + 1] = missing[j];
+            j--;
+        }
+        missing[j + 1] = key;
+    }
+
+    /* 3. Prepare up to max_commits_per_frame cells asynchronously on SageJobPool */
+    uint32_t to_load = missing_count;
+    if (to_load > sw->cfg.max_commits_per_frame) to_load = sw->cfg.max_commits_per_frame;
+    sw->stats.loading_cells = (missing_count > to_load) ? (missing_count - to_load) : 0u;
+
+    if (to_load > 0u) {
+        CellPrepJob jobs[8];
+        if (to_load > 8u) to_load = 8u;
+        for (uint32_t i = 0u; i < to_load; ++i) {
+            memset(&jobs[i], 0, sizeof(jobs[i]));
+            jobs[i].cell_x = missing[i].cx;
+            jobs[i].cell_z = missing[i].cz;
+            jobs[i].cell_size_m = sw->cfg.cell_size_m;
+            jobs[i].world_seed = sw->cfg.world_seed;
+            jobs[i].build_sdf = sw->cfg.enable_cell_sdf;
+            jobs[i].allocator = sw->allocator;
+        }
+        if (sw->cfg.job_pool && to_load > 1u) {
+            sage_jobs_parallel_for(sw->cfg.job_pool, to_load, 1u, prepare_jobs_parallel, jobs);
+        } else {
+            prepare_jobs_parallel(0u, to_load, 0u, jobs);
+        }
+
+        for (uint32_t i = 0u; i < to_load; ++i) {
+            if (jobs[i].valid) {
+                int slot = find_free_or_lru_slot(sw, fcx, fcz);
+                if (slot >= 0) {
+                    commit_prepared_cell(sw, &jobs[i], (uint32_t)slot);
+                } else if (jobs[i].prepared.has_sdf) {
+                    sage_rt_sdf_destroy(&jobs[i].prepared.sdf);
+                }
+            }
+            sage_free(&sw->allocator, jobs[i].mesh_verts);
+            sage_free(&sw->allocator, jobs[i].mesh_inds);
+        }
+    }
+
+    /* 4. Enforce strict RAM/VRAM ceilings & auto-step SAGETEX1 mip_bias */
+    while ((sw->stats.ram_used_bytes > sw->cfg.ram_budget_bytes ||
+            sw->stats.vram_used_bytes > sw->cfg.vram_budget_bytes) &&
+           sw->stats.resident_cells > 1u) {
+        int lru = find_free_or_lru_slot(sw, fcx, fcz);
+        if (lru < 0) break;
+        if (sw->slot_used[lru]) evict_slot(sw, (uint32_t)lru);
+        else break;
+    }
+
+    if (sw->cfg.assets && sw->cfg.vram_budget_bytes > 0u) {
+        float util = (float)sw->stats.vram_used_bytes / (float)sw->cfg.vram_budget_bytes;
+        uint32_t bias = (util > 0.90f) ? 2u : ((util > 0.70f) ? 1u : 0u);
+        sage_asset_set_texture_mip_bias(sw->cfg.assets, bias);
+        sw->stats.asset_mip_bias = bias;
+    }
+
+    uint64_t t1 = sw_now_ns();
+    double ms = (double)(t1 - t0) / 1e6;
+    sw->stats.last_update_ms = ms;
+    if (ms > sw->stats.max_update_ms) sw->stats.max_update_ms = ms;
+}
+
+void sage_stream_submit_render3d(SageStreamWorld* sw,
+                                 SageRender3D* r3d,
+                                 SageMesh3D prop_lod_meshes[3],
+                                 SageMesh3D hlod_mesh,
+                                 SageStreamCuller* culler,
+                                 const SageMloVisibility* mlo_vis) {
+    if (!sw || !r3d || !culler) return;
+    sw->stats.hlod_cells_drawn = 0u;
+
+    /* If camera is inside a windowless MLO room with exterior hidden, skip exterior world! */
+    if (mlo_vis && !mlo_vis->exterior_visible) {
+        culler->portal_culled += sw->stats.resident_cells;
+        return;
+    }
+
+    /* Pass 1: Register large nearby building props as software Hi-Z occluders */
+    for (uint32_t i = 0u; i < SAGE_STREAM_MAX_RESIDENT_CELLS; ++i) {
+        if (!sw->slot_used[i]) continue;
+        const SageWorldCell* cell = &sw->slots[i];
+        for (uint32_t p = 0u; p < cell->prop_count; ++p) {
+            const SageCellProp* pr = &cell->props[p];
+            if (!pr->is_occluder) continue;
+            float mn[3] = { pr->pos[0] - pr->scale[0]*0.5f, pr->pos[1] - pr->scale[1]*0.5f, pr->pos[2] - pr->scale[2]*0.5f };
+            float mx[3] = { pr->pos[0] + pr->scale[0]*0.5f, pr->pos[1] + pr->scale[1]*0.5f, pr->pos[2] + pr->scale[2]*0.5f };
+            sage_culler_add_occluder_aabb(culler, mn, mx);
+        }
+    }
+
+    /* Pass 2: Submit visible resident terrain tiles & LOD0..LOD2 props */
+    for (uint32_t i = 0u; i < SAGE_STREAM_MAX_RESIDENT_CELLS; ++i) {
+        if (!sw->slot_used[i]) continue;
+        SageWorldCell* cell = &sw->slots[i];
+        float cmin[3] = { cell->terrain.origin_x, cell->terrain.min_height_m - 1.0f, cell->terrain.origin_z };
+        float cmax[3] = { cell->terrain.origin_x + sw->cfg.cell_size_m,
+                          cell->terrain.max_height_m + 24.0f,
+                          cell->terrain.origin_z + sw->cfg.cell_size_m };
+        if (!sage_culler_test_aabb(culler, cmin, cmax)) continue;
+
+        if (cell->terrain.render_mesh != 0u) {
+            SageTransform tf;
+            sage_transform_identity(&tf);
+            tf.position_m[0] = cell->terrain.origin_x + sw->cfg.cell_size_m * 0.5f;
+            tf.position_m[2] = cell->terrain.origin_z + sw->cfg.cell_size_m * 0.5f;
+            SageMaterial3D mat = sage_r3d_material_default();
+            /* Tint terrain subtly by dominant cell elevation/splat blend */
+            float avg_h = 0.5f * (cell->terrain.min_height_m + cell->terrain.max_height_m);
+            float snow = avg_h > 12.0f ? 0.35f : 0.0f;
+            mat.base_color[0] = 0.34f + snow;
+            mat.base_color[1] = 0.48f + snow * 0.8f;
+            mat.base_color[2] = 0.28f + snow * 1.1f;
+            mat.roughness = 0.86f;
+            (void)sage_r3d_submit_mesh(r3d, cell->terrain.render_mesh, &tf, &mat, 0);
+        }
+
+        for (uint32_t p = 0u; p < cell->prop_count; ++p) {
+            SageCellProp* pr = &cell->props[p];
+            float mn[3] = { pr->pos[0] - pr->scale[0]*0.5f, pr->pos[1] - pr->scale[1]*0.5f, pr->pos[2] - pr->scale[2]*0.5f };
+            float mx[3] = { pr->pos[0] + pr->scale[0]*0.5f, pr->pos[1] + pr->scale[1]*0.5f, pr->pos[2] + pr->scale[2]*0.5f };
+            if (!sage_culler_test_aabb(culler, mn, mx)) continue;
+
+            float dx = pr->pos[0] - culler->cam_pos[0];
+            float dy = pr->pos[1] - culler->cam_pos[1];
+            float dz = pr->pos[2] - culler->cam_pos[2];
+            float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+            SageLodTier tier = sage_stream_select_lod(dist, pr->bounding_radius_m, pr->last_lod);
+            pr->last_lod = tier;
+            if (tier >= SAGE_LOD_HLOD_IMPOSTER) continue;
+
+            SageMesh3D mesh = prop_lod_meshes[tier] ? prop_lod_meshes[tier] : prop_lod_meshes[0];
+            if (mesh == 0u) continue;
+            SageTransform tf;
+            sage_transform_identity(&tf);
+            memcpy(tf.position_m, pr->pos, sizeof(float) * 3u);
+            memcpy(tf.scale, pr->scale, sizeof(float) * 3u);
+            tf.rotation_xyzw[1] = sinf(pr->yaw_rad * 0.5f);
+            tf.rotation_xyzw[3] = cosf(pr->yaw_rad * 0.5f);
+            SageMaterial3D mat = sage_r3d_material_default();
+            memcpy(mat.base_color, pr->color_rgb, sizeof(float) * 3u);
+            mat.roughness = 0.72f;
+            (void)sage_r3d_submit_mesh(r3d, mesh, &tf, &mat, (tier == SAGE_LOD_0) ? 1 : 0);
+        }
+    }
+
+    /* Pass 3: Submit distant HLOD/imposter clusters for the unloaded horizon ring */
+    if (hlod_mesh != 0u && sw->cfg.hlod_radius_cells > sw->cfg.load_radius_cells) {
+        int32_t hr = sw->cfg.hlod_radius_cells;
+        int32_t fcx = sw->stats.focus_cell_x;
+        int32_t fcz = sw->stats.focus_cell_z;
+        for (int32_t dz = -hr; dz <= hr; ++dz) {
+            for (int32_t dx = -hr; dx <= hr; ++dx) {
+                int32_t cx = fcx + dx;
+                int32_t cz = fcz + dz;
+                if (find_slot_index(sw, cx, cz) >= 0) continue; /* already resident! */
+                float ox = (float)cx * sw->cfg.cell_size_m;
+                float oz = (float)cz * sw->cfg.cell_size_m;
+                float h_mid = sage_terrain_sample_height(ox + sw->cfg.cell_size_m * 0.5f,
+                                                         oz + sw->cfg.cell_size_m * 0.5f,
+                                                         sw->cfg.world_seed);
+                float mn[3] = { ox, h_mid - 6.0f, oz };
+                float mx[3] = { ox + sw->cfg.cell_size_m, h_mid + 10.0f, oz + sw->cfg.cell_size_m };
+                if (!sage_culler_test_aabb(culler, mn, mx)) continue;
+
+                SageTransform tf;
+                sage_transform_identity(&tf);
+                tf.position_m[0] = ox + sw->cfg.cell_size_m * 0.5f;
+                tf.position_m[1] = h_mid - 2.0f;
+                tf.position_m[2] = oz + sw->cfg.cell_size_m * 0.5f;
+                tf.scale[0] = sw->cfg.cell_size_m * 0.98f;
+                tf.scale[1] = 8.0f;
+                tf.scale[2] = sw->cfg.cell_size_m * 0.98f;
+                SageMaterial3D mat = sage_r3d_material_default();
+                mat.base_color[0] = 0.42f; mat.base_color[1] = 0.50f; mat.base_color[2] = 0.44f;
+                mat.roughness = 0.92f;
+                (void)sage_r3d_submit_mesh(r3d, hlod_mesh, &tf, &mat, 0);
+                sw->stats.hlod_cells_drawn++;
+            }
+        }
+    }
+}
+
+const SageWorldCell* sage_stream_find_cell(const SageStreamWorld* sw,
+                                           int32_t cell_x,
+                                           int32_t cell_z) {
+    if (!sw) return NULL;
+    int idx = find_slot_index(sw, cell_x, cell_z);
+    return (idx >= 0) ? &sw->slots[idx] : NULL;
+}
+
+void sage_stream_get_stats(const SageStreamWorld* sw, SageStreamStats* out_stats) {
+    if (!sw || !out_stats) return;
+    *out_stats = sw->stats;
+}

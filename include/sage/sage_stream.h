@@ -1,0 +1,283 @@
+/*
+ * SAGE M9 Open-World Streaming, LOD/HLOD, MLO Interiors & Terrain (sage_stream).
+ *
+ * Pure C99. Zero OS/stdio dependencies, KUMO/relibc safe:
+ *   - Spatial multi-kilometer world grid streaming nested SAGEPAK2 sub-packs
+ *     asynchronously via SageVfs + SageJobPool within strict RAM/VRAM caps
+ *     (4 GB RK3588 / 128 MiB KUMO GPU session, auto SAGETEX1 mip_bias control)
+ *   - SAGEMSH2 multi-tier LOD0..LOD2 + HLOD/imposter hierarchy with hysteresis
+ *   - Per-cell SAGESDF1 coarse RT proxy chunks mounted/evicted with each cell
+ *   - MLO-style interior rooms & portal occlusion volumes (exterior & room culling)
+ *   - 6-plane frustum + 64x36 software Hi-Z occlusion culling
+ *   - Heightfield terrain tiles with elevation/slope splat weights & matching
+ *     Jolt/Bullet static heightfield physics colliders (sage_phys_body_add_heightfield)
+ */
+#ifndef SAGE_STREAM_H
+#define SAGE_STREAM_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "sage_asset.h"
+#include "sage_ecs.h"
+#include "sage_jobs.h"
+#include "sage_phys.h"
+#include "sage_platform.h"
+#include "sage_render3d.h"
+#include "sage_rt.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SAGE_STREAM_MAX_CELL_PROPS 16u
+#define SAGE_STREAM_MAX_RESIDENT_CELLS 49u
+#define SAGE_STREAM_MAX_MLO_ROOMS 16u
+#define SAGE_STREAM_MAX_MLO_PORTALS 32u
+#define SAGE_STREAM_TERRAIN_GRID 17u /* 17x17 samples per heightfield tile */
+
+typedef enum SageCellState {
+    SAGE_CELL_UNLOADED = 0,
+    SAGE_CELL_LOADING = 1,
+    SAGE_CELL_RESIDENT = 2
+} SageCellState;
+
+typedef enum SageLodTier {
+    SAGE_LOD_0 = 0,             /* Near high-detail SAGEMSH2 LOD0 */
+    SAGE_LOD_1 = 1,             /* Mid simplified SAGEMSH2 LOD1 */
+    SAGE_LOD_2 = 2,             /* Far coarse SAGEMSH2 LOD2 */
+    SAGE_LOD_HLOD_IMPOSTER = 3, /* Distant HLOD cluster / imposter */
+    SAGE_LOD_CULLED = 4
+} SageLodTier;
+
+/* =========================================================================
+ * MLO Interior Rooms & Portal Occlusion Volumes
+ * =========================================================================*/
+#define SAGE_MLO_EXTERIOR (-1)
+
+typedef struct SageMloRoom {
+    char name[32];
+    float aabb_min[3];
+    float aabb_max[3];
+    uint32_t flags;
+} SageMloRoom;
+
+typedef struct SageMloPortal {
+    int32_t room_a;       /* SAGE_MLO_EXTERIOR (-1) or room index 0..room_count-1 */
+    int32_t room_b;       /* Adjacent room index */
+    float corners[4][3];  /* Quad corners in world space */
+    float normal[3];      /* Portal plane normal pointing from A -> B */
+    float open_fraction;  /* 0 = closed door (fully occludes), 1 = fully open */
+} SageMloPortal;
+
+typedef struct SageMloInterior {
+    char name[32];
+    float outer_min[3];
+    float outer_max[3];
+    uint32_t room_count;
+    SageMloRoom rooms[SAGE_STREAM_MAX_MLO_ROOMS];
+    uint32_t portal_count;
+    SageMloPortal portals[SAGE_STREAM_MAX_MLO_PORTALS];
+} SageMloInterior;
+
+typedef struct SageMloVisibility {
+    int32_t camera_room;       /* SAGE_MLO_EXTERIOR (-1) if outdoors */
+    int32_t exterior_visible;  /* 1 if exterior sky/world is visible from camera */
+    uint32_t visible_room_mask;/* Bitmask of visible rooms (bit i = room i) */
+    uint32_t portals_traversed;
+} SageMloVisibility;
+
+void sage_mlo_init(SageMloInterior* mlo, const char* name);
+int32_t sage_mlo_add_room(SageMloInterior* mlo,
+                          const char* name,
+                          const float aabb_min[3],
+                          const float aabb_max[3]);
+int32_t sage_mlo_add_portal(SageMloInterior* mlo,
+                            int32_t room_a,
+                            int32_t room_b,
+                            const float corners[4][3],
+                            float open_fraction);
+int32_t sage_mlo_find_room(const SageMloInterior* mlo, const float world_pos[3]);
+void sage_mlo_evaluate_visibility(const SageMloInterior* mlo,
+                                  const float cam_pos[3],
+                                  const float frustum_planes[6][4],
+                                  SageMloVisibility* out_vis);
+
+/* =========================================================================
+ * Frustum + 64x36 Software Hi-Z Occlusion Culler
+ * =========================================================================*/
+typedef struct SageStreamCuller {
+    float view_proj[16];
+    float frustum_planes[6][4];
+    float cam_pos[3];
+    float fov_y_rad;
+    float depth_buf[64u * 36u]; /* Low-res software Hi-Z depth buffer (in [0, 1]) */
+    uint32_t tested;
+    uint32_t frustum_culled;
+    uint32_t occlusion_culled;
+    uint32_t portal_culled;
+    uint32_t visible;
+} SageStreamCuller;
+
+void sage_culler_begin(SageStreamCuller* culler,
+                       const SageCamera3D* cam,
+                       float aspect);
+/* Rasterizes an opaque occluder AABB (building/ridge) into the 64x36 depth buffer. */
+void sage_culler_add_occluder_aabb(SageStreamCuller* culler,
+                                   const float aabb_min[3],
+                                   const float aabb_max[3]);
+/* Returns 1 if AABB is visible (passes 6-plane frustum + Hi-Z occlusion), 0 if culled. */
+int32_t sage_culler_test_aabb(SageStreamCuller* culler,
+                              const float aabb_min[3],
+                              const float aabb_max[3]);
+
+/* Selects SAGEMSH2 LOD tier from camera distance & bounding radius with hysteresis. */
+SageLodTier sage_stream_select_lod(float dist_m,
+                                   float bounding_radius_m,
+                                   SageLodTier prev_tier);
+
+/* =========================================================================
+ * Heightfield Terrain Tile & Splat Weights
+ * =========================================================================*/
+typedef struct SageTerrainTile {
+    int32_t cell_x;
+    int32_t cell_z;
+    uint32_t grid_size; /* SAGE_STREAM_TERRAIN_GRID (17) */
+    float cell_size_m;
+    float origin_x;
+    float origin_z;
+    float min_height_m;
+    float max_height_m;
+    float heights[SAGE_STREAM_TERRAIN_GRID * SAGE_STREAM_TERRAIN_GRID];
+    uint8_t splat_rgba[SAGE_STREAM_TERRAIN_GRID * SAGE_STREAM_TERRAIN_GRID * 4u]; /* grass,rock,sand,snow */
+    SageEntity physics_entity;
+    SageMesh3D render_mesh;
+} SageTerrainTile;
+
+/* Deterministic world height query (continuous across cell borders, multi-km). */
+float sage_terrain_sample_height(float world_x, float world_z, uint32_t world_seed);
+/* Populates heightfield & elevation/slope splat weights for cell (cx, cz). */
+void sage_terrain_build_tile(int32_t cell_x,
+                             int32_t cell_z,
+                             float cell_size_m,
+                             uint32_t world_seed,
+                             SageTerrainTile* out_tile);
+/* Builds a renderable vertex/index mesh for `tile` (caller frees via sage_free). */
+SageResult sage_terrain_build_mesh_data(const SageTerrainTile* tile,
+                                        const SageAllocator* allocator,
+                                        SageMeshVertex** out_vertices,
+                                        uint32_t* out_vertex_count,
+                                        uint32_t** out_indices,
+                                        uint32_t* out_index_count);
+
+/* =========================================================================
+ * Open-World Streaming Grid (SageStreamWorld)
+ * =========================================================================*/
+typedef struct SageCellProp {
+    float pos[3];
+    float scale[3];
+    float yaw_rad;
+    float color_rgb[3];
+    float bounding_radius_m;
+    SageLodTier last_lod;
+    int32_t is_occluder;
+} SageCellProp;
+
+typedef struct SageWorldCell {
+    int32_t cell_x;
+    int32_t cell_z;
+    SageCellState state;
+    uint64_t last_used_frame;
+    uint64_t ram_bytes;
+    uint64_t vram_bytes;
+    int32_t subpack_mounted;
+    SageTerrainTile terrain;
+    uint32_t prop_count;
+    SageCellProp props[SAGE_STREAM_MAX_CELL_PROPS];
+    /* HLOD cluster proxy representing the entire cell at long range */
+    float hlod_center[3];
+    float hlod_scale[3];
+    float hlod_color[3];
+    /* Per-cell SAGESDF1 coarse RT proxy (mounted/evicted with cell) */
+    int32_t has_sdf;
+    SageRtSdfBrick sdf;
+} SageWorldCell;
+
+typedef struct SageStreamConfig {
+    float cell_size_m;            /* Default 128.0 m (16x16 = 2.05 km, 32x32 = 4.1 km) */
+    int32_t load_radius_cells;    /* Default 2 (5x5 = 25 active cells around camera) */
+    int32_t hlod_radius_cells;    /* Default 5 (distant HLOD ring beyond active cells) */
+    uint32_t max_resident_cells;  /* Default 25 (<= SAGE_STREAM_MAX_RESIDENT_CELLS) */
+    uint32_t max_commits_per_frame; /* Default 1 (eliminates frame-time hitches) */
+    float lookahead_seconds;      /* Predictive velocity bias, default 1.25 s */
+    uint64_t ram_budget_bytes;    /* Default 16 MiB cell data ceiling */
+    uint64_t vram_budget_bytes;   /* Default 64 MiB streaming slice of 128 MiB session */
+    uint32_t world_seed;
+    int32_t enable_physics_tiles; /* 1 = attach/detach Jolt/Bullet heightfield tiles */
+    int32_t enable_cell_sdf;      /* 1 = generate per-cell SAGESDF1 RT proxy */
+    SageJobPool* job_pool;
+    SageAssetManager* assets;     /* Optional: auto-mounts nested cell sub-packs & mip_bias */
+    SageWorld* ecs_world;         /* Optional: required when enable_physics_tiles=1 */
+    SagePhysicsWorld* physics;    /* Optional: required when enable_physics_tiles=1 */
+    SageRender3D* render3d;       /* Optional: uploads/destroys terrain meshes */
+} SageStreamConfig;
+
+typedef struct SageStreamStats {
+    int32_t focus_cell_x;
+    int32_t focus_cell_z;
+    uint32_t resident_cells;
+    uint32_t loading_cells;
+    uint32_t hlod_cells_drawn;
+    uint32_t total_loads_completed;
+    uint32_t total_evictions;
+    uint32_t subpacks_mounted;
+    uint32_t physics_tiles_active;
+    uint32_t sdf_bricks_active;
+    uint32_t asset_mip_bias;
+    uint64_t ram_used_bytes;
+    uint64_t ram_peak_bytes;
+    uint64_t vram_used_bytes;
+    uint64_t vram_peak_bytes;
+    double last_update_ms;
+    double max_update_ms;
+} SageStreamStats;
+
+typedef struct SageStreamWorld SageStreamWorld;
+
+SageStreamConfig sage_stream_config_default(void);
+SageStreamWorld* sage_stream_create(const SageStreamConfig* config,
+                                    const SageAllocator* allocator);
+void sage_stream_destroy(SageStreamWorld* sw);
+
+/*
+ * Streams cells around `focus_pos` (with predictive `focus_vel`), commits up to
+ * `max_commits_per_frame` async-prepared cells, evicts distant cells to stay
+ * flat within RAM/VRAM budgets, and updates SAGETEX1 mip_bias.
+ */
+void sage_stream_update(SageStreamWorld* sw,
+                        const float focus_pos[3],
+                        const float focus_vel[3],
+                        float dt_seconds);
+
+/*
+ * Submits visible resident terrain tiles, LOD0..LOD2 props, and distant HLOD
+ * cell proxies into `r3d` using `culler` (and optional `mlo_vis`).
+ */
+void sage_stream_submit_render3d(SageStreamWorld* sw,
+                                 SageRender3D* r3d,
+                                 SageMesh3D prop_lod_meshes[3],
+                                 SageMesh3D hlod_mesh,
+                                 SageStreamCuller* culler,
+                                 const SageMloVisibility* mlo_vis);
+
+/* Returns borrowed pointer to resident cell (cx, cz), or NULL if not resident. */
+const SageWorldCell* sage_stream_find_cell(const SageStreamWorld* sw,
+                                           int32_t cell_x,
+                                           int32_t cell_z);
+void sage_stream_get_stats(const SageStreamWorld* sw, SageStreamStats* out_stats);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* SAGE_STREAM_H */

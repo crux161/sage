@@ -117,17 +117,25 @@ Vulkan Compute), RK3588 NPU 8-byte/pixel INT8 feature tensor packing, and
 pluggable `SageRayTracerOps` / `SageDenoiserOps` vtables ready for M13 hardware
 RT (Immortalis-G720, Metal 3, CUDA/OptiX) and NPU offload.
 
+`sage_stream` ([sage_stream.h](include/sage/sage_stream.h)) delivers M9
+Open-World Streaming & LOD: async multi-kilometer spatial cell streaming over
+`SageJobPool` and nested `.sagepack` sub-packs within flat RAM/VRAM budgets,
+multi-tier LOD0..LOD2 + horizon HLOD clusters, per-cell `SAGESDF1` RT proxies,
+MLO-style interior room & portal occlusion volumes, 6-plane frustum + 64×36
+software Hi-Z occlusion culling, and continuous heightfield terrain with ASTC
+splat maps and matching Jolt/Bullet heightfield physics tiles.
+
 Build the subsystems and SDL3 demos (`sage_sdl3_demo`, `sage_arena3d_demo`,
 `sage_sky_demo`, `sage_vehicle_demo`, `sage_ragdoll_demo`, `sage_audio_demo`,
-and `sage_rt_demo`) with:
+`sage_rt_demo`, and `sage_openworld_demo`) with:
 
 ```sh
 cmake -S . -B build \
   -DCMAKE_PREFIX_PATH="$(brew --prefix sdl3)" \
   -DSAGE_BUILD_SDL3_DEMO=ON \
   -DSAGE_BUILD_SDL3_AUDIO=ON
-cmake --build build --target sage_sdl3_demo sage_arena3d_demo sage_sky_demo sage_vehicle_demo sage_ragdoll_demo sage_audio_demo sage_rt_demo
-./build/sage_rt_demo --backend=vulkan
+cmake --build build --target sage_sdl3_demo sage_arena3d_demo sage_sky_demo sage_vehicle_demo sage_ragdoll_demo sage_audio_demo sage_rt_demo sage_openworld_demo
+./build/sage_openworld_demo --backend=vulkan
 ```
 
 For a build without SDL3, leave both SDL3 options off and build/test the core targets:
