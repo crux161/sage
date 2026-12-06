@@ -1,0 +1,99 @@
+#version 450
+/*
+ * SAGE M8.5 Unified SVGF Spatio-Temporal Denoiser (Vulkan Compute, Mali-G610).
+ *
+ * Tuned to Arm Mali-G610 Odin oTRM (Valhall v10):
+ *   - 8x8 = 64-thread workgroups (4 Valhall warps, optimal 2D cache locality)
+ *   - Pass mode 0/2: temporal reprojection using 2D motion vectors + disocclusion check
+ *   - Pass mode 1  : 5x5 à-trous edge-avoiding wavelet filter (step sizes 1, 2, 4)
+ */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform SvgfPc {
+    uvec4 dims;   /* width, height, step_size, pass_mode (0=temporal, 1=atrous, 2=init_hist) */
+    vec4 weights; /* temporal_alpha, phi_normal, phi_depth, phi_luma */
+} PC;
+
+layout(std430, set = 0, binding = 0) readonly  buffer SrcBuf    { vec4 src_col[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf    { vec4 dst_col[]; };
+layout(std430, set = 0, binding = 2)           buffer HistBuf   { vec4 hist_col[]; };
+layout(std430, set = 0, binding = 3) readonly  buffer GbufNr    { vec4 gbuf_nr[]; };
+layout(std430, set = 0, binding = 4) readonly  buffer GbufAd    { vec4 gbuf_ad[]; };
+layout(std430, set = 0, binding = 5)           buffer PrevNdBuf { vec4 prev_nd[]; };
+layout(std430, set = 0, binding = 6) readonly  buffer MotionBuf { vec2 motion_xy[]; };
+
+float luma3(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    uint w = PC.dims.x;
+    uint h = PC.dims.y;
+    if (x >= w || y >= h) return;
+    uint idx = y * w + x;
+
+    uint mode = PC.dims.w;
+    if (mode == 0u || mode == 2u) {
+        /* Temporal accumulation pass */
+        vec4 cur = src_col[idx];
+        float depth = gbuf_ad[idx].w;
+        vec3 nrm = gbuf_nr[idx].xyz;
+        vec4 out_c = cur;
+
+        if (mode == 0u && depth > 0.0) {
+            vec2 uv = (vec2(float(x) + 0.5, float(y) + 0.5) / vec2(float(w), float(h))) + motion_xy[idx];
+            ivec2 hp = ivec2(floor(uv * vec2(float(w), float(h))));
+            if (hp.x >= 0 && hp.x < int(w) && hp.y >= 0 && hp.y < int(h)) {
+                uint hidx = uint(hp.y) * w + uint(hp.x);
+                vec4 pnd = prev_nd[hidx];
+                if (pnd.w > 0.0 && abs(pnd.w - depth) < depth * 0.12 + 0.15 && dot(nrm, pnd.xyz) > 0.85) {
+                    float a = clamp(PC.weights.x, 0.02, 1.0);
+                    out_c = vec4(mix(hist_col[hidx].rgb, cur.rgb, a), 1.0);
+                }
+            }
+        }
+        dst_col[idx] = out_c;
+        hist_col[idx] = out_c;
+        prev_nd[idx] = vec4(nrm, depth);
+        return;
+    }
+
+    /* À-trous edge-avoiding wavelet pass */
+    float depth0 = gbuf_ad[idx].w;
+    if (depth0 <= 0.0) {
+        dst_col[idx] = src_col[idx];
+        return;
+    }
+    vec3 n0 = gbuf_nr[idx].xyz;
+    vec3 c0 = src_col[idx].rgb;
+    float l0 = luma3(c0);
+    int step_sz = int(PC.dims.z);
+    const float kW[3] = float[3](1.0, 2.0 / 3.0, 1.0 / 6.0);
+
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        int ny = int(y) + dy * step_sz;
+        if (ny < 0 || ny >= int(h)) continue;
+        float ky = kW[abs(dy)];
+        for (int dx = -2; dx <= 2; ++dx) {
+            int nx = int(x) + dx * step_sz;
+            if (nx < 0 || nx >= int(w)) continue;
+            uint nidx = uint(ny) * w + uint(nx);
+            float depth1 = gbuf_ad[nidx].w;
+            if (depth1 <= 0.0) continue;
+            vec3 n1 = gbuf_nr[nidx].xyz;
+            vec3 c1 = src_col[nidx].rgb;
+            float wn = pow(max(0.0, dot(n0, n1)), PC.weights.y);
+            float dz = abs(depth0 - depth1) / (max(depth0, 0.25) * 0.12);
+            float wd = exp(-dz * PC.weights.z);
+            float wl = exp(-abs(l0 - luma3(c1)) / max(PC.weights.w * 0.35 + 0.08, 0.08));
+            float wt = kW[abs(dx)] * ky * wn * wd * wl;
+            acc += c1 * wt;
+            wsum += wt;
+        }
+    }
+    dst_col[idx] = (wsum > 1e-6) ? vec4(acc / wsum, 1.0) : vec4(c0, 1.0);
+}

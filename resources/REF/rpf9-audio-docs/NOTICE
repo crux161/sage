@@ -1,0 +1,28 @@
+# NOTICE
+
+## rpf9-audio
+
+Copyright (c) 2026 rpf9-audio contributors. Licensed under the MIT License; see
+`LICENSE`.
+
+## Inspiration
+
+The RPF9 header layout notes and the general carve-instead-of-decrypt approach
+were informed by the earlier `rpf9-extract` Rust prototype, which was released
+under the Unlicense. No source code from that project is included here; this is
+an independent Python implementation with different parsing, block handling,
+streaming, and CLI behavior.
+
+## libopus (optional)
+
+Decoding can load a locally installed **libopus** shared library through
+`ctypes`. libopus is developed by the Xiph.Org Foundation and is distributed
+under the BSD 3-Clause license. It is **not** bundled, downloaded, or
+redistributed by this project. If you install libopus separately, its license
+and notices apply to that installation.
+
+## Test fixtures
+
+All files used by the test suite are generated synthetically at test time. The
+repository contains no game data, audio, keys, cover art, broadcast listings,
+or catalogue metadata.

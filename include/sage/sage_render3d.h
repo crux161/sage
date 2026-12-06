@@ -1,0 +1,299 @@
+/*
+ * SAGE M4 Tile-Friendly 3D PBR Renderer (sage_render3d).
+ *
+ * Pure C99 public API tuned for Arm Mali-G610 (Valhall / panvk, 128 MiB budget)
+ * and desktop Vulkan 1.2 / OpenGL 3.3 Core / GLES 3.1 / CPU Ink:
+ *   - Camera, frustum culling (6-plane AABB), SAGEMSH2 LOD selection
+ *   - Compact GPU-instanced Forward+ metallic-roughness PBR (GGX + Smith + Fresnel)
+ *   - Directional sun shadow map (D32_FLOAT + 3x3 PCF soft shadows)
+ *   - Single-pass combined HDR post-processing (bloom, exposure, ACES/AgX, LUT)
+ *   - Immediate-mode 3D debug draw (lines, AABBs, rays, grid, physics wireframes)
+ *   - Persistent pipeline cache hooks & 128 MiB VRAM residency/mip-bias budgeter
+ */
+#ifndef SAGE_RENDER3D_H
+#define SAGE_RENDER3D_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "sage_asset.h"
+#include "sage_ecs.h"
+#include "sage_gpu.h"
+#include "sage_phys.h"
+#include "sage_sky.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SAGE_R3D_INVALID_MESH ((uint32_t)0u)
+#define SAGE_R3D_MAX_MESHES 64u
+#define SAGE_R3D_MAX_POINT_LIGHTS 16u
+#define SAGE_R3D_MAX_INSTANCES_PER_BATCH 128u
+#define SAGE_R3D_MAX_DEBUG_LINES 4096u
+
+typedef uint32_t SageMesh3D;
+
+typedef enum SageTonemapMode {
+    SAGE_TONEMAP_ACES = 0,
+    SAGE_TONEMAP_AGX = 1
+} SageTonemapMode;
+
+/* =========================================================================
+ * Pure-C99 3D Math, Matrices & Frustum Culling (column-major, right-handed)
+ * =========================================================================*/
+typedef struct SageMat4 {
+    float m[16]; /* Column-major: col c, row r -> m[c * 4 + r] */
+} SageMat4;
+
+typedef struct SageFrustum3D {
+    float planes[6][4]; /* Normalized (nx, ny, nz, d), pointing inward */
+} SageFrustum3D;
+
+void sage_mat4_identity(SageMat4* out);
+void sage_mat4_mul(const SageMat4* a, const SageMat4* b, SageMat4* out);
+void sage_mat4_look_at(const float eye[3],
+                       const float target[3],
+                       const float up[3],
+                       SageMat4* out);
+/* Right-handed perspective projecting Z to [0, 1] (Vulkan) or [-1, 1] (GL). */
+void sage_mat4_perspective(float fov_y_radians,
+                           float aspect,
+                           float z_near,
+                           float z_far,
+                           int flip_y_vulkan,
+                           int zero_to_one_z,
+                           SageMat4* out);
+void sage_mat4_ortho(float left,
+                     float right,
+                     float bottom,
+                     float top,
+                     float z_near,
+                     float z_far,
+                     int flip_y_vulkan,
+                     int zero_to_one_z,
+                     SageMat4* out);
+void sage_frustum_extract(const SageMat4* view_proj, int zero_to_one_z, SageFrustum3D* out);
+int sage_frustum_intersects_aabb(const SageFrustum3D* frustum,
+                                 const float aabb_min[3],
+                                 const float aabb_max[3]);
+
+/* =========================================================================
+ * Scene Descriptors: Camera, Material, Lights, Post-Processing, Stats
+ * =========================================================================*/
+typedef struct SageCamera3D {
+    float position[3];
+    float target[3];
+    float up[3];
+    float fov_y_degrees;
+    float near_plane;
+    float far_plane;
+} SageCamera3D;
+
+typedef struct SageMaterial3D {
+    float base_color[4]; /* Linear RGBA */
+    float metallic;      /* [0, 1] */
+    float roughness;     /* [0.04, 1] */
+    float emissive;      /* Scalar HDR emissive multiplier on base_color */
+    float ao;            /* [0, 1], default 1.0 */
+} SageMaterial3D;
+
+typedef struct SageSunLight3D {
+    float direction[3];  /* Direction light travels (normalized internally) */
+    float color[3];      /* Linear RGB */
+    float intensity;
+    float shadow_extent; /* Half-width of orthographic shadow frustum (meters) */
+    float shadow_bias;
+    int32_t cast_shadows;
+} SageSunLight3D;
+
+typedef struct SagePointLight3D {
+    float position[3];
+    float radius;
+    float color[3];
+    float intensity;
+} SagePointLight3D;
+
+typedef struct SagePostConfig3D {
+    SageTonemapMode tonemap;
+    float exposure;        /* Default 1.0 */
+    float bloom_threshold; /* Default 1.1 */
+    float bloom_strength;  /* Default 0.28 */
+    float saturation;      /* Color grading saturation, default 1.06 */
+    float vignette;        /* Default 0.18 */
+} SagePostConfig3D;
+
+typedef struct SageRender3DConfig {
+    int32_t width;
+    int32_t height;
+    int32_t shadow_map_size; /* 0 selects 1024; Mali-friendly 512..2048 */
+    int32_t use_swapchain;   /* 1 = present to swapchain; 0 = offscreen RGBA8 */
+    int32_t enable_shadows;
+    int32_t enable_hdr_post;
+} SageRender3DConfig;
+
+typedef struct SageRender3DStats {
+    uint32_t draw_calls;
+    uint32_t instances_submitted;
+    uint32_t instances_drawn;
+    uint32_t instances_culled;
+    uint32_t triangles_drawn;
+    uint32_t debug_lines;
+    uint32_t active_point_lights;
+    uint32_t active_mip_bias;
+    uint64_t vram_used_bytes;
+    uint64_t vram_budget_bytes;
+    uint64_t asset_physical_bytes;
+    double gpu_time_ms;
+} SageRender3DStats;
+
+/* Optional shader bundle loaded from SAGEPAK2 via SageAssetManager. */
+typedef struct SageRender3DShaders {
+    SageShaderAssetView shadow_vs;
+    SageShaderAssetView shadow_fs;
+    SageShaderAssetView pbr_vs;
+    SageShaderAssetView pbr_fs;
+    SageShaderAssetView debug_vs;
+    SageShaderAssetView debug_fs;
+    SageShaderAssetView post_vs;
+    SageShaderAssetView post_fs;
+    /* Optional M5 volumetric sky & bilateral upsample shaders (zero = disabled). */
+    SageShaderAssetView sky_vol_vs;
+    SageShaderAssetView sky_vol_fs;
+    SageShaderAssetView sky_comp_vs;
+    SageShaderAssetView sky_comp_fs;
+} SageRender3DShaders;
+
+/* =========================================================================
+ * Renderer Lifecycle & Resources
+ * =========================================================================*/
+typedef struct SageRender3D SageRender3D;
+
+SageRender3DConfig sage_r3d_config_default(void);
+SageCamera3D sage_r3d_camera_default(void);
+SageMaterial3D sage_r3d_material_default(void);
+SageSunLight3D sage_r3d_sun_default(void);
+SagePostConfig3D sage_r3d_post_default(void);
+
+SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
+                              const SageRender3DConfig* config,
+                              const SageRender3DShaders* shaders,
+                              const SageAllocator* allocator);
+void sage_r3d_destroy(SageRender3D* r3d);
+
+SageResult sage_r3d_resize(SageRender3D* r3d, int32_t width, int32_t height);
+
+/* Mesh creation from SAGEMSH2 asset view or built-in procedural generators. */
+SageResult sage_r3d_mesh_create_from_view(SageRender3D* r3d,
+                                          const SageMeshAssetView* view,
+                                          SageMesh3D* out_mesh);
+SageResult sage_r3d_mesh_create_box(SageRender3D* r3d,
+                                    float sx, float sy, float sz,
+                                    SageMesh3D* out_mesh);
+SageResult sage_r3d_mesh_create_sphere(SageRender3D* r3d,
+                                       float radius,
+                                       uint32_t stacks,
+                                       uint32_t slices,
+                                       SageMesh3D* out_mesh);
+SageResult sage_r3d_mesh_create_plane(SageRender3D* r3d,
+                                      float width,
+                                      float depth,
+                                      SageMesh3D* out_mesh);
+void sage_r3d_mesh_destroy(SageRender3D* r3d, SageMesh3D mesh);
+
+/* =========================================================================
+ * Frame Submission (Frustum Culling, Instancing, Lights, Debug Draw)
+ * =========================================================================*/
+void sage_r3d_begin_scene(SageRender3D* r3d,
+                          const SageCamera3D* camera,
+                          const SageSunLight3D* sun,
+                          const SagePostConfig3D* post);
+
+void sage_r3d_set_sky_colors(SageRender3D* r3d,
+                             const float zenith_rgb[3],
+                             const float horizon_rgb[3],
+                             const float ground_rgb[3]);
+
+/*
+ * M5 Volumetric Sky & Atmosphere integration:
+ *   - Attaches a live SageSky instance for quarter-res raymarched clouds,
+ *     Hillaire-style sky, branching lightning, cloud ground shadows & fog.
+ *   - sage_r3d_sun_from_sky() builds a matching SageSunLight3D (day sun or night moon).
+ *   - sage_r3d_set_cloud_map_rgba8() optionally overrides the baked CloudMapA/B
+ *     with a SAGETEX1 texture loaded from SAGEPAK2.
+ */
+void sage_r3d_set_sky(SageRender3D* r3d, const SageSky* sky);
+void sage_r3d_sun_from_sky(const SageSky* sky, SageSunLight3D* out_sun);
+SageResult sage_r3d_set_cloud_map_rgba8(SageRender3D* r3d,
+                                        const uint8_t* rgba,
+                                        uint32_t width,
+                                        uint32_t height);
+
+SageResult sage_r3d_add_point_light(SageRender3D* r3d, const SagePointLight3D* light);
+
+/* Submits a single mesh instance (frustum-culled and batched by mesh). */
+SageResult sage_r3d_submit_mesh(SageRender3D* r3d,
+                                SageMesh3D mesh,
+                                const SageTransform* transform,
+                                const SageMaterial3D* material,
+                                int32_t cast_shadow);
+
+/* Immediate-mode 3D debug draw (rendered with depth test inside the PBR pass). */
+void sage_r3d_debug_line(SageRender3D* r3d,
+                         const float a[3],
+                         const float b[3],
+                         const float color_rgb[3]);
+void sage_r3d_debug_aabb(SageRender3D* r3d,
+                         const float aabb_min[3],
+                         const float aabb_max[3],
+                         const float color_rgb[3]);
+void sage_r3d_debug_ray(SageRender3D* r3d,
+                        const float origin[3],
+                        const float dir[3],
+                        float length,
+                        const float color_rgb[3]);
+void sage_r3d_debug_grid(SageRender3D* r3d,
+                         float half_extent,
+                         float spacing,
+                         float y_height,
+                         const float color_rgb[3]);
+/* Draws wireframes for all SagePhysicsBody entities in `world`. */
+void sage_r3d_debug_physics_world(SageRender3D* r3d,
+                                  SageWorld* world,
+                                  const float dynamic_rgb[3],
+                                  const float static_rgb[3]);
+
+/*
+ * Executes Shadow Pass -> Tile-Friendly HDR PBR + Debug Pass -> Single-Pass
+ * Combined Post-Processing Pass. If `use_swapchain == 0`, renders to an
+ * internal RGBA8 target retrievable via sage_r3d_readback_rgba8().
+ */
+SageResult sage_r3d_render(SageRender3D* r3d);
+
+/*
+ * Optional overlay hook invoked inside the final swapchain/output pass after
+ * post-processing (e.g. for 2D sprites / HUD overlays).
+ */
+typedef SageResult (*SageRender3DOverlayFn)(SageGpuDevice* gpu,
+                                            SageGpuRenderPass pass,
+                                            int32_t width,
+                                            int32_t height,
+                                            void* user_data);
+void sage_r3d_set_overlay_callback(SageRender3D* r3d,
+                                   SageRender3DOverlayFn fn,
+                                   void* user_data);
+
+/* Reads back the final post-processed RGBA8 image when use_swapchain == 0. */
+SageResult sage_r3d_readback_rgba8(SageRender3D* r3d,
+                                   uint8_t* out_rgba,
+                                   int32_t stride_bytes);
+
+/* Updates VRAM residency budget & auto-adjusts asset_mgr texture mip_bias. */
+void sage_r3d_update_residency(SageRender3D* r3d, SageAssetManager* asset_mgr);
+void sage_r3d_get_stats(const SageRender3D* r3d, SageRender3DStats* out_stats);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* SAGE_RENDER3D_H */

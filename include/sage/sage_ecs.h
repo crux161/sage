@@ -47,6 +47,12 @@ typedef struct SageWorldConfig {
     uint32_t max_entities; /* 0 selects 4096; maximum is SAGE_MAX_ENTITIES. */
     float fixed_step_seconds; /* 0 selects 1/60 second. */
     uint32_t max_fixed_steps_per_frame; /* 0 selects 8; maximum is 64. */
+    /*
+     * Upper bound on the delta any single sage_ecs_advance() call accepts, so
+     * stalls (window drags, breakpoints, app suspend) do not produce huge
+     * frame-phase deltas. 0 selects 0.1 seconds.
+     */
+    float max_frame_delta_seconds;
 } SageWorldConfig;
 
 SageWorldConfig sage_ecs_config_default(void);
@@ -68,6 +74,15 @@ typedef struct SageTransform {
 
 void sage_transform_identity(SageTransform* transform);
 
+/*
+ * Blends two transforms: positions and scales lerp, rotations take the
+ * shortest-arc normalized lerp. t is clamped to [0, 1]. out may alias a or b.
+ */
+void sage_transform_lerp(const SageTransform* a,
+                         const SageTransform* b,
+                         float t,
+                         SageTransform* out);
+
 typedef struct SageRenderBinding {
     uint32_t shader_id;
     uint32_t material_id;
@@ -77,7 +92,11 @@ typedef struct SageRenderBinding {
 typedef enum SagePhysicsShape {
     SAGE_PHYSICS_SHAPE_BOX = 1,
     SAGE_PHYSICS_SHAPE_SPHERE = 2,
-    SAGE_PHYSICS_SHAPE_CAPSULE = 3
+    SAGE_PHYSICS_SHAPE_CAPSULE = 3,
+    SAGE_PHYSICS_SHAPE_CONVEX_HULL = 4,
+    SAGE_PHYSICS_SHAPE_MESH = 5,
+    SAGE_PHYSICS_SHAPE_HEIGHTFIELD = 6,
+    SAGE_PHYSICS_SHAPE_COMPOUND = 7
 } SagePhysicsShape;
 
 typedef enum SagePhysicsBodyFlags {
@@ -90,13 +109,16 @@ typedef struct SagePhysicsBody {
     SagePhysicsShape shape;
     uint32_t flags;
     uint32_t material_tag;
+    /* 32-bit collision layer & mask (0 defaults to layer=1, mask=0xFFFFFFFF). */
+    uint32_t collision_layer;
+    uint32_t collision_mask;
     float mass_kg;
     float friction; /* Non-negative friction coefficient. */
     float restitution; /* Bounciness in [0, 1]. */
     /* Box half-extents; sphere radius in x; capsule radius in x and half-height in y. */
     /* Physics dimensions are explicit and do not inherit transform scale. */
     float dimensions_m[3];
-    /* Opaque adapter handle. SAGE headers do not expose Bullet types. */
+    /* Opaque adapter handle. SAGE headers do not expose Bullet/Jolt types. */
     uint64_t backend_handle;
 } SagePhysicsBody;
 
@@ -179,7 +201,8 @@ SageResult sage_ecs_system_unregister(SageWorld* world,
 
 /*
  * Runs input once, fixed update zero or more times, then events and render
- * once. Frame-level phases receive frame_delta_seconds; fixed update receives
+ * once. frame_delta_seconds is first clamped to max_frame_delta_seconds.
+ * Frame-level phases receive the clamped delta; fixed update receives
  * the configured fixed step. Excess catch-up time beyond the configured step
  * limit is discarded to avoid an unbounded spiral of updates. Structural
  * changes and system registration from inside callbacks return SAGE_ERR_BUSY;
@@ -187,6 +210,24 @@ SageResult sage_ecs_system_unregister(SageWorld* world,
  * the next frame.
  */
 SageResult sage_ecs_advance(SageWorld* world, float frame_delta_seconds);
+
+/*
+ * Render interpolation support. The world keeps a copy of every transform as
+ * it was before the most recent fixed update, parallel to the transform view
+ * (same entities, same order, same count). Blend previous -> current by
+ * sage_ecs_interpolation() to render smoothly at any display refresh rate.
+ *
+ * Setting a transform with sage_ecs_transform_set() outside sage_ecs_advance()
+ * snaps its previous copy as well (teleport). For smooth motion, move
+ * entities during SAGE_PHASE_FIXED_UPDATE.
+ */
+SageResult sage_ecs_transform_previous_view(SageWorld* world, SageTransformView* out_view);
+
+/* Clamped delta accepted by the most recent sage_ecs_advance() call. */
+float sage_ecs_last_frame_delta(const SageWorld* world);
+/* Fixed updates run by the most recent sage_ecs_advance() call. */
+uint32_t sage_ecs_last_fixed_steps(const SageWorld* world);
+float sage_ecs_fixed_step(const SageWorld* world);
 uint64_t sage_ecs_frame_index(const SageWorld* world);
 uint64_t sage_ecs_simulation_tick(const SageWorld* world);
 float sage_ecs_interpolation(const SageWorld* world);

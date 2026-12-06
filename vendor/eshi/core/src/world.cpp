@@ -18,6 +18,12 @@
 #include <string>
 #include <vector>
 
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+#define ESHI_HAS_EXCEPTIONS 1
+#else
+#define ESHI_HAS_EXCEPTIONS 0
+#endif
+
 namespace {
 
 const int32_t kNoSlot = -1;
@@ -399,7 +405,9 @@ extern "C" EshiWorld* eshi_world_create(const EshiConfig* in_cfg) {
     EshiWorld* w = new (std::nothrow) EshiWorld();
     if (!w) return NULL;
 
+#if ESHI_HAS_EXCEPTIONS
     try {
+#endif
         w->backend_vtable = vtable;
         w->backend = NULL;
         w->scene = NULL;
@@ -444,10 +452,12 @@ extern "C" EshiWorld* eshi_world_create(const EshiConfig* in_cfg) {
         insert_system(w, "motion",    ESHI_ORDER_MOTION,        system_motion,    NULL);
         insert_system(w, "bounds",    ESHI_ORDER_MOTION + 1,    system_bounds,    NULL);
         insert_system(w, "collision", ESHI_ORDER_COLLISION,     system_collision, NULL);
+#if ESHI_HAS_EXCEPTIONS
     } catch (...) {
         delete w;
         return NULL;
     }
+#endif
 
     return w;
 }
@@ -675,11 +685,15 @@ extern "C" EshiVelocityView eshi_view_velocities(EshiWorld* w) {
 extern "C" EshiResult eshi_system_add(EshiWorld* w, const char* name, int32_t order,
                                       EshiSystemFn fn, void* user) {
     if (!w || !fn) return ESHI_ERR_INVALID;
+#if ESHI_HAS_EXCEPTIONS
     try {
         insert_system(w, name, order, fn, user);
     } catch (...) {
         return ESHI_ERR_NOMEM;
     }
+#else
+    insert_system(w, name, order, fn, user);
+#endif
     return ESHI_OK;
 }
 
@@ -740,12 +754,17 @@ extern "C" EshiResult eshi_material_set(EshiWorld* w, const EshiMaterial* materi
     }
 
     EshiBackend* backend = NULL;
+#if ESHI_HAS_EXCEPTIONS
     try {
         backend = w->backend_vtable->create(w->cfg.width, w->cfg.height,
                                             material->source_path, material->package_path);
     } catch (...) {
         return ESHI_ERR_NOMEM;
     }
+#else
+    backend = w->backend_vtable->create(w->cfg.width, w->cfg.height,
+                                        material->source_path, material->package_path);
+#endif
     if (!backend) return ESHI_ERR_UNSUPPORTED;
 
     w->backend = backend;
@@ -756,6 +775,7 @@ extern "C" EshiResult eshi_material_set(EshiWorld* w, const EshiMaterial* materi
 extern "C" EshiResult eshi_render(EshiWorld* w, uint8_t* pixels, int32_t stride, float time) {
     if (!w || !pixels || stride <= 0) return ESHI_ERR_INVALID;
     if (!w->backend) return ESHI_ERR_INVALID;
+#if ESHI_HAS_EXCEPTIONS
     try {
         return w->backend_vtable->render(w->backend, pixels, stride, time,
                                          w->material.cpu_shader,
@@ -766,6 +786,12 @@ extern "C" EshiResult eshi_render(EshiWorld* w, uint8_t* pixels, int32_t stride,
     } catch (...) {
         return ESHI_ERR_INVALID;
     }
+#else
+    return w->backend_vtable->render(w->backend, pixels, stride, time,
+                                     w->material.cpu_shader,
+                                     w->material.uniform_data,
+                                     w->material.uniform_size);
+#endif
 }
 
 /* ===========================================================================
@@ -774,7 +800,9 @@ extern "C" EshiResult eshi_render(EshiWorld* w, uint8_t* pixels, int32_t stride,
 extern "C" void eshi_tick(EshiWorld* w, float dt) {
     if (!w) return;
 
+#if ESHI_HAS_EXCEPTIONS
     try {
+#endif
         w->accumulator += dt;
 
         /*
@@ -797,6 +825,7 @@ extern "C" void eshi_tick(EshiWorld* w, float dt) {
         }
 
         if (steps == kMaxSteps) w->accumulator = 0.0f;
+#if ESHI_HAS_EXCEPTIONS
     } catch (...) {
         /* The legacy void signature cannot report a system/allocation failure.
          * Contain it at the C boundary and discard catch-up work; result-bearing
@@ -804,6 +833,7 @@ extern "C" void eshi_tick(EshiWorld* w, float dt) {
         w->accumulator = 0.0f;
         w->collisions.clear();
     }
+#endif
 }
 
 extern "C" uint64_t eshi_frame_index(const EshiWorld* w) { return w ? w->frame : 0; }

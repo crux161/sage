@@ -1,0 +1,40 @@
+#version 310 es
+precision highp float;
+precision highp int;
+layout(std140, binding = 7) uniform SagePushConstants {
+    float res_x;
+    float res_y;
+    float time_s;
+    uint count_and_mats;
+    vec4 geom[6];
+} pc;
+layout(location = 0) out vec4 out_rgba;
+void main() {
+    float ppm = min(pc.res_x / 16.0, pc.res_y / 9.0);
+    float x_m = (gl_FragCoord.x - 0.5 * pc.res_x) / ppm;
+    float y_m = (gl_FragCoord.y - 0.5 * pc.res_y) / ppm;
+    float ny_bg = gl_FragCoord.y / pc.res_y;
+    vec3 color = vec3(0.84 - 0.04 * ny_bg, 0.86 - 0.02 * ny_bg, 0.83 + 0.01 * ny_bg);
+    if (abs(x_m) < 0.04 && abs(y_m) < 4.1 && mod(y_m + 4.5, 0.6) < 0.35) {
+        color = vec3(0.70, 0.74, 0.71);
+    }
+    uint count = pc.count_and_mats & 0xFu;
+    for (uint i = 0u; i < 6u; ++i) {
+        if (i >= count) break;
+        vec4 g = pc.geom[i];
+        float half_x = abs(g.z);
+        float half_y = abs(g.w);
+        if (half_x <= 0.0 || half_y <= 0.0) continue;
+        float dx = x_m - g.x;
+        float dy = y_m - g.y;
+        bool hit = (g.z > 0.0)
+            ? (abs(dx) <= half_x && abs(dy) <= half_y)
+            : ((dx / half_x) * (dx / half_x) + (dy / half_y) * (dy / half_y) <= 1.0);
+        if (!hit) continue;
+        uint mat = (pc.count_and_mats >> (4u + 4u * i)) & 0xFu;
+        if (mat == 2u) color = vec3(0.92, 0.34, 0.14);
+        else if (mat == 3u) color = vec3(0.36, 0.45, 0.48);
+        else color = vec3(0.12, 0.54, 0.66);
+    }
+    out_rgba = vec4(color, 1.0);
+}

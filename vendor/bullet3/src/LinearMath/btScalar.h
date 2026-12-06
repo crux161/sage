@@ -232,7 +232,7 @@ inline int btIsDoublePrecision()
 							#include <emmintrin.h>
 						#endif
 					#endif //BT_USE_SSE
-				#elif defined( __ARM_NEON__ )
+				#elif defined( __ARM_NEON__ ) || defined( __ARM_NEON )
 					#ifdef __clang__
 						#define BT_USE_NEON 1
 						#define BT_USE_SIMD_VECTOR3
@@ -277,14 +277,20 @@ inline int btIsDoublePrecision()
 
 			#else//__APPLE__
 
-				#define SIMD_FORCE_INLINE inline
-				///@todo: check out alignment methods for other platforms/compilers
-				///#define ATTRIBUTE_ALIGNED16(a) a __attribute__ ((aligned (16)))
-				///#define ATTRIBUTE_ALIGNED64(a) a __attribute__ ((aligned (64)))
-				///#define ATTRIBUTE_ALIGNED128(a) a __attribute__ ((aligned (128)))
-				#define ATTRIBUTE_ALIGNED16(a) a
-				#define ATTRIBUTE_ALIGNED64(a) a
-				#define ATTRIBUTE_ALIGNED128(a) a
+				#if !defined(BT_USE_DOUBLE_PRECISION) && !defined(BT_NO_SIMD) && defined(__aarch64__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)) && defined(__clang__)
+					#define BT_USE_NEON 1
+					#define BT_USE_SIMD_VECTOR3
+					#include <arm_neon.h>
+					#define SIMD_FORCE_INLINE inline __attribute__ ((always_inline))
+					#define ATTRIBUTE_ALIGNED16(a) a __attribute__ ((aligned (16)))
+					#define ATTRIBUTE_ALIGNED64(a) a __attribute__ ((aligned (64)))
+					#define ATTRIBUTE_ALIGNED128(a) a __attribute__ ((aligned (128)))
+				#else
+					#define SIMD_FORCE_INLINE inline
+					#define ATTRIBUTE_ALIGNED16(a) a
+					#define ATTRIBUTE_ALIGNED64(a) a
+					#define ATTRIBUTE_ALIGNED128(a) a
+				#endif
 				#ifndef assert
 				#include <assert.h>
 				#endif

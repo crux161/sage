@@ -1,21 +1,56 @@
 # Vendored sources
 
-These source snapshots are copied into SAGE without upstream Git history. Keep
-the upstream license files with their code and update the revision below when
-refreshing a snapshot.
+These source snapshots are copied into SAGE without upstream Git history (except
+`Jolt/`, which is tracked as a Git submodule). Keep the upstream license files
+with their code and update the revision below when refreshing a snapshot.
 
-| Directory | Upstream | Revision | License |
-| --- | --- | --- | --- |
-| `eshi/` | <https://github.com/crux161/eshi> | `aefcb49d8c3c601f959ffc9b9e5891749644d35d` | MIT |
-| `libsumi/` | <https://github.com/crux161/libsumi> | `717a8dcab5bb1786984c80a1d7934fb291908216` | MIT |
-| `bullet3/` | <https://github.com/bulletphysics/bullet3> | `d3afe76132fc76b0f9b2359cbaef47a3766e7fbb` (3.27) | zlib |
+| Directory | Upstream | Revision | License | Scope |
+| --- | --- | --- | --- | --- |
+| `eshi/` | <https://github.com/crux161/eshi> | `aefcb49d8c3c601f959ffc9b9e5891749644d35d` | MIT | Runtime |
+| `libsumi/` | <https://github.com/crux161/libsumi> | `717a8dcab5bb1786984c80a1d7934fb291908216` | MIT | Runtime |
+| `Jolt/` | <https://github.com/jrouwe/JoltPhysics> | `879106b09be5a88bc68a6316ee5acabd5d28934b` (5.7.0, submodule) | MIT | Runtime |
+| `bullet3/` | <https://github.com/bulletphysics/bullet3> | `d3afe76132fc76b0f9b2359cbaef47a3766e7fbb` (3.27) | zlib | Runtime (fallback) |
+| `miniaudio/` | <https://github.com/mackron/miniaudio> | `877ea4a7c2601c7b0f2a44e83dfac42e6470fea6` (0.11.26) | Public Domain / MIT-0 | Runtime + Host |
+| `cgltf/` | <https://github.com/jkuhlmann/cgltf> | `9306d4479d7f975843bd57350a434344c16df28e` (1.9) | MIT | Host (`sage_pack`) |
+| `xxhash/` | <https://github.com/Cyan4973/xxHash> | `2ec67caeb18ec15ae60c0853174331089acddfc0` | BSD-2-Clause | Runtime + Host |
+| `lz4/` | <https://github.com/lz4/lz4> | `e04b4e2a86fa54aea5f7ac7c24d221be2a2b57ea` | BSD-2-Clause | Runtime (`lz4.c`) + Host (`lz4hc.c`) |
+| `zstd/` | <https://github.com/facebook/zstd> | `539a64c423710895e49be290d5aefc384409e137` | BSD-3-Clause | Runtime (`zstddeclib.c`) + Host (`zstd.c`) |
+| `qoa/` | <https://github.com/phoboslab/qoa> | `93b0680030d1312e7a2829e53272353cc1de6ece` | MIT | Runtime + Host |
+| `meshoptimizer/` | <https://github.com/zeux/meshoptimizer> | `a225a5772c29aef9fc8c182791dcaba048817cf9` | MIT | Runtime (decoders) + Host (full) |
+| `bc7enc_rdo/` | <https://github.com/richgel999/bc7enc_rdo> | `b9438627eef73a1157e84201b6fa6eb2ffd6d9f0` | Public Domain / MIT | Host (`sage_pack`) |
+| `astc-encoder/` | <https://github.com/ARM-software/astc-encoder> | `81e5c226290870dfdb64dda428837326b7a671f8` | Apache-2.0 | Host (`sage_pack`) |
 
-The Bullet3 snapshot is intentionally limited to `src/LinearMath`,
-`src/BulletCollision`, `src/BulletDynamics`, and the `btBulletCollisionCommon.h`
-and `btBulletDynamicsCommon.h` umbrella headers. Bullet examples, demos,
-extras, soft-body code, and other modules are not included.
+## Notes
 
-Eshi expects libsumi at a relative path when building. From `vendor/eshi`, the
-top-level `vendor/libsumi` checkout is `../libsumi`; the upstream build supports
-passing this path with `-Dsumi-path=../libsumi` for Zig builds or
-`SUMI_PATH=../libsumi` for Make builds.
+- **`Jolt/`** is tracked as a Git submodule and is SAGE's default physics backend
+  (`SAGE_PHYSICS_BACKEND=JOLT`, built with exceptions, RTTI, object stream, debug
+  renderer, profiler, and GPU compute backends disabled). `bullet3/` remains
+  available as a compile-time fallback (`-DSAGE_PHYSICS_BACKEND=BULLET`).
+- **`miniaudio/`** contains `miniaudio.h`, `LICENSE`, and a small `miniaudio.c`
+  translation unit. On desktop targets it builds with native OS audio backends;
+  on KUMO / NIMBUS (`CMAKE_SYSTEM_NAME=Generic` or `-DSAGE_MINIAUDIO_NO_DEVICE_IO=ON`),
+  it defines `MA_NO_DEVICE_IO`, `MA_NO_RUNTIME_LINKING`, and `MA_NO_THREADING` so
+  its decoders, resamplers, and node graph compile cleanly against `relibc`.
+- **`zstd/`** contains upstream's official single-file amalgamations generated
+  via `build/single_file_libs/create_single_file_decoder.sh` (`zstddeclib.c`,
+  linked into runtime targets including KUMO `relibc`) and
+  `create_single_file_library.sh` (`zstd.c`, linked only into host `sage_pack`).
+- **`lz4/`** splits runtime block decompression (`sage_lz4` -> `lz4.c`) from
+  offline high-compression packing (`sage_lz4_hc` -> `lz4hc.c`, host only).
+- **`xxhash/`** (`xxhash.h`) and **`qoa/`** (`qoa.h`) are header-only pure-C99
+  libraries usable across desktop and KUMO `relibc` with zero OS dependencies.
+- **`meshoptimizer/`** splits into `sage_meshopt_dec` (minimal `-fno-exceptions
+  -fno-rtti` runtime vertex/index/meshlet decoder) and `sage_meshopt` (full
+  offline vertex-cache, overdraw, LOD simplifier, and meshlet builder for
+  `sage_pack`).
+- **`bc7enc_rdo/`** contains the C++ RDO BC1–BC7 encoder/decoder library
+  sources (including its bundled `lodepng` [zlib] and `miniz.h` [MIT] helpers
+  required by `utils.cpp`, excluding `ispc.exe` and test drivers) and is built
+  only on host toolchains for `sage_pack`.
+- **`astc-encoder/`** contains only the core `Source/astcenc*.{h,cpp}` library
+  sources (no CLI, fuzzers, or test harnesses) and is built only on host
+  toolchains for `sage_pack`.
+- **`bullet3/`** is intentionally limited to `src/LinearMath`,
+  `src/BulletCollision`, `src/BulletDynamics`, and the `btBulletCollisionCommon.h`
+  and `btBulletDynamicsCommon.h` umbrella headers.
+- **`eshi/`** expects `libsumi` at `../libsumi`.

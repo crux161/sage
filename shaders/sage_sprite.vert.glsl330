@@ -1,0 +1,36 @@
+#version 330 core
+layout(std140) uniform SagePushConstants {
+    float res_x;
+    float res_y;
+    float pos_x;
+    float pos_y;
+    float size_x;
+    float size_y;
+    float uv_u0;
+    float uv_v0;
+    float uv_u1;
+    float uv_v1;
+    float tint_r;
+    float tint_a;
+};
+
+out vec2 v_uv;
+
+void main() {
+    vec2 corners[6];
+    corners[0] = vec2(-0.5, -0.5);
+    corners[1] = vec2( 0.5, -0.5);
+    corners[2] = vec2( 0.5,  0.5);
+    corners[3] = vec2(-0.5, -0.5);
+    corners[4] = vec2( 0.5,  0.5);
+    corners[5] = vec2(-0.5,  0.5);
+    vec2 c = corners[gl_VertexID % 6];
+    float ppm = min(res_x / 16.0, res_y / 9.0);
+    float wx = pos_x + c.x * size_x;
+    float wy = pos_y + c.y * size_y;
+    float ndc_x = (wx * ppm) / (0.5 * res_x);
+    float ndc_y = (wy * ppm) / (0.5 * res_y);
+    gl_Position = vec4(ndc_x, ndc_y, 0.0, 1.0);
+    v_uv = vec2(mix(uv_u0, uv_u1, c.x + 0.5),
+                mix(uv_v1, uv_v0, c.y + 0.5));
+}

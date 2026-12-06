@@ -27,6 +27,12 @@
 #include <new>
 #include <vector>
 
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+#define ESHI_HAS_EXCEPTIONS 1
+#else
+#define ESHI_HAS_EXCEPTIONS 0
+#endif
+
 namespace {
 
 /*
@@ -145,6 +151,7 @@ int32_t insert_node(EshiWorld* w, EshiSceneState* scene, uint32_t key) {
     node.seen = scene->epoch;
 
     const int32_t index = (int32_t)scene->nodes.size();
+#if ESHI_HAS_EXCEPTIONS
     try {
         scene->nodes.push_back(node);
     } catch (...) {
@@ -158,6 +165,10 @@ int32_t insert_node(EshiWorld* w, EshiSceneState* scene, uint32_t key) {
         eshi_entity_destroy(w, entity);
         throw;
     }
+#else
+    scene->nodes.push_back(node);
+    scene->lookup[key] = index;
+#endif
     return index;
 }
 
@@ -411,11 +422,15 @@ extern "C" EshiResult eshi_commands_reserve(EshiWorld* w, uint32_t words) {
     if (!scene) return ESHI_ERR_NOMEM;
     if (scene->commands.size() >= words) return ESHI_OK;
 
+#if ESHI_HAS_EXCEPTIONS
     try {
         scene->commands.resize(words, 0u);
     } catch (...) {
         return ESHI_ERR_NOMEM;
     }
+#else
+    scene->commands.resize(words, 0u);
+#endif
     return ESHI_OK;
 }
 
@@ -441,11 +456,15 @@ extern "C" EshiResult eshi_commands_submit(EshiWorld* w, const uint32_t* words,
 
     EshiSceneState* scene = scene_of(w);
     if (!scene) return ESHI_ERR_NOMEM;
+#if ESHI_HAS_EXCEPTIONS
     try {
         return decode(w, scene, words, word_count, out_applied);
     } catch (...) {
         return ESHI_ERR_NOMEM;
     }
+#else
+    return decode(w, scene, words, word_count, out_applied);
+#endif
 }
 
 extern "C" EshiResult eshi_commands_flush(EshiWorld* w, uint32_t word_count,
@@ -458,11 +477,15 @@ extern "C" EshiResult eshi_commands_flush(EshiWorld* w, uint32_t word_count,
     if (word_count > scene->commands.size()) return ESHI_ERR_LIMIT;
     if (word_count == 0) return ESHI_OK;
 
+#if ESHI_HAS_EXCEPTIONS
     try {
         return decode(w, scene, &scene->commands[0], word_count, out_applied);
     } catch (...) {
         return ESHI_ERR_NOMEM;
     }
+#else
+    return decode(w, scene, &scene->commands[0], word_count, out_applied);
+#endif
 }
 
 /* ===========================================================================
@@ -514,11 +537,15 @@ extern "C" EshiResult eshi_events_reserve(EshiWorld* w, uint32_t words) {
     EshiSceneState* scene = scene_of(w);
     if (!scene) return ESHI_ERR_NOMEM;
     if (scene->events.size() < words) {
+#if ESHI_HAS_EXCEPTIONS
         try {
             scene->events.resize(words, 0u);
         } catch (...) {
             return ESHI_ERR_NOMEM;
         }
+#else
+        scene->events.resize(words, 0u);
+#endif
     }
     return ESHI_OK;
 }

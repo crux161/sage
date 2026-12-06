@@ -1,4 +1,5 @@
 #include "sage/sage_ecs.h"
+#include "sage/sage_build_info.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -9,6 +10,7 @@
 #define SAGE_DEFAULT_FIXED_STEP (1.0f / 60.0f)
 #define SAGE_DEFAULT_MAX_STEPS 8u
 #define SAGE_MAX_STEPS 64u
+#define SAGE_DEFAULT_MAX_FRAME_DELTA 0.1f
 
 typedef enum SagePoolId {
     SAGE_POOL_TRANSFORM = 0,
@@ -22,6 +24,9 @@ typedef struct SageComponentPool {
     SageEntity* entities;
     uint32_t* sparse;
     void* components;
+    /* Optional mirror of components, kept in the same dense order. */
+    void* shadow;
+    int wants_shadow;
     uint32_t count;
     uint32_t capacity;
     size_t component_size;
@@ -51,6 +56,9 @@ struct SageWorld {
 
     float fixed_step_seconds;
     uint32_t max_fixed_steps_per_frame;
+    float max_frame_delta_seconds;
+    float last_frame_delta_seconds;
+    uint32_t last_fixed_steps;
     double accumulator_seconds;
     uint64_t frame_index;
     uint64_t simulation_tick;
@@ -76,7 +84,12 @@ static void pool_destroy(SageComponentPool* pool) {
     free(pool->entities);
     free(pool->sparse);
     free(pool->components);
-    memset(pool, 0, sizeof(*pool));
+    free(pool->shadow);
+    {
+        int wants_shadow = pool->wants_shadow;
+        memset(pool, 0, sizeof(*pool));
+        pool->wants_shadow = wants_shadow;
+    }
 }
 
 static SageResult pool_init(SageComponentPool* pool,
@@ -85,6 +98,7 @@ static SageResult pool_init(SageComponentPool* pool,
     SageEntity* entities;
     uint32_t* sparse;
     void* components;
+    void* shadow = NULL;
 
     if (pool->components) return SAGE_OK;
     if (!capacity || !component_size) return SAGE_ERR_ARGUMENT;
@@ -96,16 +110,19 @@ static SageResult pool_init(SageComponentPool* pool,
     entities = (SageEntity*)malloc((size_t)capacity * sizeof(*entities));
     sparse = (uint32_t*)calloc((size_t)capacity + 1u, sizeof(*sparse));
     components = malloc((size_t)capacity * component_size);
-    if (!entities || !sparse || !components) {
+    if (pool->wants_shadow) shadow = malloc((size_t)capacity * component_size);
+    if (!entities || !sparse || !components || (pool->wants_shadow && !shadow)) {
         free(entities);
         free(sparse);
         free(components);
+        free(shadow);
         return SAGE_ERR_NOMEM;
     }
 
     pool->entities = entities;
     pool->sparse = sparse;
     pool->components = components;
+    pool->shadow = shadow;
     pool->capacity = capacity;
     pool->component_size = component_size;
     return SAGE_OK;
@@ -131,6 +148,10 @@ static const void* pool_get(const SageComponentPool* pool, SageEntity entity) {
            (size_t)dense * pool->component_size;
 }
 
+static void* pool_slot(void* base, const SageComponentPool* pool, uint32_t dense) {
+    return (unsigned char*)base + (size_t)dense * pool->component_size;
+}
+
 static SageResult pool_set(SageComponentPool* pool,
                            uint32_t max_entities,
                            SageEntity entity,
@@ -144,9 +165,10 @@ static SageResult pool_set(SageComponentPool* pool,
     if (!component) return SAGE_ERR_ARGUMENT;
     dense = pool_dense_index(pool, entity);
     if (dense != UINT32_MAX) {
-        memcpy((unsigned char*)pool->components +
-                   (size_t)dense * pool->component_size,
-               component, pool->component_size);
+        memcpy(pool_slot(pool->components, pool, dense), component, pool->component_size);
+        /* Writes outside advance are teleports: snap the shadow too. */
+        if (pool->shadow && !stepping)
+            memcpy(pool_slot(pool->shadow, pool, dense), component, pool->component_size);
         return SAGE_OK;
     }
     if (stepping) return SAGE_ERR_BUSY;
@@ -158,57 +180,42 @@ static SageResult pool_set(SageComponentPool* pool,
     dense = pool->count++;
     pool->entities[dense] = entity;
     pool->sparse[index] = dense + 1u;
-    memcpy((unsigned char*)pool->components +
-               (size_t)dense * pool->component_size,
-           component, pool->component_size);
+    memcpy(pool_slot(pool->components, pool, dense), component, pool->component_size);
+    if (pool->shadow)
+        memcpy(pool_slot(pool->shadow, pool, dense), component, pool->component_size);
     return SAGE_OK;
+}
+
+static void pool_swap_remove(SageComponentPool* pool, SageEntity entity, uint32_t dense) {
+    uint32_t last = pool->count - 1u;
+    pool->sparse[SAGE_ENTITY_INDEX(entity)] = 0;
+    if (dense != last) {
+        SageEntity moved = pool->entities[last];
+        pool->entities[dense] = moved;
+        pool->sparse[SAGE_ENTITY_INDEX(moved)] = dense + 1u;
+        memcpy(pool_slot(pool->components, pool, dense),
+               pool_slot(pool->components, pool, last), pool->component_size);
+        if (pool->shadow) {
+            memcpy(pool_slot(pool->shadow, pool, dense),
+                   pool_slot(pool->shadow, pool, last), pool->component_size);
+        }
+    }
+    pool->count--;
 }
 
 static SageResult pool_remove(SageComponentPool* pool, SageEntity entity, int stepping) {
     uint32_t dense = pool_dense_index(pool, entity);
-    uint32_t last;
-    uint32_t moved_index;
 
     if (dense == UINT32_MAX) return SAGE_ERR_NOT_FOUND;
     if (stepping) return SAGE_ERR_BUSY;
-
-    last = pool->count - 1u;
-    pool->sparse[SAGE_ENTITY_INDEX(entity)] = 0;
-    if (dense != last) {
-        SageEntity moved = pool->entities[last];
-        moved_index = SAGE_ENTITY_INDEX(moved);
-        pool->entities[dense] = moved;
-        pool->sparse[moved_index] = dense + 1u;
-        memcpy((unsigned char*)pool->components +
-                   (size_t)dense * pool->component_size,
-               (unsigned char*)pool->components +
-                   (size_t)last * pool->component_size,
-               pool->component_size);
-    }
-    pool->count--;
+    pool_swap_remove(pool, entity, dense);
     return SAGE_OK;
 }
 
 static void pool_remove_if_present(SageComponentPool* pool, SageEntity entity) {
     uint32_t dense = pool_dense_index(pool, entity);
-    uint32_t last;
-    uint32_t moved_index;
-
     if (dense == UINT32_MAX) return;
-    last = pool->count - 1u;
-    pool->sparse[SAGE_ENTITY_INDEX(entity)] = 0;
-    if (dense != last) {
-        SageEntity moved = pool->entities[last];
-        moved_index = SAGE_ENTITY_INDEX(moved);
-        pool->entities[dense] = moved;
-        pool->sparse[moved_index] = dense + 1u;
-        memcpy((unsigned char*)pool->components +
-                   (size_t)dense * pool->component_size,
-               (unsigned char*)pool->components +
-                   (size_t)last * pool->component_size,
-               pool->component_size);
-    }
-    pool->count--;
+    pool_swap_remove(pool, entity, dense);
 }
 
 static SageResult component_set(SageWorld* world,
@@ -266,6 +273,7 @@ SageWorldConfig sage_ecs_config_default(void) {
     config.max_entities = SAGE_DEFAULT_MAX_ENTITIES;
     config.fixed_step_seconds = SAGE_DEFAULT_FIXED_STEP;
     config.max_fixed_steps_per_frame = SAGE_DEFAULT_MAX_STEPS;
+    config.max_frame_delta_seconds = SAGE_DEFAULT_MAX_FRAME_DELTA;
     return config;
 }
 
@@ -278,8 +286,11 @@ SageWorld* sage_ecs_world_create(const SageWorldConfig* input_config) {
     if (config.fixed_step_seconds == 0.0f) config.fixed_step_seconds = SAGE_DEFAULT_FIXED_STEP;
     if (config.max_fixed_steps_per_frame == 0)
         config.max_fixed_steps_per_frame = SAGE_DEFAULT_MAX_STEPS;
+    if (config.max_frame_delta_seconds == 0.0f)
+        config.max_frame_delta_seconds = SAGE_DEFAULT_MAX_FRAME_DELTA;
     if (config.max_entities > SAGE_MAX_ENTITIES ||
         !isfinite(config.fixed_step_seconds) || config.fixed_step_seconds <= 0.0f ||
+        !isfinite(config.max_frame_delta_seconds) || config.max_frame_delta_seconds < 0.0f ||
         config.max_fixed_steps_per_frame > SAGE_MAX_STEPS) {
         return NULL;
     }
@@ -289,6 +300,8 @@ SageWorld* sage_ecs_world_create(const SageWorldConfig* input_config) {
     world->max_entities = config.max_entities;
     world->fixed_step_seconds = config.fixed_step_seconds;
     world->max_fixed_steps_per_frame = config.max_fixed_steps_per_frame;
+    world->max_frame_delta_seconds = config.max_frame_delta_seconds;
+    world->pools[SAGE_POOL_TRANSFORM].wants_shadow = 1;
 
     world->generations = (uint16_t*)calloc((size_t)config.max_entities + 1u,
                                            sizeof(*world->generations));
@@ -306,6 +319,8 @@ SageWorld* sage_ecs_world_create(const SageWorldConfig* input_config) {
         world->free_indices[i - 1u] = config.max_entities - i + 1u;
     }
     world->free_count = config.max_entities;
+    /* Retain build/NIMBUS-SDK provenance stamp in every linked SAGE binary. */
+    (void)sage_build_id_string();
     return world;
 }
 
@@ -370,6 +385,50 @@ void sage_transform_identity(SageTransform* transform) {
     transform->scale[0] = 1.0f;
     transform->scale[1] = 1.0f;
     transform->scale[2] = 1.0f;
+}
+
+static float lerpf(float a, float b, float t) {
+    return a + (b - a) * t;
+}
+
+void sage_transform_lerp(const SageTransform* a,
+                         const SageTransform* b,
+                         float t,
+                         SageTransform* out) {
+    float qb[4];
+    float q[4];
+    float dot = 0.0f;
+    float length_sq = 0.0f;
+    int i;
+
+    if (!a || !b || !out) return;
+    if (!(t > 0.0f)) t = 0.0f; /* Also maps NaN to 0. */
+    if (t > 1.0f) t = 1.0f;
+
+    for (i = 0; i < 4; ++i) {
+        qb[i] = b->rotation_xyzw[i];
+        dot += a->rotation_xyzw[i] * qb[i];
+    }
+    if (dot < 0.0f) {
+        for (i = 0; i < 4; ++i) qb[i] = -qb[i];
+    }
+    for (i = 0; i < 4; ++i) {
+        q[i] = lerpf(a->rotation_xyzw[i], qb[i], t);
+        length_sq += q[i] * q[i];
+    }
+    if (length_sq > 1e-12f) {
+        const float inv_length = 1.0f / sqrtf(length_sq);
+        for (i = 0; i < 4; ++i) q[i] *= inv_length;
+    } else {
+        q[0] = q[1] = q[2] = 0.0f;
+        q[3] = 1.0f;
+    }
+
+    for (i = 0; i < 3; ++i) {
+        out->position_m[i] = lerpf(a->position_m[i], b->position_m[i], t);
+        out->scale[i] = lerpf(a->scale[i], b->scale[i], t);
+    }
+    for (i = 0; i < 4; ++i) out->rotation_xyzw[i] = q[i];
 }
 
 #define SAGE_DEFINE_COMPONENT_API(name, type, view_type, pool_id) \
@@ -487,6 +546,9 @@ SageResult sage_ecs_advance(SageWorld* world, float frame_delta_seconds) {
 
     world->stepping = 1;
     world->frame_index++;
+    if (frame_delta_seconds > world->max_frame_delta_seconds)
+        frame_delta_seconds = world->max_frame_delta_seconds;
+    world->last_frame_delta_seconds = frame_delta_seconds;
     run_phase(world, SAGE_PHASE_INPUT, frame_delta_seconds, 0.0f);
 
     fixed_step = (double)world->fixed_step_seconds;
@@ -499,12 +561,20 @@ SageResult sage_ecs_advance(SageWorld* world, float frame_delta_seconds) {
            fixed_steps < world->max_fixed_steps_per_frame) {
         world->accumulator_seconds -= fixed_step;
         if (world->accumulator_seconds < 0.0) world->accumulator_seconds = 0.0;
+        {
+            SageComponentPool* transforms = &world->pools[SAGE_POOL_TRANSFORM];
+            if (transforms->shadow && transforms->count) {
+                memcpy(transforms->shadow, transforms->components,
+                       (size_t)transforms->count * transforms->component_size);
+            }
+        }
         run_phase(world, SAGE_PHASE_FIXED_UPDATE,
                   world->fixed_step_seconds,
                   0.0f);
         world->simulation_tick++;
         fixed_steps++;
     }
+    world->last_fixed_steps = fixed_steps;
 
     run_phase(world, SAGE_PHASE_EVENTS, frame_delta_seconds, 0.0f);
     run_phase(world, SAGE_PHASE_RENDER, frame_delta_seconds,
@@ -524,6 +594,28 @@ uint64_t sage_ecs_simulation_tick(const SageWorld* world) {
 float sage_ecs_interpolation(const SageWorld* world) {
     if (!world || world->fixed_step_seconds <= 0.0f) return 0.0f;
     return (float)(world->accumulator_seconds / world->fixed_step_seconds);
+}
+
+SageResult sage_ecs_transform_previous_view(SageWorld* world, SageTransformView* out_view) {
+    SageComponentPool* pool;
+    if (!world || !out_view) return SAGE_ERR_ARGUMENT;
+    pool = &world->pools[SAGE_POOL_TRANSFORM];
+    out_view->entities = pool->shadow ? pool->entities : NULL;
+    out_view->components = (SageTransform*)pool->shadow;
+    out_view->count = pool->shadow ? pool->count : 0u;
+    return SAGE_OK;
+}
+
+float sage_ecs_last_frame_delta(const SageWorld* world) {
+    return world ? world->last_frame_delta_seconds : 0.0f;
+}
+
+uint32_t sage_ecs_last_fixed_steps(const SageWorld* world) {
+    return world ? world->last_fixed_steps : 0u;
+}
+
+float sage_ecs_fixed_step(const SageWorld* world) {
+    return world ? world->fixed_step_seconds : 0.0f;
 }
 
 const char* sage_ecs_result_string(SageResult result) {

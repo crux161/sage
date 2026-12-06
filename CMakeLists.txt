@@ -1,7 +1,80 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.20)
 project(SAGE LANGUAGES C CXX)
 
-add_library(sage_ecs src/sage_ecs.c)
+# Unoptimized builds make CPU Ink rendering ~5x slower; default to an
+# optimized build with debug info unless the caller picks a build type.
+get_property(SAGE_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT SAGE_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+    message(STATUS "SAGE: CMAKE_BUILD_TYPE not set, defaulting to RelWithDebInfo")
+endif()
+
+option(SAGE_ENABLE_PTHREADS "Enable POSIX pthread worker pool in sage_jobs" ON)
+option(SAGE_USE_OPENMP "Parallelize Eshi's fallback Ink loop with OpenMP when available" OFF)
+option(SAGE_ESHI_RUNTIME_TRANSPILE "Include Eshi's std::regex runtime shader transpiler" OFF)
+option(SAGE_CXX_NO_EXCEPTIONS_RTTI "Build C++ targets with -fno-exceptions -fno-rtti (relibc/KUMO safe)" ON)
+set(SAGE_PHYSICS_BACKEND "JOLT" CACHE STRING "Physics backend to build (JOLT or BULLET)")
+set_property(CACHE SAGE_PHYSICS_BACKEND PROPERTY STRINGS JOLT BULLET)
+if(CMAKE_SYSTEM_NAME STREQUAL "Generic")
+    set(SAGE_MINIAUDIO_NO_DEVICE_IO_DEFAULT ON)
+else()
+    set(SAGE_MINIAUDIO_NO_DEVICE_IO_DEFAULT OFF)
+endif()
+option(SAGE_MINIAUDIO_NO_DEVICE_IO
+    "Build vendored miniaudio without OS audio device I/O (custom sink / KUMO / NIMBUS mode)"
+    ${SAGE_MINIAUDIO_NO_DEVICE_IO_DEFAULT})
+option(SAGE_BUILD_TESTS "Build SAGE unit and boundary tests" ON)
+option(SAGE_BUILD_SDL3_DEMO "Build the SDL3 reference host" OFF)
+option(SAGE_BUILD_SDL3_AUDIO "Build the SDL3 audio and platform adapters" OFF)
+
+function(sage_apply_cxx_portability target_name)
+    target_compile_definitions(${target_name} PRIVATE SUMI_NO_IOSTREAM=1)
+    if(SAGE_CXX_NO_EXCEPTIONS_RTTI)
+        if(MSVC)
+            target_compile_options(${target_name} PRIVATE /GR- /EHs-c-)
+            target_compile_definitions(${target_name} PRIVATE _HAS_EXCEPTIONS=0)
+        else()
+            target_compile_options(${target_name} PRIVATE -fno-exceptions -fno-rtti)
+        endif()
+    endif()
+endfunction()
+
+# ---------------------------------------------------------------------------
+# NIMBUS SDK version / build-id provenance (stamped ONLY for NIMBUS SDK builds)
+# ---------------------------------------------------------------------------
+set(SAGE_BUILT_WITH_NIMBUS_SDK 0)
+set(SAGE_NIMBUS_SDK_VERSION "")
+set(SAGE_NIMBUS_SDK_BUILD_ID "")
+set(SAGE_NIMBUS_SDK_TARGET "")
+set(SAGE_NIMBUS_SDK_MANIFEST_SHA256 "")
+if(DEFINED NIMBUS_SDK AND EXISTS "${NIMBUS_SDK}")
+    set(SAGE_BUILT_WITH_NIMBUS_SDK 1)
+    file(REAL_PATH "${NIMBUS_SDK}" SAGE_NIMBUS_SDK_REALPATH)
+    get_filename_component(SAGE_NIMBUS_SDK_BUILD_ID "${SAGE_NIMBUS_SDK_REALPATH}" NAME)
+    if(SAGE_NIMBUS_SDK_BUILD_ID MATCHES "^nimbus-sdk-([0-9]+\\.[0-9]+\\.[0-9]+(\\+abi[0-9]+)?)")
+        set(SAGE_NIMBUS_SDK_VERSION "${CMAKE_MATCH_1}")
+    else()
+        set(SAGE_NIMBUS_SDK_VERSION "${SAGE_NIMBUS_SDK_BUILD_ID}")
+    endif()
+    if(EXISTS "${NIMBUS_SDK}/versions.json")
+        file(READ "${NIMBUS_SDK}/versions.json" _nimbus_versions_json)
+        if(_nimbus_versions_json MATCHES "\"target\"[ \t]*:[ \t]*\"([^\"]+)\"")
+            set(SAGE_NIMBUS_SDK_TARGET "${CMAKE_MATCH_1}")
+        endif()
+    endif()
+    if(NOT SAGE_NIMBUS_SDK_TARGET)
+        set(SAGE_NIMBUS_SDK_TARGET "aarch64-unknown-kumo")
+    endif()
+    if(EXISTS "${NIMBUS_SDK}/NIMBUS-SDK.json")
+        file(SHA256 "${NIMBUS_SDK}/NIMBUS-SDK.json" SAGE_NIMBUS_SDK_MANIFEST_SHA256)
+    endif()
+    message(STATUS "SAGE: stamping NIMBUS SDK build-id = ${SAGE_NIMBUS_SDK_BUILD_ID} (version=${SAGE_NIMBUS_SDK_VERSION}, target=${SAGE_NIMBUS_SDK_TARGET})")
+endif()
+
+# ---------------------------------------------------------------------------
+# Pure C99 core libraries (zero OS / SDL / C++ runtime dependencies)
+# ---------------------------------------------------------------------------
+add_library(sage_ecs STATIC src/sage_ecs.c src/sage_build_info.c)
 target_include_directories(sage_ecs
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -9,15 +82,57 @@ target_include_directories(sage_ecs
 )
 target_compile_features(sage_ecs PUBLIC c_std_99)
 set_target_properties(sage_ecs PROPERTIES C_EXTENSIONS OFF)
+string(TOLOWER "${SAGE_PHYSICS_BACKEND}" SAGE_PHYSICS_BACKEND_LOWER)
+target_compile_definitions(sage_ecs PRIVATE
+    SAGE_BUILT_WITH_NIMBUS_SDK=${SAGE_BUILT_WITH_NIMBUS_SDK}
+    SAGE_NIMBUS_SDK_VERSION="${SAGE_NIMBUS_SDK_VERSION}"
+    SAGE_NIMBUS_SDK_BUILD_ID="${SAGE_NIMBUS_SDK_BUILD_ID}"
+    SAGE_NIMBUS_SDK_TARGET="${SAGE_NIMBUS_SDK_TARGET}"
+    SAGE_NIMBUS_SDK_MANIFEST_SHA256="${SAGE_NIMBUS_SDK_MANIFEST_SHA256}"
+    SAGE_PHYSICS_BACKEND_NAME="${SAGE_PHYSICS_BACKEND_LOWER}"
+)
+if(NOT MSVC)
+    find_library(SAGE_MATH_LIBRARY m)
+    if(SAGE_MATH_LIBRARY)
+        target_link_libraries(sage_ecs PUBLIC "${SAGE_MATH_LIBRARY}")
+    endif()
+endif()
 
-add_library(eshi_core STATIC
+add_library(sage_jobs STATIC src/sage_jobs.c)
+target_include_directories(sage_jobs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_jobs PUBLIC c_std_99)
+set_target_properties(sage_jobs PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_jobs PUBLIC sage_ecs)
+if(SAGE_ENABLE_PTHREADS AND NOT WIN32)
+    set(THREADS_PREFER_PTHREAD_FLAG ON)
+    find_package(Threads)
+    if(Threads_FOUND)
+        target_compile_definitions(sage_jobs PRIVATE SAGE_ENABLE_PTHREADS=1)
+        target_link_libraries(sage_jobs PRIVATE Threads::Threads)
+    endif()
+endif()
+
+add_library(sage_profile STATIC src/sage_profile.c)
+target_include_directories(sage_profile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_profile PUBLIC c_std_99)
+set_target_properties(sage_profile PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_profile PUBLIC sage_ecs)
+
+# ---------------------------------------------------------------------------
+# Scoped C++11 backend adapters (-fno-exceptions -fno-rtti, SUMI_NO_IOSTREAM)
+# ---------------------------------------------------------------------------
+set(ESHI_CORE_SOURCES
     vendor/eshi/core/src/abi.cpp
     vendor/eshi/core/src/world.cpp
     vendor/eshi/core/src/scene.cpp
     vendor/eshi/core/src/render/registry.cpp
-    vendor/eshi/core/src/render/transpile.cpp
     vendor/eshi/core/src/render/ink.cpp
 )
+if(SAGE_ESHI_RUNTIME_TRANSPILE)
+    list(APPEND ESHI_CORE_SOURCES vendor/eshi/core/src/render/transpile.cpp)
+endif()
+
+add_library(eshi_core STATIC ${ESHI_CORE_SOURCES})
 target_include_directories(eshi_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/vendor/eshi/core/include
@@ -27,57 +142,700 @@ target_include_directories(eshi_core
 )
 target_compile_features(eshi_core PUBLIC cxx_std_11)
 set_target_properties(eshi_core PROPERTIES CXX_EXTENSIONS OFF)
-
-add_library(sage_renderer STATIC src/sage_renderer.cpp)
-target_include_directories(sage_renderer
-    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-)
-target_compile_features(sage_renderer PUBLIC cxx_std_11)
-target_link_libraries(sage_renderer PUBLIC sage_ecs PRIVATE eshi_core)
-
-file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/bullet3/VERSION" BULLET_VERSION)
-set(BULLET_PHYSICS_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/bullet3")
-set(INSTALL_LIBS OFF)
-add_subdirectory(vendor/bullet3/src/LinearMath)
-add_subdirectory(vendor/bullet3/src/BulletCollision)
-add_subdirectory(vendor/bullet3/src/BulletDynamics)
-
-add_library(sage_phys STATIC src/sage_phys.cpp)
-target_include_directories(sage_phys
-    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/bullet3/src
-)
-target_compile_features(sage_phys PUBLIC cxx_std_11)
-target_link_libraries(sage_phys PUBLIC sage_ecs PRIVATE
-    BulletDynamics BulletCollision LinearMath)
-
-add_library(sage_audio STATIC src/sage_audio.c)
-target_include_directories(sage_audio
-    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-)
-target_compile_features(sage_audio PUBLIC c_std_99)
-target_link_libraries(sage_audio PUBLIC sage_ecs)
-set_target_properties(sage_audio PROPERTIES C_EXTENSIONS OFF)
-
-option(SAGE_BUILD_SDL3_DEMO "Build the SDL3 reference host" OFF)
-option(SAGE_BUILD_SDL3_AUDIO "Build the SDL3 audio device adapter" OFF)
-if(SAGE_BUILD_SDL3_DEMO OR SAGE_BUILD_SDL3_AUDIO)
-    find_package(SDL3 CONFIG REQUIRED)
+if(NOT SAGE_ESHI_RUNTIME_TRANSPILE)
+    sage_apply_cxx_portability(eshi_core)
+endif()
+if(SAGE_USE_OPENMP)
+    if(APPLE AND NOT OpenMP_ROOT AND EXISTS "/opt/homebrew/opt/libomp")
+        set(OpenMP_ROOT "/opt/homebrew/opt/libomp")
+    elseif(APPLE AND NOT OpenMP_ROOT AND EXISTS "/usr/local/opt/libomp")
+        set(OpenMP_ROOT "/usr/local/opt/libomp")
+    endif()
+    find_package(OpenMP COMPONENTS CXX)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(eshi_core PRIVATE OpenMP::OpenMP_CXX)
+        message(STATUS "SAGE: Eshi Ink fallback uses OpenMP")
+    endif()
 endif()
 
-if(SAGE_BUILD_SDL3_AUDIO OR SAGE_BUILD_SDL3_DEMO)
-    add_library(sage_audio_sdl3 STATIC src/sage_audio_sdl3.c)
-    target_include_directories(sage_audio_sdl3
+add_library(sage_renderer STATIC src/sage_renderer.cpp)
+target_include_directories(sage_renderer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_renderer PUBLIC cxx_std_11)
+set_target_properties(sage_renderer PROPERTIES CXX_EXTENSIONS OFF)
+sage_apply_cxx_portability(sage_renderer)
+target_link_libraries(sage_renderer PUBLIC sage_ecs sage_jobs PRIVATE eshi_core)
+
+string(TOUPPER "${SAGE_PHYSICS_BACKEND}" SAGE_PHYSICS_BACKEND_UPPER)
+if(SAGE_PHYSICS_BACKEND_UPPER STREQUAL "JOLT")
+    message(STATUS "SAGE: physics backend = Jolt")
+    set(USE_ASSERTS OFF CACHE BOOL "" FORCE)
+    set(DOUBLE_PRECISION OFF CACHE BOOL "" FORCE)
+    set(GENERATE_DEBUG_SYMBOLS OFF CACHE BOOL "" FORCE)
+    set(OVERRIDE_CXX_FLAGS OFF CACHE BOOL "" FORCE)
+    set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)
+    set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
+    if(SAGE_CXX_NO_EXCEPTIONS_RTTI)
+        set(CPP_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
+        set(CPP_RTTI_ENABLED OFF CACHE BOOL "" FORCE)
+    else()
+        set(CPP_EXCEPTIONS_ENABLED ON CACHE BOOL "" FORCE)
+        set(CPP_RTTI_ENABLED ON CACHE BOOL "" FORCE)
+    endif()
+    set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+    set(DEBUG_RENDERER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
+    set(DEBUG_RENDERER_IN_DISTRIBUTION OFF CACHE BOOL "" FORCE)
+    set(PROFILER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
+    set(PROFILER_IN_DISTRIBUTION OFF CACHE BOOL "" FORCE)
+    set(ENABLE_OBJECT_STREAM OFF CACHE BOOL "" FORCE)
+    set(ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+    set(JPH_USE_DX12 OFF CACHE BOOL "" FORCE)
+    set(JPH_USE_VK OFF CACHE BOOL "" FORCE)
+    set(JPH_USE_MTL OFF CACHE BOOL "" FORCE)
+    set(JPH_USE_WGPU OFF CACHE BOOL "" FORCE)
+    set(JPH_USE_CPU_COMPUTE OFF CACHE BOOL "" FORCE)
+
+    add_subdirectory(vendor/Jolt/Build EXCLUDE_FROM_ALL)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Generic")
+        target_compile_definitions(Jolt PUBLIC JPH_PLATFORM_BSD)
+        target_compile_options(Jolt PUBLIC -include alloca.h)
+    endif()
+
+    add_library(sage_phys STATIC src/sage_phys_jolt.cpp src/sage_character.c)
+    target_include_directories(sage_phys PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(sage_phys PRIVATE c_std_99 cxx_std_17)
+    set_target_properties(sage_phys PROPERTIES C_EXTENSIONS OFF CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_phys)
+    target_link_libraries(sage_phys PUBLIC sage_ecs PRIVATE Jolt)
+elseif(SAGE_PHYSICS_BACKEND_UPPER STREQUAL "BULLET")
+    message(STATUS "SAGE: physics backend = Bullet3")
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/bullet3/VERSION" BULLET_VERSION)
+    set(BULLET_PHYSICS_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/bullet3")
+    set(INSTALL_LIBS OFF)
+    add_subdirectory(vendor/bullet3/src/LinearMath)
+    add_subdirectory(vendor/bullet3/src/BulletCollision)
+    add_subdirectory(vendor/bullet3/src/BulletDynamics)
+    foreach(bullet_target LinearMath BulletCollision BulletDynamics)
+        sage_apply_cxx_portability(${bullet_target})
+    endforeach()
+
+    add_library(sage_phys STATIC src/sage_phys_bullet.cpp src/sage_character.c)
+    target_include_directories(sage_phys
         PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/bullet3/src
     )
+    target_compile_features(sage_phys PUBLIC cxx_std_11 PRIVATE c_std_99)
+    set_target_properties(sage_phys PROPERTIES C_EXTENSIONS OFF CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_phys)
+    target_link_libraries(sage_phys PUBLIC sage_ecs PRIVATE
+        BulletDynamics BulletCollision LinearMath)
+else()
+    message(FATAL_ERROR
+        "SAGE: unsupported SAGE_PHYSICS_BACKEND='${SAGE_PHYSICS_BACKEND}' (expected JOLT or BULLET)")
+endif()
+
+add_library(miniaudio STATIC vendor/miniaudio/miniaudio.c)
+target_include_directories(miniaudio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/miniaudio)
+target_compile_features(miniaudio PUBLIC c_std_99)
+if(SAGE_MINIAUDIO_NO_DEVICE_IO)
+    target_compile_definitions(miniaudio PUBLIC
+        MA_NO_DEVICE_IO
+        MA_NO_RUNTIME_LINKING
+        MA_NO_THREADING)
+else()
+    if(APPLE)
+        target_link_libraries(miniaudio PUBLIC
+            "-framework CoreAudio"
+            "-framework AudioToolbox"
+            "-framework CoreFoundation")
+    elseif(UNIX)
+        find_package(Threads)
+        if(Threads_FOUND)
+            target_link_libraries(miniaudio PUBLIC Threads::Threads)
+        endif()
+        target_link_libraries(miniaudio PUBLIC dl)
+    endif()
+endif()
+if(NOT MSVC AND SAGE_MATH_LIBRARY)
+    target_link_libraries(miniaudio PUBLIC "${SAGE_MATH_LIBRARY}")
+endif()
+
+add_library(sage_audio STATIC src/sage_audio.c)
+target_include_directories(sage_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_audio PUBLIC c_std_99)
+set_target_properties(sage_audio PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_audio PUBLIC sage_phys sage_ecs)
+
+add_library(sage_gpu STATIC
+    src/sage_gpu.c
+    src/sage_gpu_vk.c
+    src/sage_gpu_gl.c
+    src/sage_gpu_ink.c
+)
+target_include_directories(sage_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_gpu PUBLIC c_std_99)
+set_target_properties(sage_gpu PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_gpu PUBLIC sage_ecs sage_jobs)
+if(UNIX AND NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "Generic")
+    target_link_libraries(sage_gpu PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
+# ---------------------------------------------------------------------------
+# OS-independent Platform HAL + sage_app loop (pure C99, zero SDL dependency)
+# ---------------------------------------------------------------------------
+add_library(sage_platform STATIC src/sage_platform.c src/sage_app.c src/sage_platform_kumo.c)
+target_include_directories(sage_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_platform PUBLIC c_std_99)
+set_target_properties(sage_platform PROPERTIES C_EXTENSIONS OFF)
+if(DEFINED NIMBUS_SDK AND EXISTS "${NIMBUS_SDK}/include/nimbus/gpu.h")
+    target_compile_definitions(sage_platform PRIVATE SAGE_HAVE_NIMBUS_GPU=1)
+    message(STATUS "SAGE: detected NIMBUS GPU contract header <nimbus/gpu.h>")
+endif()
+target_link_libraries(sage_platform PUBLIC
+    sage_ecs sage_jobs sage_profile sage_renderer sage_gpu sage_phys sage_audio)
+
+# ---------------------------------------------------------------------------
+# Vendored asset-pack v2 runtime codecs (relibc / KUMO safe, zero OS deps)
+# ---------------------------------------------------------------------------
+add_library(sage_lz4 STATIC vendor/lz4/lz4.c)
+target_include_directories(sage_lz4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/lz4)
+target_compile_features(sage_lz4 PUBLIC c_std_99)
+
+add_library(sage_zstd_dec STATIC vendor/zstd/zstddeclib.c)
+target_include_directories(sage_zstd_dec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstd)
+target_compile_features(sage_zstd_dec PUBLIC c_std_99)
+target_compile_definitions(sage_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+
+add_library(sage_meshopt_dec STATIC
+    vendor/meshoptimizer/src/allocator.cpp
+    vendor/meshoptimizer/src/indexcodec.cpp
+    vendor/meshoptimizer/src/meshletcodec.cpp
+    vendor/meshoptimizer/src/vertexcodec.cpp
+    vendor/meshoptimizer/src/vertexfilter.cpp
+)
+target_include_directories(sage_meshopt_dec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/src)
+target_compile_features(sage_meshopt_dec PRIVATE cxx_std_11)
+set_target_properties(sage_meshopt_dec PROPERTIES CXX_EXTENSIONS OFF)
+sage_apply_cxx_portability(sage_meshopt_dec)
+
+add_library(sage_asset STATIC src/sage_asset.c src/sage_scene_io.c)
+target_include_directories(sage_asset
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/xxhash
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/qoa
+)
+target_compile_features(sage_asset PUBLIC c_std_99)
+set_target_properties(sage_asset PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_asset PUBLIC sage_platform PRIVATE sage_lz4 sage_zstd_dec sage_meshopt_dec)
+
+add_library(sage_sky STATIC src/sage_sky.c)
+target_include_directories(sage_sky PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_sky PUBLIC c_std_99)
+set_target_properties(sage_sky PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_sky PUBLIC sage_asset sage_audio sage_ecs)
+
+add_library(sage_render3d STATIC src/sage_render3d.c)
+target_include_directories(sage_render3d PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_render3d PUBLIC c_std_99)
+set_target_properties(sage_render3d PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_render3d PUBLIC sage_sky sage_asset sage_gpu sage_phys sage_ecs)
+
+add_library(sage_vehicle STATIC src/sage_vehicle.c)
+target_include_directories(sage_vehicle PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_vehicle PUBLIC c_std_99)
+set_target_properties(sage_vehicle PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_vehicle PUBLIC sage_render3d sage_sky sage_phys sage_audio sage_platform sage_ecs)
+
+add_library(sage_anim STATIC src/sage_anim.c src/sage_ragdoll.c)
+target_include_directories(sage_anim PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_anim PUBLIC c_std_99)
+set_target_properties(sage_anim PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_anim PUBLIC sage_render3d sage_phys sage_platform sage_ecs)
+
+add_library(sage_radio STATIC src/sage_radio.c)
+target_include_directories(sage_radio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_radio PUBLIC c_std_99)
+set_target_properties(sage_radio PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_radio PUBLIC sage_audio sage_sky sage_asset sage_platform PRIVATE miniaudio)
+
+add_library(sage_rt STATIC src/sage_rt.c src/sage_denoise.c)
+target_include_directories(sage_rt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_rt PUBLIC c_std_99)
+set_target_properties(sage_rt PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_rt PUBLIC sage_render3d sage_asset sage_gpu sage_jobs sage_platform sage_ecs)
+
+# ---------------------------------------------------------------------------
+# Offline asset compiler & .sagepack archive builder (host tool)
+# ---------------------------------------------------------------------------
+if(NOT CMAKE_CROSSCOMPILING)
+    add_library(sage_lz4_hc STATIC vendor/lz4/lz4hc.c)
+    target_include_directories(sage_lz4_hc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/lz4)
+    target_compile_features(sage_lz4_hc PUBLIC c_std_99)
+    target_link_libraries(sage_lz4_hc PUBLIC sage_lz4)
+
+    add_library(sage_zstd STATIC vendor/zstd/zstd.c)
+    target_include_directories(sage_zstd PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstd)
+    target_compile_features(sage_zstd PUBLIC c_std_99)
+    target_compile_definitions(sage_zstd PRIVATE ZSTD_DISABLE_ASM=1)
+
+    file(GLOB SAGE_MESHOPT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/src/*.cpp")
+    add_library(sage_meshopt STATIC ${SAGE_MESHOPT_SOURCES})
+    target_include_directories(sage_meshopt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/src)
+    target_compile_features(sage_meshopt PRIVATE cxx_std_11)
+    set_target_properties(sage_meshopt PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_meshopt)
+
+    add_library(sage_bc7enc STATIC
+        vendor/bc7enc_rdo/bc7enc.cpp
+        vendor/bc7enc_rdo/bc7decomp.cpp
+        vendor/bc7enc_rdo/rgbcx.cpp
+        vendor/bc7enc_rdo/rdo_bc_encoder.cpp
+        vendor/bc7enc_rdo/ert.cpp
+        vendor/bc7enc_rdo/utils.cpp
+        vendor/bc7enc_rdo/lodepng.cpp
+    )
+    target_include_directories(sage_bc7enc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/bc7enc_rdo)
+    target_compile_features(sage_bc7enc PRIVATE cxx_std_14)
+
+    file(GLOB SAGE_ASTCENC_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/vendor/astc-encoder/Source/astcenc_*.cpp")
+    add_library(sage_astcenc STATIC ${SAGE_ASTCENC_SOURCES})
+    target_include_directories(sage_astcenc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/astc-encoder/Source)
+    target_compile_features(sage_astcenc PRIVATE cxx_std_20)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$")
+        target_compile_definitions(sage_astcenc PRIVATE
+            ASTCENC_NEON=1 ASTCENC_SSE=0 ASTCENC_AVX=0 ASTCENC_SVE=0 ASTCENC_POPCNT=0 ASTCENC_F16C=0)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        target_compile_definitions(sage_astcenc PRIVATE
+            ASTCENC_NEON=0 ASTCENC_SSE=20 ASTCENC_AVX=0 ASTCENC_SVE=0 ASTCENC_POPCNT=0 ASTCENC_F16C=0)
+    else()
+        target_compile_definitions(sage_astcenc PRIVATE
+            ASTCENC_NEON=0 ASTCENC_SSE=0 ASTCENC_AVX=0 ASTCENC_SVE=0 ASTCENC_POPCNT=0 ASTCENC_F16C=0)
+    endif()
+
+    add_executable(sage_pack tools/sage_pack.cpp tools/qoa_host.c src/sage_scene_io.c)
+    target_include_directories(sage_pack PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/eshi
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/cgltf
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/xxhash
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/qoa
+    )
+    target_compile_features(sage_pack PRIVATE cxx_std_17)
+    target_link_libraries(sage_pack PRIVATE
+        sage_platform miniaudio sage_lz4_hc sage_zstd sage_meshopt sage_bc7enc sage_astcenc)
+
+    set(SAGE_SPRITES_SUBPACK_FILE "${CMAKE_CURRENT_BINARY_DIR}/sprites.sagepack")
+    add_custom_command(
+        OUTPUT "${SAGE_SPRITES_SUBPACK_FILE}"
+        COMMAND sage_pack
+            --output "${SAGE_SPRITES_SUBPACK_FILE}"
+            --texture textures/spritesheet "${CMAKE_CURRENT_SOURCE_DIR}/resources/cursor/spritesheet.png"
+            --texture textures/cheese "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cheese-001.png"
+            --texture textures/neko "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/neko-001.png"
+            --blob sprites/cursor.json "${CMAKE_CURRENT_SOURCE_DIR}/resources/cursor/spritesheet.json"
+        DEPENDS
+            sage_pack
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/cursor/spritesheet.png"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/cursor/spritesheet.json"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cheese-001.png"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/neko-001.png"
+        COMMENT "Packing nested sprites.sagepack (SAGETEX1 real ASTC 4x4 + BC7 + RGBA8 mip-tail)"
+        VERBATIM
+    )
+
+    set(SAGE_DEMO_PACK_FILE "${CMAKE_CURRENT_BINARY_DIR}/demo.sagepack")
+    add_custom_command(
+        OUTPUT "${SAGE_DEMO_PACK_FILE}"
+        COMMAND sage_pack
+            --output "${SAGE_DEMO_PACK_FILE}"
+            --shader shaders/pong.vert vert
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.vert.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.vert.essl310"
+            --shader shaders/pong.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.frag.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.frag.essl310"
+            --shader shaders/sprite.vert vert
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sprite.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sprite.vert.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sprite.vert.essl310"
+            --shader shaders/sprite.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sprite.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sprite.frag.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sprite.frag.essl310"
+            --shader shaders/r3d_shadow.vert vert
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_shadow.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_shadow.vert.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_shadow.vert.essl310"
+            --shader shaders/r3d_shadow.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_shadow.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_shadow.frag.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_shadow.frag.essl310"
+            --shader shaders/r3d_pbr.vert vert
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.vert.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.vert.essl310"
+            --shader shaders/r3d_pbr.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag.essl310"
+            --shader shaders/r3d_debug.vert vert
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.vert.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.vert.essl310"
+            --shader shaders/r3d_debug.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.frag.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.frag.essl310"
+            --shader shaders/r3d_post.vert vert
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.vert.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.vert.essl310"
+            --shader shaders/r3d_post.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.frag.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.frag.essl310"
+            --shader shaders/sky_vol.vert vert
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_vol.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_vol.vert.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_vol.vert.essl310"
+            --shader shaders/sky_vol.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_vol.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_vol.frag.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_vol.frag.essl310"
+            --shader shaders/sky_comp.vert vert
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_comp.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_comp.vert.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_comp.vert.essl310"
+            --shader shaders/sky_comp.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_comp.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_comp.frag.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_comp.frag.essl310"
+            --shader shaders/rt_trace comp
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_rt_trace.comp"
+                "-"
+                "-"
+            --shader shaders/rt_svgf comp
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_rt_svgf.comp"
+                "-"
+                "-"
+            --texture textures/cloud_map "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cloud_map.png"
+            --subpack subpacks/sprites.sagepack "${SAGE_SPRITES_SUBPACK_FILE}"
+            --mesh meshes/arena_cube "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
+            --audio-bank audio/demo_bank
+                "impact=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/impact.wav"
+                "munch=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/munch.wav"
+                "pounce=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/pounce.wav"
+                "wind=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/wind_loop.wav"
+                "rain=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/rain_loop.wav"
+                "thunder=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/thunder.wav"
+                "engine=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/engine_loop.wav"
+                "skid=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/skid_loop.wav"
+                "music_cruise=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/music_cruise.wav"
+                "music_pursuit=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/music_pursuit.wav"
+                "stinger_hit=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/stinger_hit.wav"
+                "beacon_loop=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/beacon_loop.wav"
+                "radio_synth_a=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/radio_synth_a.wav"
+                "radio_lofi_a=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/radio_lofi_a.wav"
+                "radio_ident=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/radio_ident.wav"
+                "radio_dj_day=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/radio_dj_day.wav"
+                "radio_dj_night=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/radio_dj_night.wav"
+                "radio_dj_storm=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/radio_dj_storm.wav"
+            --blob audio/stinger_raw "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/stinger_hit.wav"
+            --schema config/demo_chase "${CMAKE_CURRENT_SOURCE_DIR}/resources/config/demo_chase.ini"
+            --schema config/timecycle "${CMAKE_CURRENT_SOURCE_DIR}/resources/config/timecycle.ini"
+            --schema config/radio "${CMAKE_CURRENT_SOURCE_DIR}/resources/config/radio.ini"
+            --pong-scene scenes/pong
+        COMMAND sage_pack --budget "${SAGE_DEMO_PACK_FILE}"
+        DEPENDS
+            sage_pack
+            "${SAGE_SPRITES_SUBPACK_FILE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.vert"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.vert.glsl330"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.vert.essl310"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.frag.glsl330"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kumo_pong.frag.essl310"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sprite.vert"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sprite.vert.glsl330"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sprite.vert.essl310"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sprite.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sprite.frag.glsl330"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sprite.frag.essl310"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_shadow.vert"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_shadow.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.vert"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.vert"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.vert"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_vol.vert"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_vol.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_comp.vert"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_comp.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_rt_trace.comp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_rt_svgf.comp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cloud_map.png"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/impact.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/munch.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/pounce.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/wind_loop.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/rain_loop.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/thunder.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/engine_loop.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/skid_loop.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/music_cruise.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/music_pursuit.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/stinger_hit.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/beacon_loop.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/radio_synth_a.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/radio_lofi_a.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/radio_ident.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/radio_dj_day.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/radio_dj_night.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/radio_dj_storm.wav"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/config/demo_chase.ini"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/config/timecycle.ini"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/config/radio.ini"
+        COMMENT "Packing demo.sagepack [SAGEPAK2] (SPIR-V/ESSL310, nested sprites subpack, SAGEMSH2, SAGEAUD1 QOA bank, SAGEBIN1 config, scene)"
+        VERBATIM
+    )
+    add_custom_target(sage_demo_pack ALL DEPENDS "${SAGE_DEMO_PACK_FILE}")
+endif()
+
+# ---------------------------------------------------------------------------
+# Optional Desktop SDL3 host adapters
+# ---------------------------------------------------------------------------
+if(SAGE_BUILD_SDL3_DEMO OR SAGE_BUILD_SDL3_AUDIO)
+    find_package(SDL3 CONFIG REQUIRED)
+
+    add_library(sage_audio_sdl3 STATIC src/sage_audio_sdl3.c)
+    target_include_directories(sage_audio_sdl3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_features(sage_audio_sdl3 PUBLIC c_std_99)
     set_target_properties(sage_audio_sdl3 PROPERTIES C_EXTENSIONS OFF)
     target_link_libraries(sage_audio_sdl3 PUBLIC sage_audio SDL3::SDL3)
+
+    add_library(sage_platform_sdl3 STATIC src/sage_platform_sdl3.c)
+    target_include_directories(sage_platform_sdl3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(sage_platform_sdl3 PUBLIC c_std_99)
+    set_target_properties(sage_platform_sdl3 PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(sage_platform_sdl3 PUBLIC sage_platform sage_audio_sdl3 SDL3::SDL3)
 endif()
 
 if(SAGE_BUILD_SDL3_DEMO)
     add_executable(sage_sdl3_demo examples/sdl3_demo.cpp)
     target_compile_features(sage_sdl3_demo PRIVATE cxx_std_11)
-    target_link_libraries(sage_sdl3_demo PRIVATE
-        sage_renderer sage_phys sage_audio_sdl3 SDL3::SDL3)
+    set_target_properties(sage_sdl3_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_sdl3_demo)
+    target_compile_definitions(sage_sdl3_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_sdl3_demo PRIVATE sage_platform_sdl3 sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_sdl3_demo sage_demo_pack)
+    endif()
+
+    add_executable(sage_arena3d_demo examples/arena3d_demo.cpp)
+    target_compile_features(sage_arena3d_demo PRIVATE cxx_std_11)
+    set_target_properties(sage_arena3d_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_arena3d_demo)
+    target_compile_definitions(sage_arena3d_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_arena3d_demo PRIVATE sage_platform_sdl3 sage_render3d sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_arena3d_demo sage_demo_pack)
+    endif()
+
+    add_executable(sage_sky_demo examples/sky_demo.cpp)
+    target_compile_features(sage_sky_demo PRIVATE cxx_std_11)
+    set_target_properties(sage_sky_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_sky_demo)
+    target_compile_definitions(sage_sky_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_sky_demo PRIVATE sage_platform_sdl3 sage_render3d sage_sky sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_sky_demo sage_demo_pack)
+    endif()
+
+    add_executable(sage_vehicle_demo examples/vehicle_demo.cpp)
+    target_compile_features(sage_vehicle_demo PRIVATE cxx_std_11)
+    set_target_properties(sage_vehicle_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_vehicle_demo)
+    target_compile_definitions(sage_vehicle_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_vehicle_demo PRIVATE sage_platform_sdl3 sage_vehicle sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_vehicle_demo sage_demo_pack)
+    endif()
+
+    add_executable(sage_ragdoll_demo examples/ragdoll_demo.cpp)
+    target_compile_features(sage_ragdoll_demo PRIVATE cxx_std_11)
+    set_target_properties(sage_ragdoll_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_ragdoll_demo)
+    target_compile_definitions(sage_ragdoll_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_ragdoll_demo PRIVATE sage_platform_sdl3 sage_anim sage_sky sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_ragdoll_demo sage_demo_pack)
+    endif()
+
+    add_executable(sage_audio_demo examples/audio_demo.cpp)
+    target_compile_features(sage_audio_demo PRIVATE cxx_std_11)
+    set_target_properties(sage_audio_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_audio_demo)
+    target_compile_definitions(sage_audio_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_audio_demo PRIVATE sage_platform_sdl3 sage_vehicle sage_radio sage_sky sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_audio_demo sage_demo_pack)
+    endif()
+
+    add_executable(sage_rt_demo examples/rt_demo.cpp)
+    target_compile_features(sage_rt_demo PRIVATE cxx_std_11)
+    set_target_properties(sage_rt_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_rt_demo)
+    target_compile_definitions(sage_rt_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_rt_demo PRIVATE sage_platform_sdl3 sage_rt sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_rt_demo sage_demo_pack)
+    endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Unit tests & ABI/symbol portability gate
+# ---------------------------------------------------------------------------
+if(SAGE_BUILD_TESTS)
+    enable_testing()
+
+    add_executable(sage_ecs_test tests/sage_ecs_test.c)
+    target_compile_features(sage_ecs_test PRIVATE c_std_99)
+    target_link_libraries(sage_ecs_test PRIVATE sage_ecs)
+    add_test(NAME sage_ecs_test COMMAND sage_ecs_test)
+
+    add_executable(sage_platform_test tests/sage_platform_test.c)
+    target_compile_features(sage_platform_test PRIVATE c_std_99)
+    target_link_libraries(sage_platform_test PRIVATE sage_platform)
+    add_test(NAME sage_platform_test
+             COMMAND sage_platform_test "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    add_executable(sage_phys_audio_test tests/sage_phys_audio_test.c)
+    target_compile_features(sage_phys_audio_test PRIVATE c_std_99)
+    target_link_libraries(sage_phys_audio_test PRIVATE sage_audio sage_phys sage_ecs)
+    add_test(NAME sage_phys_audio_test COMMAND sage_phys_audio_test)
+
+    add_executable(sage_gpu_test tests/sage_gpu_test.c)
+    target_compile_features(sage_gpu_test PRIVATE c_std_99)
+    if(SAGE_BUILD_SDL3_DEMO OR SAGE_BUILD_SDL3_AUDIO)
+        target_compile_definitions(sage_gpu_test PRIVATE SAGE_TEST_WITH_SDL3_GL=1)
+        target_link_libraries(sage_gpu_test PRIVATE sage_platform_sdl3 sage_gpu)
+    else()
+        target_link_libraries(sage_gpu_test PRIVATE sage_platform sage_gpu)
+    endif()
+    add_test(NAME sage_gpu_test COMMAND sage_gpu_test)
+
+    add_executable(sage_asset_test tests/sage_asset_test.c)
+    target_compile_features(sage_asset_test PRIVATE c_std_99)
+    target_link_libraries(sage_asset_test PRIVATE sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_asset_test sage_demo_pack)
+        add_test(NAME sage_asset_test
+                 COMMAND sage_asset_test "${CMAKE_CURRENT_BINARY_DIR}" "demo.sagepack")
+    else()
+        add_test(NAME sage_asset_test COMMAND sage_asset_test)
+    endif()
+
+    add_executable(sage_render3d_test tests/sage_render3d_test.c)
+    target_compile_features(sage_render3d_test PRIVATE c_std_99)
+    target_link_libraries(sage_render3d_test PRIVATE sage_render3d sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_render3d_test sage_demo_pack)
+        add_test(NAME sage_render3d_test
+                 COMMAND sage_render3d_test "${CMAKE_CURRENT_BINARY_DIR}" "demo.sagepack")
+    else()
+        add_test(NAME sage_render3d_test COMMAND sage_render3d_test)
+    endif()
+
+    add_executable(sage_sky_test tests/sage_sky_test.c)
+    target_compile_features(sage_sky_test PRIVATE c_std_99)
+    target_link_libraries(sage_sky_test PRIVATE sage_render3d sage_sky sage_audio sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_sky_test sage_demo_pack)
+        add_test(NAME sage_sky_test
+                 COMMAND sage_sky_test "${CMAKE_CURRENT_BINARY_DIR}" "demo.sagepack")
+    else()
+        add_test(NAME sage_sky_test COMMAND sage_sky_test)
+    endif()
+
+    add_executable(sage_vehicle_test tests/sage_vehicle_test.c)
+    target_compile_features(sage_vehicle_test PRIVATE c_std_99)
+    target_link_libraries(sage_vehicle_test PRIVATE sage_vehicle sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_vehicle_test sage_demo_pack)
+        add_test(NAME sage_vehicle_test
+                 COMMAND sage_vehicle_test "${CMAKE_CURRENT_BINARY_DIR}" "demo.sagepack")
+    else()
+        add_test(NAME sage_vehicle_test COMMAND sage_vehicle_test)
+    endif()
+
+    add_executable(sage_anim_test tests/sage_anim_test.c)
+    target_compile_features(sage_anim_test PRIVATE c_std_99)
+    target_link_libraries(sage_anim_test PRIVATE sage_anim sage_phys sage_ecs)
+    add_test(NAME sage_anim_test COMMAND sage_anim_test)
+
+    add_executable(sage_audio_test tests/sage_audio_test.c)
+    target_compile_features(sage_audio_test PRIVATE c_std_99)
+    target_link_libraries(sage_audio_test PRIVATE sage_radio sage_audio sage_sky sage_phys sage_asset sage_ecs)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_audio_test sage_demo_pack)
+        add_test(NAME sage_audio_test
+                 COMMAND sage_audio_test "${CMAKE_CURRENT_BINARY_DIR}" "demo.sagepack")
+    else()
+        add_test(NAME sage_audio_test COMMAND sage_audio_test)
+    endif()
+
+    add_executable(sage_rt_test tests/sage_rt_test.c)
+    target_compile_features(sage_rt_test PRIVATE c_std_99)
+    target_link_libraries(sage_rt_test PRIVATE sage_rt sage_asset sage_gpu sage_jobs sage_ecs)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_rt_test sage_demo_pack)
+        add_test(NAME sage_rt_test
+                 COMMAND sage_rt_test "${CMAKE_CURRENT_BINARY_DIR}" "demo.sagepack")
+    else()
+        add_test(NAME sage_rt_test COMMAND sage_rt_test)
+    endif()
+
+    set(SAGE_CORE_ARCHIVE_FILES
+        "$<TARGET_FILE:sage_ecs>"
+        "$<TARGET_FILE:sage_jobs>"
+        "$<TARGET_FILE:sage_profile>"
+        "$<TARGET_FILE:eshi_core>"
+        "$<TARGET_FILE:sage_renderer>"
+        "$<TARGET_FILE:sage_gpu>"
+        "$<TARGET_FILE:sage_phys>"
+        "$<TARGET_FILE:miniaudio>"
+        "$<TARGET_FILE:sage_audio>"
+        "$<TARGET_FILE:sage_platform>"
+        "$<TARGET_FILE:sage_lz4>"
+        "$<TARGET_FILE:sage_zstd_dec>"
+        "$<TARGET_FILE:sage_meshopt_dec>"
+        "$<TARGET_FILE:sage_asset>"
+        "$<TARGET_FILE:sage_sky>"
+        "$<TARGET_FILE:sage_render3d>"
+        "$<TARGET_FILE:sage_vehicle>"
+        "$<TARGET_FILE:sage_anim>"
+        "$<TARGET_FILE:sage_radio>"
+        "$<TARGET_FILE:sage_rt>"
+    )
+    string(JOIN " " SAGE_CORE_ARCHIVES_ARG ${SAGE_CORE_ARCHIVE_FILES})
+    add_test(
+        NAME sage_boundary_check
+        COMMAND "${CMAKE_COMMAND}"
+            "-DARCHIVES=${SAGE_CORE_ARCHIVES_ARG}"
+            "-DDEMO_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/examples/sdl3_demo.cpp"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_boundaries.cmake"
+    )
 endif()

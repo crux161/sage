@@ -13,7 +13,9 @@
 
 #include <cmath>
 #include <algorithm>
+#ifndef SUMI_NO_IOSTREAM
 #include <iostream>
+#endif
 #include <cstdint>
 #include <limits>
 
@@ -1110,6 +1112,7 @@ SUMI_CTX inline vec4 texture(const Sampler2D& sampler, const vec2& uv) {
 }
 
 // IO Operators (Host only)
+#ifndef SUMI_NO_IOSTREAM
 inline std::ostream& operator<<(std::ostream& os, const vec2& v) {
     os << "(" << v.x << ", " << v.y << ")";
     return os;
@@ -1122,6 +1125,7 @@ inline std::ostream& operator<<(std::ostream& os, const vec4& v) {
     os << "(" << v.x << ", " << v.y << ", " << v.z << ", " << v.w << ")";
     return os;
 }
+#endif // !SUMI_NO_IOSTREAM
 
 #endif // !SUMI_USE_NATIVE_TYPES
 

@@ -1,0 +1,25 @@
+#version 450
+layout(push_constant) uniform SagePostPush {
+    float res_x;
+    float res_y;
+    float exposure;
+    float bloom_threshold;
+    float bloom_strength;
+    float saturation;
+    float vignette;
+    float tonemap_mode;
+    float flip_v;
+    float pad0;
+    float pad1;
+    float pad2;
+} pc;
+
+layout(location = 0) out vec2 v_uv;
+
+void main() {
+    vec2 corner = vec2(float((gl_VertexIndex & 1) * 4) - 1.0,
+                       float((gl_VertexIndex & 2) * 2) - 1.0);
+    gl_Position = vec4(corner, 0.0, 1.0);
+    vec2 uv = corner * 0.5 + 0.5;
+    v_uv = vec2(uv.x, (pc.flip_v > 0.5) ? (1.0 - uv.y) : uv.y);
+}

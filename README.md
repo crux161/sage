@@ -1,18 +1,27 @@
 # SAGE
 
 SAGE (Sumi Advanced Game Engine) is an early-stage C/C++ game engine built from
-Eshi's shader and rendering engine, with a small data-oriented core, scoped
-Bullet3 physics, and adaptive audio. The architecture and direction come from
-[SEED.pdf](SEED.pdf).
+Eshi's shader and rendering engine, with a small data-oriented core, Jolt
+physics (with optional Bullet3 fallback), and adaptive audio. The architecture
+and direction come from
+[SEED.pdf](resources/internal/SEED.pdf). The long-range milestone plan lives in
+[docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Current setup
 
 - `vendor/eshi/` contains the Eshi source snapshot used as the rendering base.
 - `vendor/libsumi/` contains the math library required by Eshi.
+- `vendor/Jolt/` is the Jolt Physics submodule used as the default `sage_phys`
+  backend (`-DSAGE_PHYSICS_BACKEND=JOLT`).
 - `vendor/bullet3/` contains only Bullet3's `LinearMath`, `BulletCollision`,
-  and `BulletDynamics` modules and their common umbrella headers.
-- `vendor/README.md` records upstream revisions, license names, and the Bullet
-  subset boundary.
+  and `BulletDynamics` modules and remains available via
+  `-DSAGE_PHYSICS_BACKEND=BULLET`.
+- `vendor/miniaudio/` contains the vendored `miniaudio` C audio library
+  (built in custom-sink / `MA_NO_DEVICE_IO` mode on KUMO / NIMBUS).
+- `vendor/cgltf/` contains the vendored `cgltf` glTF 2.0 parser used by the
+  offline `sage_pack` tool.
+- `vendor/README.md` records upstream revisions, license names, and vendoring
+  notes.
 
 The first SAGE core slice is in [sage_ecs.h](include/sage/sage_ecs.h) and
 [sage_ecs.c](src/sage_ecs.c), built as the C99 `sage_ecs` target. It defines
@@ -21,10 +30,14 @@ handles, and dense pools for transforms, render bindings, physics bodies, and
 audio triggers. The scheduler runs input, zero or more fixed updates, events,
 and rendering in that order; systems within a phase run in registration order.
 
-`sage_renderer` bridges SAGE scene views into Eshi's C material callback and
-renders through Eshi's CPU Ink backend. The optional SDL3 reference host is in
-`examples/sdl3_demo.cpp`; it owns events and presentation, advances SAGE, then
-passes transforms to Eshi for each frame. Eshi's existing host remains SDL2.
+`sage_platform` ([sage_platform.h](include/sage/sage_platform.h)) defines SAGE's
+OS-independent C99 HAL (`SagePlatformOps`, `SageAllocator`, memory/VMO and
+scoped-stdio `SageVfs`, `SageInput` + rebindable `SageActionMap`, and the
+deterministic `sage_app` loop), paired with `sage_jobs` (`pthread` dynamic-chunk
+worker pool driving 32×32 tile shading in `sage_renderer` without requiring
+OpenMP) and `sage_profile` (structured logger + Chrome Trace JSON profiler).
+`sage_platform_sdl3` implements the desktop SDL3 host; `examples/sdl3_demo.cpp`
+contains only game setup and systems. Eshi's existing upstream host remains SDL2.
 
 `sage_audio` is a C mixer for caller-owned float PCM clips. It supports a shared
 music transport for looping stems, parameter-linked stem gains, bus fades,
@@ -33,25 +46,112 @@ profiles with cooldowns. `sage_audio_sdl3` feeds the mixer to an SDL3 playback
 stream; lock the device around game-thread changes to mixer state while its
 callback is running.
 
-The SDL3 reference scene uses Bullet for the ball, paddle, and arena walls, then
-routes contact impulses through those profiles to short impact sounds. W/S
-moves the paddle; Escape exits.
+The SDL3 reference scene uses `sage_phys` (Jolt by default, or Bullet when
+configured with `-DSAGE_PHYSICS_BACKEND=BULLET`) for the ball, paddle, and arena
+walls, then routes contact impulses through those profiles to short impact
+sounds. Controls and CLI flags:
 
-Build the subsystems and SDL3 reference targets with:
+- `W` / `S`, `Up` / `Down`, or gamepad left stick / D-pad: move the paddle
+  (mapped via `SageActionMap`, stepped in `SAGE_PHASE_FIXED_UPDATE`, and
+  interpolated for display)
+- `V`: toggle V-Sync at runtime (on by default; pass `--no-vsync` to start off)
+- `I`: toggle render-transform interpolation
+- `F3`: toggle the on-screen frame-time / simulation-step overlay
+- `Escape`: exit
+- `--backend=<auto|vulkan|gl|ink>`: select the `sage_gpu` rendering tier
+  (default `auto`: tries zero-copy Vulkan 1.2, then OpenGL 3.3 / GLES 3.1, then CPU Ink)
+- `--pack-dir=<dir>`: directory containing `demo.sagepack` (loaded through `SageVfs`)
+- `--render-scale=<0.1..2.0>`: scale the internal Ink framebuffer relative to
+  the letterboxed 16:9 viewport
+- `--workers=<0..64>`: override background worker thread count (`0` runs inline)
+- `--bench-seconds=<N>`: run for `N` seconds, print timing stats, and exit
+
+`sage_render3d` ([sage_render3d.h](include/sage/sage_render3d.h)) provides
+SAGE's M4 tile-friendly 3D PBR renderer over `sage_gpu` and `sage_asset`
+(`SAGEPAK2`): 6-plane frustum culling, compact GPU instancing, `SAGEMSH2` mesh
+upload + procedural primitives, metallic-roughness Forward+ PBR with `D32_FLOAT`
+3×3 PCF sun shadows and dynamic point lights, single-pass HDR post-processing
+(bloom, ACES/AgX tonemapping, grading, vignette), immediate-mode 3D debug draw
+(lines, AABBs, rays, grid, Jolt physics wireframes), persistent `VkPipelineCache`
+hooks, and automatic `SAGETEX1` `mip_bias` VRAM budget management.
+
+`sage_sky` ([sage_sky.h](include/sage/sage_sky.h)) adds SAGE's M5 volumetric
+sky, 24-hour timecycle, and dynamic weather engine (`SAGEBIN1` `config/timecycle`,
+`GLOBAL`/`URBAN`/`COASTAL` regional modifiers, quarter-res raymarched volumetric
+clouds over a baked 32³ Perlin-Worley atlas + `SAGETEX1` `CloudMapA`/`CloudMapB`,
+bilateral upsample, PBR cloud ground shadows, branching lightning, wet-surface
+physics friction, and multi-stem `SAGEAUD1` QOA wind/rain/thunder audio).
+
+`sage_vehicle` ([sage_vehicle.h](include/sage/sage_vehicle.h)) and the M6
+`sage_phys` expansion add hinge/slider/cone-twist/6-DOF spring constraints,
+compound/convex-hull/triangle-mesh/heightfield shapes, collision layer/mask
+filtering, sphere/capsule sweeps, sphere/AABB overlaps, a kinematic character
+controller, a Pacejka raycast vehicle with wet/dry `SageWeatherState` grip and
+QOA engine/skid telemetry, and NIMBUS SDK build-id stamping
+([sage_build_info.h](include/sage/sage_build_info.h)) on NIMBUS cross-builds.
+
+`sage_anim` ([sage_anim.h](include/sage/sage_anim.h)) delivers SAGE's M7
+skeletal animation, IK, and Active Ragdoll subsystem: glTF-compatible skeleton
+descriptors and 4-weight linear-blend skinning, `SAGEANM1` smallest-3 16-bit
+quaternion + 16-bit range-quantized translation clips (virtual/physical split),
+1D/2D blend spaces, layered state machines with joint-masked overlays,
+root-motion extraction, analytical two-bone IK (uneven-terrain raycast foot
+placement & hand reach), clamped look-at, and an articulated Active Ragdoll
+controller (`ACTIVE`, `STUMBLE`, `LIMP`, `GET_UP`), alongside KUMO GPU contract
+readiness ([sage_platform_kumo.h](include/sage/sage_platform_kumo.h)).
+
+`sage_audio` ([sage_audio.h](include/sage/sage_audio.h)) and `sage_radio`
+([sage_radio.h](include/sage/sage_radio.h)) complete M8 Audio Parity:
+demand-paged `SAGEAUD1` QOA and `miniaudio` streaming decoders, 3D
+spatialization (distance curves, stereo panning, Doppler), priority voice
+stealing, physics raycast occlusion + low-pass filtering, 4-line Hadamard FDN
+reverb zones, sample-accurate bar/beat-quantized stem transitions & stingers,
+and a `SAGEBIN1` + `SageSky` synchronized in-vehicle radio scheduler.
+
+`sage_rt` ([sage_rt.h](include/sage/sage_rt.h)) and `sage_denoise`
+([sage_denoise.h](include/sage/sage_denoise.h)) deliver M8.5 Compute RHI,
+Decoupled Hybrid Ray Tracing, and SVGF Reconstruction: Mali-G610 Valhall-tuned
+8×8 Vulkan Compute SW-BVH/SDF tracing (`SAGESDF1`), a deterministic `sage_jobs`
+CPU BVH/SDF oracle, motion-vector temporal + à-trous SVGF denoising (CPU &
+Vulkan Compute), RK3588 NPU 8-byte/pixel INT8 feature tensor packing, and
+pluggable `SageRayTracerOps` / `SageDenoiserOps` vtables ready for M13 hardware
+RT (Immortalis-G720, Metal 3, CUDA/OptiX) and NPU offload.
+
+Build the subsystems and SDL3 demos (`sage_sdl3_demo`, `sage_arena3d_demo`,
+`sage_sky_demo`, `sage_vehicle_demo`, `sage_ragdoll_demo`, `sage_audio_demo`,
+and `sage_rt_demo`) with:
 
 ```sh
 cmake -S . -B build \
   -DCMAKE_PREFIX_PATH="$(brew --prefix sdl3)" \
   -DSAGE_BUILD_SDL3_DEMO=ON \
   -DSAGE_BUILD_SDL3_AUDIO=ON
-cmake --build build --target sage_renderer sage_phys sage_audio_sdl3 sage_sdl3_demo
+cmake --build build --target sage_sdl3_demo sage_arena3d_demo sage_sky_demo sage_vehicle_demo sage_ragdoll_demo sage_audio_demo sage_rt_demo
+./build/sage_rt_demo --backend=vulkan
 ```
 
-For a build without SDL3, leave both SDL3 options off and build the core targets:
+For a build without SDL3, leave both SDL3 options off and build/test the core targets:
 
 ```sh
 cmake -S . -B build
-cmake --build build --target sage_renderer sage_phys sage_audio
+cmake --build build --target sage_platform
+ctest --test-dir build --output-on-failure
+```
+
+To build with the optional Bullet3 physics backend instead of Jolt:
+
+```sh
+cmake -S . -B build-bullet -DSAGE_PHYSICS_BACKEND=BULLET
+cmake --build build-bullet
+ctest --test-dir build-bullet --output-on-failure
+```
+
+To cross-compile the core libraries for KUMO using the NIMBUS SDK toolchain:
+
+```sh
+cmake -S . -B build-kumo-sdk -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$NIMBUS_SDK/share/cmake/nimbus.toolchain.cmake"
+cmake --build build-kumo-sdk --target sage_platform miniaudio
 ```
 
 ## Roadmap
@@ -78,4 +178,7 @@ cmake --build build --target sage_renderer sage_phys sage_audio
    sandbox that combines physics, audio, and atmosphere.
 
 Subsystem headers keep Bullet, Eshi, and SDL implementation types behind their
-boundaries so game code can use plain C-compatible data.
+boundaries so game code can use plain C-compatible data — and so SAGE can port
+cleanly to non-desktop targets such as a `relibc`-based custom OS on RK3588
+(Arm Mali-G610); see [docs/ROADMAP.md](docs/ROADMAP.md) for the full milestone
+and backend plan.

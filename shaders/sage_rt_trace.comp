@@ -1,0 +1,317 @@
+#version 450
+/*
+ * SAGE M8.5 Hybrid Software Ray Tracer (Vulkan Compute, RK3588 Mali-G610).
+ *
+ * Tuned to Arm Mali-G610 Odin oTRM (Valhall v10, 16-wide warps):
+ *   - 8x8 = 64-thread workgroups (4 full Valhall warps, optimal 2D locality)
+ *   - Direct L2-cached 32-byte linear BVH SSBO reads (no redundant shared copies)
+ *   - Coherent primary G-Buffer + 2D Motion Vectors + BVH reflection/shadow +
+ *     coarse SAGESDF1 off-screen AO/GI bounce.
+ */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct BvhNode {
+    vec3 aabb_min;
+    uint left_or_first;
+    vec3 aabb_max;
+    uint count;
+};
+
+struct Primitive {
+    vec4 v0;
+    vec4 v1;
+    vec4 v2;
+    vec4 albedo_rough;
+    vec4 emissive_meta;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer BvhNodesBuf { BvhNode nodes[]; };
+layout(std430, set = 0, binding = 1) readonly buffer PrimsBuf    { Primitive prims[]; };
+layout(std430, set = 0, binding = 2) readonly buffer SdfBuf      { float sdf_grid[]; };
+layout(std430, set = 0, binding = 3) readonly buffer ParamsBuf {
+    vec4 cam_pos;
+    vec4 cam_fwd;
+    vec4 cam_right;
+    vec4 cam_up;
+    vec4 sun_dir_fov;
+    vec4 sun_color_aspect;
+    vec4 sky_zenith;
+    vec4 sky_horizon;
+    mat4 prev_vp;
+    uvec4 dims;       /* x=w, y=h, z=frame_idx, w=flags */
+    vec4 sdf_min_dim; /* xyz=min, w=dim_x */
+    vec4 sdf_max_dim; /* xyz=max, w=dim_y */
+    uvec4 counts;     /* x=node_count, y=prim_count, z=sdf_dim_z, w=has_sdf */
+} P;
+
+layout(std430, set = 0, binding = 4) writeonly buffer OutRad    { vec4 out_radiance[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer OutNorm   { vec4 out_normal_rough[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer OutAlbedo { vec4 out_albedo_depth[]; };
+layout(std430, set = 0, binding = 7) writeonly buffer OutMotion { vec4 out_motion_miss[]; };
+
+struct Hit {
+    bool ok;
+    float t;
+    vec3 pos;
+    vec3 nrm;
+    vec3 albedo;
+    float rough;
+    vec3 emissive;
+};
+
+float hash_bn(uint x, uint y, uint f, uint s) {
+    uint h = x * 374761393u + y * 668265263u + f * 1442695041u + s * 2246822519u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h ^= (h >> 16u);
+    return float(h & 0xFFFFu) * (1.0 / 65536.0);
+}
+
+vec3 eval_sky(vec3 d) {
+    float t = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 col = mix(P.sky_horizon.rgb, P.sky_zenith.rgb, t);
+    float sd = max(0.0, dot(d, P.sun_dir_fov.xyz));
+    return col + P.sun_color_aspect.rgb * (pow(sd, 64.0) * 2.5);
+}
+
+bool hit_aabb(vec3 ro, vec3 inv_d, vec3 mn, vec3 mx, float tmin, float tmax, out float tnear) {
+    vec3 t0 = (mn - ro) * inv_d;
+    vec3 t1 = (mx - ro) * inv_d;
+    vec3 lo = min(t0, t1);
+    vec3 hi = max(t0, t1);
+    float tn = max(tmin, max(lo.x, max(lo.y, lo.z)));
+    float tf = min(tmax, min(hi.x, min(hi.y, hi.z)));
+    tnear = tn;
+    return tf >= tn;
+}
+
+bool hit_prim(Primitive pr, vec3 ro, vec3 rd, float tmin, float tmax, out float out_t, out vec3 out_n) {
+    int ptype = int(floor(pr.emissive_meta.w + 0.0001));
+    if (ptype == 0) {
+        vec3 oc = ro - pr.v0.xyz;
+        float r = pr.v0.w;
+        float b = dot(oc, rd);
+        float c = dot(oc, oc) - r * r;
+        float disc = b * b - c;
+        if (disc < 0.0) return false;
+        float sq = sqrt(disc);
+        float t = -b - sq;
+        if (t < tmin || t > tmax) t = -b + sq;
+        if (t < tmin || t > tmax) return false;
+        out_t = t;
+        out_n = (ro + rd * t - pr.v0.xyz) / r;
+        return true;
+    } else if (ptype == 1) {
+        vec3 inv_d = vec3(abs(rd.x) > 1e-6 ? 1.0 / rd.x : 1e6,
+                          abs(rd.y) > 1e-6 ? 1.0 / rd.y : 1e6,
+                          abs(rd.z) > 1e-6 ? 1.0 / rd.z : 1e6);
+        vec3 a = (pr.v0.xyz - ro) * inv_d;
+        vec3 b = (pr.v1.xyz - ro) * inv_d;
+        vec3 lo = min(a, b);
+        vec3 hi = max(a, b);
+        float tn = max(tmin, max(lo.x, max(lo.y, lo.z)));
+        float tf = min(tmax, min(hi.x, min(hi.y, hi.z)));
+        if (tf < tn) return false;
+        out_t = tn;
+        vec3 p = ro + rd * tn;
+        vec3 c = 0.5 * (pr.v0.xyz + pr.v1.xyz);
+        vec3 e = max(0.5 * abs(pr.v1.xyz - pr.v0.xyz), vec3(1e-4));
+        vec3 d = (p - c) / e;
+        vec3 ad = abs(d);
+        if (ad.x > ad.y && ad.x > ad.z) out_n = vec3(sign(d.x), 0.0, 0.0);
+        else if (ad.y > ad.z) out_n = vec3(0.0, sign(d.y), 0.0);
+        else out_n = vec3(0.0, 0.0, sign(d.z));
+        return true;
+    } else {
+        vec3 e1 = pr.v1.xyz - pr.v0.xyz;
+        vec3 e2 = pr.v2.xyz - pr.v0.xyz;
+        vec3 h = cross(rd, e2);
+        float a = dot(e1, h);
+        if (abs(a) < 1e-7) return false;
+        float f = 1.0 / a;
+        vec3 s = ro - pr.v0.xyz;
+        float u = f * dot(s, h);
+        if (u < 0.0 || u > 1.0) return false;
+        vec3 q = cross(s, e1);
+        float v = f * dot(rd, q);
+        if (v < 0.0 || u + v > 1.0) return false;
+        float t = f * dot(e2, q);
+        if (t < tmin || t > tmax) return false;
+        out_t = t;
+        out_n = normalize(cross(e1, e2));
+        if (dot(out_n, rd) > 0.0) out_n = -out_n;
+        return true;
+    }
+}
+
+Hit trace_bvh(vec3 ro, vec3 rd, float tmin, float tmax) {
+    Hit best;
+    best.ok = false;
+    best.t = tmax;
+    best.pos = vec3(0.0);
+    best.nrm = vec3(0.0, 1.0, 0.0);
+    best.albedo = vec3(0.0);
+    best.rough = 1.0;
+    best.emissive = vec3(0.0);
+    if (P.counts.x == 0u) return best;
+
+    vec3 inv_d = vec3(abs(rd.x) > 1e-6 ? 1.0 / rd.x : 1e6,
+                      abs(rd.y) > 1e-6 ? 1.0 / rd.y : 1e6,
+                      abs(rd.z) > 1e-6 ? 1.0 / rd.z : 1e6);
+    float rt = 0.0;
+    if (!hit_aabb(ro, inv_d, nodes[0].aabb_min, nodes[0].aabb_max, tmin, tmax, rt)) {
+        return best;
+    }
+
+    uint stack[24];
+    int sp = 0;
+    stack[sp++] = 0u;
+    uint best_prim = 0xFFFFFFFFu;
+
+    while (sp > 0) {
+        BvhNode n = nodes[stack[--sp]];
+        if (n.count > 0u) {
+            for (uint i = 0u; i < n.count; ++i) {
+                uint pidx = n.left_or_first + i;
+                float t; vec3 nrm;
+                if (hit_prim(prims[pidx], ro, rd, tmin, best.t, t, nrm)) {
+                    best.ok = true;
+                    best.t = t;
+                    best.nrm = nrm;
+                    best_prim = pidx;
+                }
+            }
+        } else {
+            uint l = n.left_or_first;
+            uint r = l + 1u;
+            float tl, tr;
+            bool hl = hit_aabb(ro, inv_d, nodes[l].aabb_min, nodes[l].aabb_max, tmin, best.t, tl);
+            bool hr = hit_aabb(ro, inv_d, nodes[r].aabb_min, nodes[r].aabb_max, tmin, best.t, tr);
+            if (hl && hr) {
+                if (tl < tr) {
+                    if (sp < 23) stack[sp++] = r;
+                    if (sp < 23) stack[sp++] = l;
+                } else {
+                    if (sp < 23) stack[sp++] = l;
+                    if (sp < 23) stack[sp++] = r;
+                }
+            } else if (hl) {
+                if (sp < 23) stack[sp++] = l;
+            } else if (hr) {
+                if (sp < 23) stack[sp++] = r;
+            }
+        }
+    }
+
+    if (best.ok && best_prim != 0xFFFFFFFFu) {
+        Primitive pr = prims[best_prim];
+        best.pos = ro + rd * best.t;
+        best.albedo = pr.albedo_rough.rgb;
+        best.rough = pr.albedo_rough.w;
+        best.emissive = pr.emissive_meta.rgb;
+    }
+    return best;
+}
+
+float sample_sdf(vec3 pos) {
+    if (P.counts.w == 0u) return 10.0;
+    vec3 mn = P.sdf_min_dim.xyz;
+    vec3 mx = P.sdf_max_dim.xyz;
+    vec3 u = (pos - mn) / max(mx - mn, vec3(1e-4));
+    if (any(lessThan(u, vec3(0.0))) || any(greaterThan(u, vec3(1.0)))) return 2.0;
+    uint dx = uint(P.sdf_min_dim.w);
+    uint dy = uint(P.sdf_max_dim.w);
+    uint dz = P.counts.z;
+    uvec3 g = clamp(uvec3(u * vec3(dx - 1u, dy - 1u, dz - 1u)), uvec3(0u), uvec3(dx - 1u, dy - 1u, dz - 1u));
+    return sdf_grid[(g.z * dy + g.y) * dx + g.x];
+}
+
+void main() {
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= P.dims.x || y >= P.dims.y) return;
+    uint idx = y * P.dims.x + x;
+
+    float ndc_x = 2.0 * ((float(x) + 0.5) / float(P.dims.x)) - 1.0;
+    float ndc_y = 1.0 - 2.0 * ((float(y) + 0.5) / float(P.dims.y));
+    vec3 rd = normalize(P.cam_fwd.xyz +
+                        P.cam_right.xyz * (ndc_x * P.sun_color_aspect.w * P.sun_dir_fov.w) +
+                        P.cam_up.xyz * (ndc_y * P.sun_dir_fov.w));
+
+    Hit h = trace_bvh(P.cam_pos.xyz, rd, 0.01, 200.0);
+    if (!h.ok) {
+        vec3 sky = eval_sky(rd);
+        out_radiance[idx] = vec4(sky, 1.0);
+        out_normal_rough[idx] = vec4(0.0, 0.0, 0.0, 1.0);
+        out_albedo_depth[idx] = vec4(sky, 0.0);
+        out_motion_miss[idx] = vec4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    out_normal_rough[idx] = vec4(h.nrm, h.rough);
+    out_albedo_depth[idx] = vec4(h.albedo, h.t);
+
+    /* 2D motion vector from previous view-proj */
+    vec4 prev_clip = P.prev_vp * vec4(h.pos, 1.0);
+    vec2 mv = vec2(0.0);
+    if (abs(prev_clip.w) > 1e-5) {
+        vec2 prev_uv = vec2((prev_clip.x / prev_clip.w) * 0.5 + 0.5,
+                            0.5 - (prev_clip.y / prev_clip.w) * 0.5);
+        vec2 cur_uv = vec2((float(x) + 0.5) / float(P.dims.x),
+                           (float(y) + 0.5) / float(P.dims.y));
+        mv = prev_uv - cur_uv;
+    }
+
+    /* Direct sun + BVH shadow ray */
+    float ndl = max(0.0, dot(h.nrm, P.sun_dir_fov.xyz));
+    float vis = 1.0;
+    if (ndl > 0.001) {
+        Hit sh = trace_bvh(h.pos + h.nrm * 0.015, P.sun_dir_fov.xyz, 0.01, 80.0);
+        if (sh.ok) vis = 0.0;
+    }
+    vec3 direct = h.albedo * (P.sun_color_aspect.rgb * ndl * vis + 0.14 * P.sky_zenith.rgb) + h.emissive;
+
+    /* Reflection / GI ray with blue-noise roughness jitter */
+    vec3 rdir = reflect(rd, h.nrm);
+    vec3 jitter = vec3(hash_bn(x, y, P.dims.z, 1u) - 0.5,
+                       hash_bn(x, y, P.dims.z, 2u) - 0.5,
+                       hash_bn(x, y, P.dims.z, 3u) - 0.5) * (h.rough * 0.45);
+    rdir = normalize(rdir + jitter);
+    if (dot(rdir, h.nrm) < 0.02) rdir = h.nrm;
+
+    /* Sparse quarter-res checker or full reflection bounce */
+    bool sparse = (P.dims.w & 4u) != 0u;
+    bool trace_this = true;
+    if (sparse) {
+        uint qslot = (x & 1u) + ((y & 1u) << 1u);
+        trace_this = (qslot == (P.dims.z & 3u));
+    }
+    vec3 refl_rgb = eval_sky(rdir);
+    if (trace_this) {
+        Hit bh = trace_bvh(h.pos + h.nrm * 0.02, rdir, 0.01, 80.0);
+        if (bh.ok) {
+            float bndl = max(0.0, dot(bh.nrm, P.sun_dir_fov.xyz));
+            refl_rgb = bh.albedo * (P.sun_color_aspect.rgb * bndl + 0.16 * P.sky_zenith.rgb) + bh.emissive;
+        }
+    }
+
+    /* SAGESDF1 coarse ambient occlusion */
+    float sdf_ao = 1.0;
+    if ((P.dims.w & 2u) != 0u && P.counts.w != 0u) {
+        float acc = 0.0;
+        for (int s = 1; s <= 3; ++s) {
+            float sd_step = 0.25 * float(s);
+            acc += clamp(sample_sdf(h.pos + h.nrm * sd_step) / sd_step, 0.0, 1.0);
+        }
+        sdf_ao = 0.35 + 0.65 * (acc / 3.0);
+    }
+
+    float ndv = max(0.0, dot(-rd, h.nrm));
+    float f0 = 0.04 + 0.55 * (1.0 - h.rough);
+    float fresnel = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0);
+    float refl_w = clamp(fresnel * (1.0 - h.rough * 0.72), 0.03, 0.85);
+
+    vec3 final_rad = (direct * sdf_ao) * (1.0 - refl_w * 0.5) +
+                     refl_rgb * (refl_w + 0.18 * h.albedo * h.rough);
+    out_radiance[idx] = vec4(final_rad, 1.0);
+    out_motion_miss[idx] = vec4(mv.x, mv.y, 1.0, 0.0);
+}

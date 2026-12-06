@@ -1,0 +1,7 @@
+#version 330 core
+in vec3 v_color;
+out vec4 out_hdr;
+
+void main() {
+    out_hdr = vec4(v_color * 1.15, 1.0);
+}

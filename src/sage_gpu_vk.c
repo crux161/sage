@@ -1,0 +1,3571 @@
+/*
+ * Headerless C99 Vulkan 1.2+ backend (Grade 3 · Brush) for sage_gpu.
+ *
+ * Zero <vulkan/vulkan.h> or -lvulkan link dependency: all Vulkan symbols load
+ * through the caller-supplied get_vk_proc_addr callback (SDL3 on desktop,
+ * static vk_icdGetInstanceProcAddr on KUMO/panvk), with an optional desktop-
+ * only dlopen fallback for headless CI tests when no host hook is supplied.
+ */
+#include "sage_gpu_internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#if !defined(__kumo__) && !defined(_WIN32)
+#include <dlfcn.h>
+#define SAGE_VK_HAVE_DLOPEN 1
+#else
+#define SAGE_VK_HAVE_DLOPEN 0
+#endif
+
+/* =========================================================================
+ * Minimal Khronos Vulkan 1.2 + KHR Swapchain ABI (headerless)
+ * =========================================================================*/
+typedef uint32_t VkFlags;
+typedef uint32_t VkBool32;
+typedef uint64_t VkDeviceSize;
+typedef int32_t VkResult;
+
+typedef void* VkInstance;
+typedef void* VkPhysicalDevice;
+typedef void* VkDevice;
+typedef void* VkQueue;
+typedef void* VkCommandBuffer;
+
+typedef uint64_t VkSemaphore;
+typedef uint64_t VkFence;
+typedef uint64_t VkDeviceMemory;
+typedef uint64_t VkBuffer;
+typedef uint64_t VkImage;
+typedef uint64_t VkImageView;
+typedef uint64_t VkShaderModule;
+typedef uint64_t VkPipelineLayout;
+typedef uint64_t VkRenderPass;
+typedef uint64_t VkPipeline;
+typedef uint64_t VkDescriptorSetLayout;
+typedef uint64_t VkSampler;
+typedef uint64_t VkDescriptorPool;
+typedef uint64_t VkDescriptorSet;
+typedef uint64_t VkFramebuffer;
+typedef uint64_t VkCommandPool;
+typedef uint64_t VkSurfaceKHR;
+typedef uint64_t VkSwapchainKHR;
+
+#define VK_NULL_HANDLE 0
+#define VK_TRUE 1u
+#define VK_FALSE 0u
+#define VK_SUCCESS 0
+#define VK_INCOMPLETE 5
+#define VK_SUBOPTIMAL_KHR 1000001003
+#define VK_ERROR_OUT_OF_DATE_KHR (-1000001004)
+#define VK_WHOLE_SIZE (~0ull)
+#define VK_QUEUE_FAMILY_IGNORED (~0u)
+#define VK_SUBPASS_EXTERNAL (~0u)
+#define VK_MAKE_API_VERSION(v, maj, min, pat) \
+    ((((uint32_t)(v)) << 29) | (((uint32_t)(maj)) << 22) | (((uint32_t)(min)) << 12) | ((uint32_t)(pat)))
+
+enum {
+    VK_STRUCTURE_TYPE_APPLICATION_INFO = 0,
+    VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO = 1,
+    VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO = 2,
+    VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO = 3,
+    VK_STRUCTURE_TYPE_SUBMIT_INFO = 4,
+    VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5,
+    VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8,
+    VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO = 9,
+    VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12,
+    VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO = 14,
+    VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO = 15,
+    VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO = 16,
+    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO = 18,
+    VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO = 19,
+    VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO = 20,
+    VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO = 22,
+    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO = 23,
+    VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO = 24,
+    VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO = 25,
+    VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO = 26,
+    VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO = 27,
+    VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO = 28,
+    VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO = 29,
+    VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO = 30,
+    VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO = 31,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO = 32,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO = 33,
+    VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO = 34,
+    VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET = 35,
+    VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO = 37,
+    VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO = 38,
+    VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39,
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40,
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42,
+    VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO = 43,
+    VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER = 45,
+    VK_STRUCTURE_TYPE_MEMORY_BARRIER = 46,
+    VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR = 1000001000,
+    VK_STRUCTURE_TYPE_PRESENT_INFO_KHR = 1000001001
+};
+
+enum {
+    VK_FORMAT_UNDEFINED = 0,
+    VK_FORMAT_R8G8B8A8_UNORM = 37,
+    VK_FORMAT_B8G8R8A8_UNORM = 44,
+    VK_FORMAT_R16G16B16A16_SFLOAT = 97,
+    VK_FORMAT_R32_SFLOAT = 100,
+    VK_FORMAT_R32G32_SFLOAT = 103,
+    VK_FORMAT_R32G32B32_SFLOAT = 106,
+    VK_FORMAT_R32G32B32A32_SFLOAT = 109,
+    VK_FORMAT_D32_SFLOAT = 126,
+    VK_FORMAT_D24_UNORM_S8_UINT = 129,
+    VK_FORMAT_ASTC_4x4_UNORM_BLOCK = 157,
+    VK_FORMAT_ASTC_6x6_UNORM_BLOCK = 165,
+    VK_FORMAT_ASTC_8x8_UNORM_BLOCK = 171
+};
+
+enum {
+    VK_IMAGE_LAYOUT_UNDEFINED = 0,
+    VK_IMAGE_LAYOUT_GENERAL = 1,
+    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL = 2,
+    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL = 3,
+    VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL = 4,
+    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL = 5,
+    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL = 6,
+    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL = 7,
+    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR = 1000001002
+};
+
+enum {
+    VK_IMAGE_TILING_OPTIMAL = 0,
+    VK_IMAGE_TILING_LINEAR = 1
+};
+
+enum {
+    VK_IMAGE_TYPE_2D = 1,
+    VK_IMAGE_VIEW_TYPE_2D = 1,
+    VK_SHARING_MODE_EXCLUSIVE = 0,
+    VK_SAMPLE_COUNT_1_BIT = 1,
+    VK_COMMAND_BUFFER_LEVEL_PRIMARY = 0,
+    VK_SUBPASS_CONTENTS_INLINE = 0,
+    VK_PIPELINE_BIND_POINT_GRAPHICS = 0,
+    VK_PIPELINE_BIND_POINT_COMPUTE = 1,
+    VK_INDEX_TYPE_UINT16 = 0,
+    VK_INDEX_TYPE_UINT32 = 1
+};
+
+enum {
+    VK_QUEUE_GRAPHICS_BIT = 0x00000001,
+    VK_QUEUE_COMPUTE_BIT = 0x00000002,
+    VK_QUEUE_TRANSFER_BIT = 0x00000004,
+
+    VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR = 0x00000001,
+
+    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 0x00000001,
+    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x00000002,
+    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x00000004,
+    VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT = 0x00000010,
+
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0x00000001,
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x00000002,
+    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT = 0x00000010,
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT = 0x00000020,
+    VK_BUFFER_USAGE_INDEX_BUFFER_BIT = 0x00000040,
+    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT = 0x00000080,
+
+    VK_IMAGE_USAGE_TRANSFER_SRC_BIT = 0x00000001,
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT = 0x00000002,
+    VK_IMAGE_USAGE_SAMPLED_BIT = 0x00000004,
+    VK_IMAGE_USAGE_STORAGE_BIT = 0x00000008,
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT = 0x00000010,
+    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT = 0x00000020,
+    VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT = 0x00000040,
+    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT = 0x00000080,
+
+    VK_IMAGE_ASPECT_COLOR_BIT = 0x00000001,
+    VK_IMAGE_ASPECT_DEPTH_BIT = 0x00000002,
+    VK_IMAGE_ASPECT_STENCIL_BIT = 0x00000004,
+
+    VK_SHADER_STAGE_VERTEX_BIT = 0x00000001,
+    VK_SHADER_STAGE_FRAGMENT_BIT = 0x00000010,
+    VK_SHADER_STAGE_COMPUTE_BIT = 0x00000020,
+    VK_SHADER_STAGE_ALL = 0x7FFFFFFF,
+
+    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER = 1,
+    VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER = 6,
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7,
+
+    VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT = 0x00000002,
+    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 0x00000001,
+    VK_FENCE_CREATE_SIGNALED_BIT = 0x00000001,
+
+    VK_DYNAMIC_STATE_VIEWPORT = 0,
+    VK_DYNAMIC_STATE_SCISSOR = 1,
+
+    VK_PRIMITIVE_TOPOLOGY_LINE_LIST = 1,
+    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST = 3,
+    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP = 4,
+
+    VK_POLYGON_MODE_FILL = 0,
+    VK_CULL_MODE_NONE = 0,
+    VK_CULL_MODE_FRONT_BIT = 1,
+    VK_CULL_MODE_BACK_BIT = 2,
+    VK_FRONT_FACE_COUNTER_CLOCKWISE = 0,
+
+    VK_COMPARE_OP_LESS = 1,
+    VK_COMPARE_OP_EQUAL = 2,
+    VK_COMPARE_OP_LESS_OR_EQUAL = 3,
+    VK_COMPARE_OP_GREATER = 4,
+    VK_COMPARE_OP_ALWAYS = 7,
+
+    VK_BLEND_FACTOR_SRC_ALPHA = 6,
+    VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA = 7,
+    VK_BLEND_FACTOR_ONE = 1,
+    VK_BLEND_FACTOR_ZERO = 0,
+    VK_BLEND_OP_ADD = 0,
+    VK_COLOR_COMPONENT_RGBA = 0xF,
+
+    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT = 0x00000001,
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT = 0x00000400,
+    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT = 0x00000800,
+    VK_PIPELINE_STAGE_TRANSFER_BIT = 0x00001000,
+    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT = 0x00002000,
+    VK_PIPELINE_STAGE_HOST_BIT = 0x00004000,
+    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT = 0x00010000,
+
+    VK_ACCESS_SHADER_READ_BIT = 0x00000020,
+    VK_ACCESS_SHADER_WRITE_BIT = 0x00000040,
+    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT = 0x00000100,
+    VK_ACCESS_TRANSFER_READ_BIT = 0x00000800,
+    VK_ACCESS_TRANSFER_WRITE_BIT = 0x00001000,
+    VK_ACCESS_HOST_READ_BIT = 0x00002000,
+    VK_ACCESS_MEMORY_READ_BIT = 0x00008000,
+    VK_ACCESS_MEMORY_WRITE_BIT = 0x00010000,
+
+    VK_PRESENT_MODE_IMMEDIATE_KHR = 0,
+    VK_PRESENT_MODE_MAILBOX_KHR = 1,
+    VK_PRESENT_MODE_FIFO_KHR = 2,
+    VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR = 0x00000001
+};
+
+typedef struct VkExtent2D { uint32_t width; uint32_t height; } VkExtent2D;
+typedef struct VkExtent3D { uint32_t width; uint32_t height; uint32_t depth; } VkExtent3D;
+typedef struct VkOffset2D { int32_t x; int32_t y; } VkOffset2D;
+typedef struct VkOffset3D { int32_t x; int32_t y; int32_t z; } VkOffset3D;
+typedef struct VkRect2D { VkOffset2D offset; VkExtent2D extent; } VkRect2D;
+typedef struct VkViewport { float x, y, width, height, minDepth, maxDepth; } VkViewport;
+
+typedef struct VkExtensionProperties {
+    char extensionName[256];
+    uint32_t specVersion;
+} VkExtensionProperties;
+
+typedef struct VkApplicationInfo {
+    int32_t sType;
+    const void* pNext;
+    const char* pApplicationName;
+    uint32_t applicationVersion;
+    const char* pEngineName;
+    uint32_t engineVersion;
+    uint32_t apiVersion;
+} VkApplicationInfo;
+
+typedef struct VkInstanceCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    const VkApplicationInfo* pApplicationInfo;
+    uint32_t enabledLayerCount;
+    const char* const* ppEnabledLayerNames;
+    uint32_t enabledExtensionCount;
+    const char* const* ppEnabledExtensionNames;
+} VkInstanceCreateInfo;
+
+typedef struct VkPhysicalDevicePropertiesRaw {
+    uint32_t apiVersion;
+    uint32_t driverVersion;
+    uint32_t vendorID;
+    uint32_t deviceID;
+    uint32_t deviceType;
+    char deviceName[256];
+    uint8_t pipelineCacheUUID[16];
+    uint8_t rest[640]; /* Covers VkPhysicalDeviceLimits + SparseProperties (total > 824B) */
+} VkPhysicalDevicePropertiesRaw;
+
+typedef struct VkPhysicalDeviceFeaturesRaw {
+    VkBool32 features[55]; /* Index 21 = textureCompressionASTC_LDR */
+} VkPhysicalDeviceFeaturesRaw;
+
+typedef struct VkQueueFamilyProperties {
+    VkFlags queueFlags;
+    uint32_t queueCount;
+    uint32_t timestampValidBits;
+    VkExtent3D minImageTransferGranularity;
+} VkQueueFamilyProperties;
+
+typedef struct VkMemoryType { VkFlags propertyFlags; uint32_t heapIndex; } VkMemoryType;
+typedef struct VkMemoryHeap { VkDeviceSize size; VkFlags flags; } VkMemoryHeap;
+typedef struct VkPhysicalDeviceMemoryProperties {
+    uint32_t memoryTypeCount;
+    VkMemoryType memoryTypes[32];
+    uint32_t memoryHeapCount;
+    VkMemoryHeap memoryHeaps[16];
+} VkPhysicalDeviceMemoryProperties;
+
+typedef struct VkDeviceQueueCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t queueFamilyIndex;
+    uint32_t queueCount;
+    const float* pQueuePriorities;
+} VkDeviceQueueCreateInfo;
+
+typedef struct VkDeviceCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t queueCreateInfoCount;
+    const VkDeviceQueueCreateInfo* pQueueCreateInfos;
+    uint32_t enabledLayerCount;
+    const char* const* ppEnabledLayerNames;
+    uint32_t enabledExtensionCount;
+    const char* const* ppEnabledExtensionNames;
+    const void* pEnabledFeatures;
+} VkDeviceCreateInfo;
+
+typedef struct VkMemoryRequirements {
+    VkDeviceSize size;
+    VkDeviceSize alignment;
+    uint32_t memoryTypeBits;
+} VkMemoryRequirements;
+
+typedef struct VkMemoryAllocateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkDeviceSize allocationSize;
+    uint32_t memoryTypeIndex;
+} VkMemoryAllocateInfo;
+
+typedef struct VkBufferCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    VkDeviceSize size;
+    VkFlags usage;
+    int32_t sharingMode;
+    uint32_t queueFamilyIndexCount;
+    const uint32_t* pQueueFamilyIndices;
+} VkBufferCreateInfo;
+
+typedef struct VkImageCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    int32_t imageType;
+    int32_t format;
+    VkExtent3D extent;
+    uint32_t mipLevels;
+    uint32_t arrayLayers;
+    int32_t samples;
+    int32_t tiling;
+    VkFlags usage;
+    int32_t sharingMode;
+    uint32_t queueFamilyIndexCount;
+    const uint32_t* pQueueFamilyIndices;
+    int32_t initialLayout;
+} VkImageCreateInfo;
+
+typedef struct VkComponentMapping { int32_t r, g, b, a; } VkComponentMapping;
+typedef struct VkImageSubresourceRange {
+    VkFlags aspectMask;
+    uint32_t baseMipLevel;
+    uint32_t levelCount;
+    uint32_t baseArrayLayer;
+    uint32_t layerCount;
+} VkImageSubresourceRange;
+
+typedef struct VkImageViewCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    VkImage image;
+    int32_t viewType;
+    int32_t format;
+    VkComponentMapping components;
+    VkImageSubresourceRange subresourceRange;
+} VkImageViewCreateInfo;
+
+typedef struct VkSamplerCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    int32_t magFilter;
+    int32_t minFilter;
+    int32_t mipmapMode;
+    int32_t addressModeU;
+    int32_t addressModeV;
+    int32_t addressModeW;
+    float mipLodBias;
+    VkBool32 anisotropyEnable;
+    float maxAnisotropy;
+    VkBool32 compareEnable;
+    int32_t compareOp;
+    float minLod;
+    float maxLod;
+    int32_t borderColor;
+    VkBool32 unnormalizedCoordinates;
+} VkSamplerCreateInfo;
+
+typedef struct VkShaderModuleCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    size_t codeSize;
+    const uint32_t* pCode;
+} VkShaderModuleCreateInfo;
+
+typedef struct VkAttachmentDescription {
+    VkFlags flags;
+    int32_t format;
+    int32_t samples;
+    int32_t loadOp;
+    int32_t storeOp;
+    int32_t stencilLoadOp;
+    int32_t stencilStoreOp;
+    int32_t initialLayout;
+    int32_t finalLayout;
+} VkAttachmentDescription;
+
+typedef struct VkAttachmentReference {
+    uint32_t attachment;
+    int32_t layout;
+} VkAttachmentReference;
+
+typedef struct VkSubpassDescription {
+    VkFlags flags;
+    int32_t pipelineBindPoint;
+    uint32_t inputAttachmentCount;
+    const VkAttachmentReference* pInputAttachments;
+    uint32_t colorAttachmentCount;
+    const VkAttachmentReference* pColorAttachments;
+    const VkAttachmentReference* pResolveAttachments;
+    const VkAttachmentReference* pDepthStencilAttachment;
+    uint32_t preserveAttachmentCount;
+    const uint32_t* pPreserveAttachments;
+} VkSubpassDescription;
+
+typedef struct VkSubpassDependency {
+    uint32_t srcSubpass;
+    uint32_t dstSubpass;
+    VkFlags srcStageMask;
+    VkFlags dstStageMask;
+    VkFlags srcAccessMask;
+    VkFlags dstAccessMask;
+    VkFlags dependencyFlags;
+} VkSubpassDependency;
+
+typedef struct VkRenderPassCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t attachmentCount;
+    const VkAttachmentDescription* pAttachments;
+    uint32_t subpassCount;
+    const VkSubpassDescription* pSubpasses;
+    uint32_t dependencyCount;
+    const VkSubpassDependency* pDependencies;
+} VkRenderPassCreateInfo;
+
+typedef struct VkFramebufferCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    VkRenderPass renderPass;
+    uint32_t attachmentCount;
+    const VkImageView* pAttachments;
+    uint32_t width;
+    uint32_t height;
+    uint32_t layers;
+} VkFramebufferCreateInfo;
+
+typedef struct VkDescriptorSetLayoutBinding {
+    uint32_t binding;
+    int32_t descriptorType;
+    uint32_t descriptorCount;
+    VkFlags stageFlags;
+    const VkSampler* pImmutableSamplers;
+} VkDescriptorSetLayoutBinding;
+
+typedef struct VkDescriptorSetLayoutCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t bindingCount;
+    const VkDescriptorSetLayoutBinding* pBindings;
+} VkDescriptorSetLayoutCreateInfo;
+
+typedef struct VkDescriptorPoolSize {
+    int32_t type;
+    uint32_t descriptorCount;
+} VkDescriptorPoolSize;
+
+typedef struct VkDescriptorPoolCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t maxSets;
+    uint32_t poolSizeCount;
+    const VkDescriptorPoolSize* pPoolSizes;
+} VkDescriptorPoolCreateInfo;
+
+typedef struct VkDescriptorSetAllocateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkDescriptorPool descriptorPool;
+    uint32_t descriptorSetCount;
+    const VkDescriptorSetLayout* pSetLayouts;
+} VkDescriptorSetAllocateInfo;
+
+typedef struct VkDescriptorImageInfo {
+    VkSampler sampler;
+    VkImageView imageView;
+    int32_t imageLayout;
+} VkDescriptorImageInfo;
+
+typedef struct VkDescriptorBufferInfo {
+    VkBuffer buffer;
+    VkDeviceSize offset;
+    VkDeviceSize range;
+} VkDescriptorBufferInfo;
+
+typedef struct VkWriteDescriptorSet {
+    int32_t sType;
+    const void* pNext;
+    VkDescriptorSet dstSet;
+    uint32_t dstBinding;
+    uint32_t dstArrayElement;
+    uint32_t descriptorCount;
+    int32_t descriptorType;
+    const VkDescriptorImageInfo* pImageInfo;
+    const VkDescriptorBufferInfo* pBufferInfo;
+    const void* pTexelBufferView;
+} VkWriteDescriptorSet;
+
+typedef struct VkPushConstantRange {
+    VkFlags stageFlags;
+    uint32_t offset;
+    uint32_t size;
+} VkPushConstantRange;
+
+typedef struct VkPipelineLayoutCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t setLayoutCount;
+    const VkDescriptorSetLayout* pSetLayouts;
+    uint32_t pushConstantRangeCount;
+    const VkPushConstantRange* pPushConstantRanges;
+} VkPipelineLayoutCreateInfo;
+
+typedef struct VkPipelineShaderStageCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    VkFlags stage;
+    VkShaderModule module;
+    const char* pName;
+    const void* pSpecializationInfo;
+} VkPipelineShaderStageCreateInfo;
+
+typedef struct VkVertexInputBindingDescription {
+    uint32_t binding;
+    uint32_t stride;
+    int32_t inputRate;
+} VkVertexInputBindingDescription;
+
+typedef struct VkVertexInputAttributeDescription {
+    uint32_t location;
+    uint32_t binding;
+    int32_t format;
+    uint32_t offset;
+} VkVertexInputAttributeDescription;
+
+typedef struct VkPipelineVertexInputStateCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t vertexBindingDescriptionCount;
+    const VkVertexInputBindingDescription* pVertexBindingDescriptions;
+    uint32_t vertexAttributeDescriptionCount;
+    const VkVertexInputAttributeDescription* pVertexAttributeDescriptions;
+} VkPipelineVertexInputStateCreateInfo;
+
+typedef struct VkPipelineInputAssemblyStateCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    int32_t topology;
+    VkBool32 primitiveRestartEnable;
+} VkPipelineInputAssemblyStateCreateInfo;
+
+typedef struct VkPipelineViewportStateCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t viewportCount;
+    const VkViewport* pViewports;
+    uint32_t scissorCount;
+    const VkRect2D* pScissors;
+} VkPipelineViewportStateCreateInfo;
+
+typedef struct VkPipelineRasterizationStateCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    VkBool32 depthClampEnable;
+    VkBool32 rasterizerDiscardEnable;
+    int32_t polygonMode;
+    VkFlags cullMode;
+    int32_t frontFace;
+    VkBool32 depthBiasEnable;
+    float depthBiasConstantFactor;
+    float depthBiasClamp;
+    float depthBiasSlopeFactor;
+    float lineWidth;
+} VkPipelineRasterizationStateCreateInfo;
+
+typedef struct VkPipelineMultisampleStateCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    int32_t rasterizationSamples;
+    VkBool32 sampleShadingEnable;
+    float minSampleShading;
+    const uint32_t* pSampleMask;
+    VkBool32 alphaToCoverageEnable;
+    VkBool32 alphaToOneEnable;
+} VkPipelineMultisampleStateCreateInfo;
+
+typedef struct VkStencilOpState {
+    int32_t failOp, passOp, depthFailOp, compareOp;
+    uint32_t compareMask, writeMask, reference;
+} VkStencilOpState;
+
+typedef struct VkPipelineDepthStencilStateCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    VkBool32 depthTestEnable;
+    VkBool32 depthWriteEnable;
+    int32_t depthCompareOp;
+    VkBool32 depthBoundsTestEnable;
+    VkBool32 stencilTestEnable;
+    VkStencilOpState front;
+    VkStencilOpState back;
+    float minDepthBounds;
+    float maxDepthBounds;
+} VkPipelineDepthStencilStateCreateInfo;
+
+typedef struct VkPipelineColorBlendAttachmentState {
+    VkBool32 blendEnable;
+    int32_t srcColorBlendFactor;
+    int32_t dstColorBlendFactor;
+    int32_t colorBlendOp;
+    int32_t srcAlphaBlendFactor;
+    int32_t dstAlphaBlendFactor;
+    int32_t alphaBlendOp;
+    VkFlags colorWriteMask;
+} VkPipelineColorBlendAttachmentState;
+
+typedef struct VkPipelineColorBlendStateCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    VkBool32 logicOpEnable;
+    int32_t logicOp;
+    uint32_t attachmentCount;
+    const VkPipelineColorBlendAttachmentState* pAttachments;
+    float blendConstants[4];
+} VkPipelineColorBlendStateCreateInfo;
+
+typedef struct VkPipelineDynamicStateCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t dynamicStateCount;
+    const int32_t* pDynamicStates;
+} VkPipelineDynamicStateCreateInfo;
+
+typedef struct VkGraphicsPipelineCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t stageCount;
+    const VkPipelineShaderStageCreateInfo* pStages;
+    const VkPipelineVertexInputStateCreateInfo* pVertexInputState;
+    const VkPipelineInputAssemblyStateCreateInfo* pInputAssemblyState;
+    const void* pTessellationState;
+    const VkPipelineViewportStateCreateInfo* pViewportState;
+    const VkPipelineRasterizationStateCreateInfo* pRasterizationState;
+    const VkPipelineMultisampleStateCreateInfo* pMultisampleState;
+    const VkPipelineDepthStencilStateCreateInfo* pDepthStencilState;
+    const VkPipelineColorBlendStateCreateInfo* pColorBlendState;
+    const VkPipelineDynamicStateCreateInfo* pDynamicState;
+    VkPipelineLayout layout;
+    VkRenderPass renderPass;
+    uint32_t subpass;
+    VkPipeline basePipelineHandle;
+    int32_t basePipelineIndex;
+} VkGraphicsPipelineCreateInfo;
+
+typedef struct VkComputePipelineCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    VkPipelineShaderStageCreateInfo stage;
+    VkPipelineLayout layout;
+    VkPipeline basePipelineHandle;
+    int32_t basePipelineIndex;
+} VkComputePipelineCreateInfo;
+
+typedef struct VkCommandPoolCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    uint32_t queueFamilyIndex;
+} VkCommandPoolCreateInfo;
+
+typedef struct VkCommandBufferAllocateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkCommandPool commandPool;
+    int32_t level;
+    uint32_t commandBufferCount;
+} VkCommandBufferAllocateInfo;
+
+typedef struct VkCommandBufferBeginInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    const void* pInheritanceInfo;
+} VkCommandBufferBeginInfo;
+
+typedef struct VkFenceCreateInfo { int32_t sType; const void* pNext; VkFlags flags; } VkFenceCreateInfo;
+typedef struct VkSemaphoreCreateInfo { int32_t sType; const void* pNext; VkFlags flags; } VkSemaphoreCreateInfo;
+
+typedef union VkClearColorValue { float float32[4]; int32_t int32[4]; uint32_t uint32[4]; } VkClearColorValue;
+typedef struct VkClearDepthStencilValue { float depth; uint32_t stencil; } VkClearDepthStencilValue;
+typedef union VkClearValue { VkClearColorValue color; VkClearDepthStencilValue depthStencil; } VkClearValue;
+
+typedef struct VkRenderPassBeginInfo {
+    int32_t sType;
+    const void* pNext;
+    VkRenderPass renderPass;
+    VkFramebuffer framebuffer;
+    VkRect2D renderArea;
+    uint32_t clearValueCount;
+    const VkClearValue* pClearValues;
+} VkRenderPassBeginInfo;
+
+typedef struct VkSubmitInfo {
+    int32_t sType;
+    const void* pNext;
+    uint32_t waitSemaphoreCount;
+    const VkSemaphore* pWaitSemaphores;
+    const VkFlags* pWaitDstStageMask;
+    uint32_t commandBufferCount;
+    const VkCommandBuffer* pCommandBuffers;
+    uint32_t signalSemaphoreCount;
+    const VkSemaphore* pSignalSemaphores;
+} VkSubmitInfo;
+
+typedef struct VkMemoryBarrier {
+    int32_t sType;
+    const void* pNext;
+    VkFlags srcAccessMask;
+    VkFlags dstAccessMask;
+} VkMemoryBarrier;
+
+typedef struct VkImageMemoryBarrier {
+    int32_t sType;
+    const void* pNext;
+    VkFlags srcAccessMask;
+    VkFlags dstAccessMask;
+    int32_t oldLayout;
+    int32_t newLayout;
+    uint32_t srcQueueFamilyIndex;
+    uint32_t dstQueueFamilyIndex;
+    VkImage image;
+    VkImageSubresourceRange subresourceRange;
+} VkImageMemoryBarrier;
+
+typedef struct VkImageSubresourceLayers {
+    VkFlags aspectMask;
+    uint32_t mipLevel;
+    uint32_t baseArrayLayer;
+    uint32_t layerCount;
+} VkImageSubresourceLayers;
+
+typedef struct VkBufferImageCopy {
+    VkDeviceSize bufferOffset;
+    uint32_t bufferRowLength;
+    uint32_t bufferImageHeight;
+    VkImageSubresourceLayers imageSubresource;
+    VkOffset3D imageOffset;
+    VkExtent3D imageExtent;
+} VkBufferImageCopy;
+
+typedef struct VkSurfaceCapabilitiesKHR {
+    uint32_t minImageCount;
+    uint32_t maxImageCount;
+    VkExtent2D currentExtent;
+    VkExtent2D minImageExtent;
+    VkExtent2D maxImageExtent;
+    uint32_t maxImageArrayLayers;
+    VkFlags supportedTransforms;
+    VkFlags currentTransform;
+    VkFlags supportedCompositeAlpha;
+    VkFlags supportedUsageFlags;
+} VkSurfaceCapabilitiesKHR;
+
+typedef struct VkSurfaceFormatKHR { int32_t format; int32_t colorSpace; } VkSurfaceFormatKHR;
+
+typedef struct VkSwapchainCreateInfoKHR {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    VkSurfaceKHR surface;
+    uint32_t minImageCount;
+    int32_t imageFormat;
+    int32_t imageColorSpace;
+    VkExtent2D imageExtent;
+    uint32_t imageArrayLayers;
+    VkFlags imageUsage;
+    int32_t imageSharingMode;
+    uint32_t queueFamilyIndexCount;
+    const uint32_t* pQueueFamilyIndices;
+    VkFlags preTransform;
+    VkFlags compositeAlpha;
+    int32_t presentMode;
+    VkBool32 clipped;
+    VkSwapchainKHR oldSwapchain;
+} VkSwapchainCreateInfoKHR;
+
+typedef struct VkPresentInfoKHR {
+    int32_t sType;
+    const void* pNext;
+    uint32_t waitSemaphoreCount;
+    const VkSemaphore* pWaitSemaphores;
+    uint32_t swapchainCount;
+    const VkSwapchainKHR* pSwapchains;
+    const uint32_t* pImageIndices;
+    VkResult* pResults;
+} VkPresentInfoKHR;
+
+/* Function pointer types */
+typedef SageGpuProcAddress (*PFN_vkGetInstanceProcAddr)(VkInstance, const char*);
+typedef SageGpuProcAddress (*PFN_vkGetDeviceProcAddr)(VkDevice, const char*);
+typedef VkResult (*PFN_vkEnumerateInstanceExtensionProperties)(const char*, uint32_t*, VkExtensionProperties*);
+typedef VkResult (*PFN_vkCreateInstance)(const VkInstanceCreateInfo*, const void*, VkInstance*);
+typedef void (*PFN_vkDestroyInstance)(VkInstance, const void*);
+typedef VkResult (*PFN_vkEnumeratePhysicalDevices)(VkInstance, uint32_t*, VkPhysicalDevice*);
+typedef void (*PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice, VkPhysicalDevicePropertiesRaw*);
+typedef void (*PFN_vkGetPhysicalDeviceFeatures)(VkPhysicalDevice, VkPhysicalDeviceFeaturesRaw*);
+typedef void (*PFN_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties*);
+typedef void (*PFN_vkGetPhysicalDeviceMemoryProperties)(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties*);
+typedef VkResult (*PFN_vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice, const char*, uint32_t*, VkExtensionProperties*);
+typedef VkResult (*PFN_vkCreateDevice)(VkPhysicalDevice, const VkDeviceCreateInfo*, const void*, VkDevice*);
+typedef void (*PFN_vkDestroyDevice)(VkDevice, const void*);
+typedef void (*PFN_vkGetDeviceQueue)(VkDevice, uint32_t, uint32_t, VkQueue*);
+typedef VkResult (*PFN_vkDeviceWaitIdle)(VkDevice);
+typedef VkResult (*PFN_vkQueueSubmit)(VkQueue, uint32_t, const VkSubmitInfo*, VkFence);
+typedef VkResult (*PFN_vkQueueWaitIdle)(VkQueue);
+typedef VkResult (*PFN_vkCreateCommandPool)(VkDevice, const VkCommandPoolCreateInfo*, const void*, VkCommandPool*);
+typedef void (*PFN_vkDestroyCommandPool)(VkDevice, VkCommandPool, const void*);
+typedef VkResult (*PFN_vkAllocateCommandBuffers)(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer*);
+typedef VkResult (*PFN_vkResetCommandBuffer)(VkCommandBuffer, VkFlags);
+typedef VkResult (*PFN_vkBeginCommandBuffer)(VkCommandBuffer, const VkCommandBufferBeginInfo*);
+typedef VkResult (*PFN_vkEndCommandBuffer)(VkCommandBuffer);
+typedef VkResult (*PFN_vkCreateFence)(VkDevice, const VkFenceCreateInfo*, const void*, VkFence*);
+typedef void (*PFN_vkDestroyFence)(VkDevice, VkFence, const void*);
+typedef VkResult (*PFN_vkWaitForFences)(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t);
+typedef VkResult (*PFN_vkResetFences)(VkDevice, uint32_t, const VkFence*);
+typedef VkResult (*PFN_vkCreateSemaphore)(VkDevice, const VkSemaphoreCreateInfo*, const void*, VkSemaphore*);
+typedef void (*PFN_vkDestroySemaphore)(VkDevice, VkSemaphore, const void*);
+typedef VkResult (*PFN_vkCreateBuffer)(VkDevice, const VkBufferCreateInfo*, const void*, VkBuffer*);
+typedef void (*PFN_vkDestroyBuffer)(VkDevice, VkBuffer, const void*);
+typedef void (*PFN_vkGetBufferMemoryRequirements)(VkDevice, VkBuffer, VkMemoryRequirements*);
+typedef VkResult (*PFN_vkBindBufferMemory)(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize);
+typedef VkResult (*PFN_vkCreateImage)(VkDevice, const VkImageCreateInfo*, const void*, VkImage*);
+typedef void (*PFN_vkDestroyImage)(VkDevice, VkImage, const void*);
+typedef void (*PFN_vkGetImageMemoryRequirements)(VkDevice, VkImage, VkMemoryRequirements*);
+typedef VkResult (*PFN_vkBindImageMemory)(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize);
+typedef VkResult (*PFN_vkCreateImageView)(VkDevice, const VkImageViewCreateInfo*, const void*, VkImageView*);
+typedef void (*PFN_vkDestroyImageView)(VkDevice, VkImageView, const void*);
+typedef VkResult (*PFN_vkCreateSampler)(VkDevice, const VkSamplerCreateInfo*, const void*, VkSampler*);
+typedef void (*PFN_vkDestroySampler)(VkDevice, VkSampler, const void*);
+typedef VkResult (*PFN_vkAllocateMemory)(VkDevice, const VkMemoryAllocateInfo*, const void*, VkDeviceMemory*);
+typedef void (*PFN_vkFreeMemory)(VkDevice, VkDeviceMemory, const void*);
+typedef VkResult (*PFN_vkMapMemory)(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, void**);
+typedef void (*PFN_vkUnmapMemory)(VkDevice, VkDeviceMemory);
+typedef VkResult (*PFN_vkCreateShaderModule)(VkDevice, const VkShaderModuleCreateInfo*, const void*, VkShaderModule*);
+typedef void (*PFN_vkDestroyShaderModule)(VkDevice, VkShaderModule, const void*);
+typedef VkResult (*PFN_vkCreateRenderPass)(VkDevice, const VkRenderPassCreateInfo*, const void*, VkRenderPass*);
+typedef void (*PFN_vkDestroyRenderPass)(VkDevice, VkRenderPass, const void*);
+typedef VkResult (*PFN_vkCreateFramebuffer)(VkDevice, const VkFramebufferCreateInfo*, const void*, VkFramebuffer*);
+typedef void (*PFN_vkDestroyFramebuffer)(VkDevice, VkFramebuffer, const void*);
+typedef VkResult (*PFN_vkCreateDescriptorSetLayout)(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const void*, VkDescriptorSetLayout*);
+typedef void (*PFN_vkDestroyDescriptorSetLayout)(VkDevice, VkDescriptorSetLayout, const void*);
+typedef VkResult (*PFN_vkCreateDescriptorPool)(VkDevice, const VkDescriptorPoolCreateInfo*, const void*, VkDescriptorPool*);
+typedef void (*PFN_vkDestroyDescriptorPool)(VkDevice, VkDescriptorPool, const void*);
+typedef VkResult (*PFN_vkResetDescriptorPool)(VkDevice, VkDescriptorPool, VkFlags);
+typedef VkResult (*PFN_vkAllocateDescriptorSets)(VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet*);
+typedef void (*PFN_vkUpdateDescriptorSets)(VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const void*);
+typedef struct VkPipelineCacheCreateInfo {
+    int32_t sType; /* 17 = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO */
+    const void* pNext;
+    VkFlags flags;
+    size_t initialDataSize;
+    const void* pInitialData;
+} VkPipelineCacheCreateInfo;
+
+typedef VkResult (*PFN_vkCreatePipelineCache)(VkDevice, const VkPipelineCacheCreateInfo*, const void*, uint64_t*);
+typedef void (*PFN_vkDestroyPipelineCache)(VkDevice, uint64_t, const void*);
+typedef VkResult (*PFN_vkGetPipelineCacheData)(VkDevice, uint64_t, size_t*, void*);
+typedef VkResult (*PFN_vkCreatePipelineLayout)(VkDevice, const VkPipelineLayoutCreateInfo*, const void*, VkPipelineLayout*);
+typedef void (*PFN_vkDestroyPipelineLayout)(VkDevice, VkPipelineLayout, const void*);
+typedef VkResult (*PFN_vkCreateGraphicsPipelines)(VkDevice, uint64_t, uint32_t, const VkGraphicsPipelineCreateInfo*, const void*, VkPipeline*);
+typedef VkResult (*PFN_vkCreateComputePipelines)(VkDevice, uint64_t, uint32_t, const VkComputePipelineCreateInfo*, const void*, VkPipeline*);
+typedef void (*PFN_vkDestroyPipeline)(VkDevice, VkPipeline, const void*);
+typedef void (*PFN_vkCmdBeginRenderPass)(VkCommandBuffer, const VkRenderPassBeginInfo*, int32_t);
+typedef void (*PFN_vkCmdNextSubpass)(VkCommandBuffer, int32_t);
+typedef void (*PFN_vkCmdEndRenderPass)(VkCommandBuffer);
+typedef void (*PFN_vkCmdSetViewport)(VkCommandBuffer, uint32_t, uint32_t, const VkViewport*);
+typedef void (*PFN_vkCmdSetScissor)(VkCommandBuffer, uint32_t, uint32_t, const VkRect2D*);
+typedef void (*PFN_vkCmdBindPipeline)(VkCommandBuffer, int32_t, VkPipeline);
+typedef void (*PFN_vkCmdBindDescriptorSets)(VkCommandBuffer, int32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*);
+typedef void (*PFN_vkCmdPushConstants)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void*);
+typedef void (*PFN_vkCmdBindVertexBuffers)(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*, const VkDeviceSize*);
+typedef void (*PFN_vkCmdBindIndexBuffer)(VkCommandBuffer, VkBuffer, VkDeviceSize, int32_t);
+typedef void (*PFN_vkCmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdDrawIndexed)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t);
+typedef void (*PFN_vkCmdDispatch)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdPipelineBarrier)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const VkMemoryBarrier*, uint32_t, const void*, uint32_t, const VkImageMemoryBarrier*);
+typedef void (*PFN_vkCmdCopyBufferToImage)(VkCommandBuffer, VkBuffer, VkImage, int32_t, uint32_t, const VkBufferImageCopy*);
+typedef void (*PFN_vkCmdCopyImageToBuffer)(VkCommandBuffer, VkImage, int32_t, VkBuffer, uint32_t, const VkBufferImageCopy*);
+typedef VkResult (*PFN_vkGetPhysicalDeviceSurfaceSupportKHR)(VkPhysicalDevice, uint32_t, VkSurfaceKHR, VkBool32*);
+typedef VkResult (*PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR*);
+typedef VkResult (*PFN_vkGetPhysicalDeviceSurfaceFormatsKHR)(VkPhysicalDevice, VkSurfaceKHR, uint32_t*, VkSurfaceFormatKHR*);
+typedef VkResult (*PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)(VkPhysicalDevice, VkSurfaceKHR, uint32_t*, int32_t*);
+typedef VkResult (*PFN_vkCreateSwapchainKHR)(VkDevice, const VkSwapchainCreateInfoKHR*, const void*, VkSwapchainKHR*);
+typedef void (*PFN_vkDestroySwapchainKHR)(VkDevice, VkSwapchainKHR, const void*);
+typedef VkResult (*PFN_vkGetSwapchainImagesKHR)(VkDevice, VkSwapchainKHR, uint32_t*, VkImage*);
+typedef VkResult (*PFN_vkAcquireNextImageKHR)(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*);
+typedef VkResult (*PFN_vkQueuePresentKHR)(VkQueue, const VkPresentInfoKHR*);
+
+/* =========================================================================
+ * Resource slot tables (bounded, generational handles)
+ * =========================================================================*/
+#define VK_MAX_BUFFERS 128u
+#define VK_MAX_TEXTURES 128u
+#define VK_MAX_SAMPLERS 32u
+#define VK_MAX_SHADERS 64u
+#define VK_MAX_RENDER_PASSES 32u
+#define VK_MAX_PIPELINES 64u
+#define VK_MAX_SWAPCHAIN_IMAGES 8u
+#define VK_MAX_FB_CACHE 32u
+
+typedef struct VkBufSlot {
+    int occupied;
+    uint32_t gen;
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    uint64_t size;
+    uint64_t alloc_size;
+    void* mapped;
+} VkBufSlot;
+
+typedef struct VkTexSlot {
+    int occupied;
+    uint32_t gen;
+    VkImage image;
+    VkImageView view;
+    VkDeviceMemory memory;
+    uint64_t alloc_size;
+    uint32_t width;
+    uint32_t height;
+    uint32_t mip_levels;
+    SageGpuFormat format;
+    int32_t vk_format;
+    int32_t current_layout;
+    int is_depth;
+    int is_linear;
+    void* mapped;
+} VkTexSlot;
+
+typedef struct VkSamplerSlot {
+    int occupied;
+    uint32_t gen;
+    VkSampler sampler;
+} VkSamplerSlot;
+
+typedef struct VkShaderSlot {
+    int occupied;
+    uint32_t gen;
+    VkShaderModule module;
+    SageGpuShaderStage stage;
+    char entry[64];
+} VkShaderSlot;
+
+typedef struct VkPassSlot {
+    int occupied;
+    uint32_t gen;
+    VkRenderPass render_pass;
+    uint32_t color_count;
+    int has_depth;
+    int is_swapchain_pass;
+    int32_t color_final_layout;
+    int32_t depth_final_layout;
+} VkPassSlot;
+
+typedef struct VkPipeSlot {
+    int occupied;
+    uint32_t gen;
+    VkPipeline pipeline;
+    VkPipelineLayout layout;
+    VkDescriptorSetLayout set_layout;
+    int is_compute;
+    uint32_t push_constant_size;
+    uint32_t binding_count;
+    int32_t binding_types[SAGE_GPU_MAX_BINDINGS];
+} VkPipeSlot;
+
+typedef struct VkFbCacheEntry {
+    int occupied;
+    VkRenderPass render_pass;
+    uint32_t attachment_count;
+    VkImageView views[SAGE_GPU_MAX_COLOR_ATTACHMENTS + 1u];
+    int32_t width;
+    int32_t height;
+    VkFramebuffer framebuffer;
+} VkFbCacheEntry;
+
+typedef struct VkBackend {
+    SageGpuHostHooks host;
+    void* dl_handle;
+    PFN_vkGetInstanceProcAddr dl_gipa;
+
+    VkInstance instance;
+    VkPhysicalDevice phys;
+    VkDevice device;
+    VkQueue queue;
+    uint32_t queue_family;
+    VkPhysicalDeviceMemoryProperties mem_props;
+    VkCommandPool cmd_pool;
+    VkCommandBuffer cmd;
+    VkCommandBuffer util_cmd;
+    VkDescriptorPool desc_pool;
+    uint64_t pipeline_cache;
+    VkFence fence;
+    VkFence util_fence;
+
+    /* Swapchain state (zero-copy desktop presentation). */
+    SageGpuPresentMode present_mode;
+    VkSurfaceKHR surface;
+    VkSwapchainKHR swapchain;
+    int32_t swapchain_format;
+    int32_t swapchain_w;
+    int32_t swapchain_h;
+    int32_t vsync;
+    uint32_t swapchain_image_count;
+    VkImage swapchain_images[VK_MAX_SWAPCHAIN_IMAGES];
+    VkImageView swapchain_views[VK_MAX_SWAPCHAIN_IMAGES];
+    VkSemaphore img_avail_sem;
+    VkSemaphore render_done_sem;
+    uint32_t acquired_image;
+    int frame_has_swapchain;
+    int swapchain_needs_recreate;
+
+    /* Persistent pooled readback/upload staging buffer (zero per-frame BO churn). */
+    VkBuffer staging_buf;
+    VkDeviceMemory staging_mem;
+    uint64_t staging_size;
+    void* staging_mapped;
+
+    /* Budget & device info. */
+    char device_name[128];
+    char api_version[64];
+    uint64_t memory_budget_bytes;
+    uint64_t memory_used_bytes;
+    int has_compute;
+    int has_astc;
+    double last_gpu_time_ms;
+
+    /* Resource tables. */
+    VkBufSlot buffers[VK_MAX_BUFFERS];
+    VkTexSlot textures[VK_MAX_TEXTURES];
+    VkSamplerSlot samplers[VK_MAX_SAMPLERS];
+    VkShaderSlot shaders[VK_MAX_SHADERS];
+    VkPassSlot passes[VK_MAX_RENDER_PASSES];
+    VkPipeSlot pipelines[VK_MAX_PIPELINES];
+    VkFbCacheEntry fb_cache[VK_MAX_FB_CACHE];
+
+    /* Active frame recording state. */
+    int in_frame;
+    int in_render_pass;
+    VkPipeSlot* bound_pipe;
+    VkBufSlot* bound_ubos[SAGE_GPU_MAX_BINDINGS];
+    VkBufSlot* bound_ssbos[SAGE_GPU_MAX_BINDINGS];
+    VkTexSlot* bound_tex[SAGE_GPU_MAX_BINDINGS];
+    VkSamplerSlot* bound_samp[SAGE_GPU_MAX_BINDINGS];
+    int descriptors_dirty;
+
+    /* Loaded function pointers. */
+    PFN_vkGetDeviceProcAddr fpGetDeviceProcAddr;
+    PFN_vkEnumerateInstanceExtensionProperties fpEnumerateInstanceExtensionProperties;
+    PFN_vkCreateInstance fpCreateInstance;
+    PFN_vkDestroyInstance fpDestroyInstance;
+    PFN_vkEnumeratePhysicalDevices fpEnumeratePhysicalDevices;
+    PFN_vkGetPhysicalDeviceProperties fpGetPhysicalDeviceProperties;
+    PFN_vkGetPhysicalDeviceFeatures fpGetPhysicalDeviceFeatures;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties fpGetPhysicalDeviceQueueFamilyProperties;
+    PFN_vkGetPhysicalDeviceMemoryProperties fpGetPhysicalDeviceMemoryProperties;
+    PFN_vkEnumerateDeviceExtensionProperties fpEnumerateDeviceExtensionProperties;
+    PFN_vkCreateDevice fpCreateDevice;
+    PFN_vkDestroyDevice fpDestroyDevice;
+    PFN_vkGetDeviceQueue fpGetDeviceQueue;
+    PFN_vkDeviceWaitIdle fpDeviceWaitIdle;
+    PFN_vkQueueSubmit fpQueueSubmit;
+    PFN_vkQueueWaitIdle fpQueueWaitIdle;
+    PFN_vkCreateCommandPool fpCreateCommandPool;
+    PFN_vkDestroyCommandPool fpDestroyCommandPool;
+    PFN_vkAllocateCommandBuffers fpAllocateCommandBuffers;
+    PFN_vkResetCommandBuffer fpResetCommandBuffer;
+    PFN_vkBeginCommandBuffer fpBeginCommandBuffer;
+    PFN_vkEndCommandBuffer fpEndCommandBuffer;
+    PFN_vkCreateFence fpCreateFence;
+    PFN_vkDestroyFence fpDestroyFence;
+    PFN_vkWaitForFences fpWaitForFences;
+    PFN_vkResetFences fpResetFences;
+    PFN_vkCreateSemaphore fpCreateSemaphore;
+    PFN_vkDestroySemaphore fpDestroySemaphore;
+    PFN_vkCreateBuffer fpCreateBuffer;
+    PFN_vkDestroyBuffer fpDestroyBuffer;
+    PFN_vkGetBufferMemoryRequirements fpGetBufferMemoryRequirements;
+    PFN_vkBindBufferMemory fpBindBufferMemory;
+    PFN_vkCreateImage fpCreateImage;
+    PFN_vkDestroyImage fpDestroyImage;
+    PFN_vkGetImageMemoryRequirements fpGetImageMemoryRequirements;
+    PFN_vkBindImageMemory fpBindImageMemory;
+    PFN_vkCreateImageView fpCreateImageView;
+    PFN_vkDestroyImageView fpDestroyImageView;
+    PFN_vkCreateSampler fpCreateSampler;
+    PFN_vkDestroySampler fpDestroySampler;
+    PFN_vkAllocateMemory fpAllocateMemory;
+    PFN_vkFreeMemory fpFreeMemory;
+    PFN_vkMapMemory fpMapMemory;
+    PFN_vkUnmapMemory fpUnmapMemory;
+    PFN_vkCreateShaderModule fpCreateShaderModule;
+    PFN_vkDestroyShaderModule fpDestroyShaderModule;
+    PFN_vkCreateRenderPass fpCreateRenderPass;
+    PFN_vkDestroyRenderPass fpDestroyRenderPass;
+    PFN_vkCreateFramebuffer fpCreateFramebuffer;
+    PFN_vkDestroyFramebuffer fpDestroyFramebuffer;
+    PFN_vkCreateDescriptorSetLayout fpCreateDescriptorSetLayout;
+    PFN_vkDestroyDescriptorSetLayout fpDestroyDescriptorSetLayout;
+    PFN_vkCreateDescriptorPool fpCreateDescriptorPool;
+    PFN_vkDestroyDescriptorPool fpDestroyDescriptorPool;
+    PFN_vkResetDescriptorPool fpResetDescriptorPool;
+    PFN_vkAllocateDescriptorSets fpAllocateDescriptorSets;
+    PFN_vkUpdateDescriptorSets fpUpdateDescriptorSets;
+    PFN_vkCreatePipelineCache fpCreatePipelineCache;
+    PFN_vkDestroyPipelineCache fpDestroyPipelineCache;
+    PFN_vkGetPipelineCacheData fpGetPipelineCacheData;
+    PFN_vkCreatePipelineLayout fpCreatePipelineLayout;
+    PFN_vkDestroyPipelineLayout fpDestroyPipelineLayout;
+    PFN_vkCreateGraphicsPipelines fpCreateGraphicsPipelines;
+    PFN_vkCreateComputePipelines fpCreateComputePipelines;
+    PFN_vkDestroyPipeline fpDestroyPipeline;
+    PFN_vkCmdBeginRenderPass fpCmdBeginRenderPass;
+    PFN_vkCmdNextSubpass fpCmdNextSubpass;
+    PFN_vkCmdEndRenderPass fpCmdEndRenderPass;
+    PFN_vkCmdSetViewport fpCmdSetViewport;
+    PFN_vkCmdSetScissor fpCmdSetScissor;
+    PFN_vkCmdBindPipeline fpCmdBindPipeline;
+    PFN_vkCmdBindDescriptorSets fpCmdBindDescriptorSets;
+    PFN_vkCmdPushConstants fpCmdPushConstants;
+    PFN_vkCmdBindVertexBuffers fpCmdBindVertexBuffers;
+    PFN_vkCmdBindIndexBuffer fpCmdBindIndexBuffer;
+    PFN_vkCmdDraw fpCmdDraw;
+    PFN_vkCmdDrawIndexed fpCmdDrawIndexed;
+    PFN_vkCmdDispatch fpCmdDispatch;
+    PFN_vkCmdPipelineBarrier fpCmdPipelineBarrier;
+    PFN_vkCmdCopyBufferToImage fpCmdCopyBufferToImage;
+    PFN_vkCmdCopyImageToBuffer fpCmdCopyImageToBuffer;
+    PFN_vkGetPhysicalDeviceSurfaceSupportKHR fpGetPhysicalDeviceSurfaceSupportKHR;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR fpGetPhysicalDeviceSurfaceCapabilitiesKHR;
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR fpGetPhysicalDeviceSurfaceFormatsKHR;
+    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR fpGetPhysicalDeviceSurfacePresentModesKHR;
+    PFN_vkCreateSwapchainKHR fpCreateSwapchainKHR;
+    PFN_vkDestroySwapchainKHR fpDestroySwapchainKHR;
+    PFN_vkGetSwapchainImagesKHR fpGetSwapchainImagesKHR;
+    PFN_vkAcquireNextImageKHR fpAcquireNextImageKHR;
+    PFN_vkQueuePresentKHR fpQueuePresentKHR;
+} VkBackend;
+
+static uint64_t vk_now_ns(void) {
+#if defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    }
+#endif
+    return 0u;
+}
+
+static uint64_t vk_make_handle(uint32_t idx, uint32_t gen) {
+    return ((uint64_t)gen << 32) | (uint64_t)(idx + 1u);
+}
+
+static uint32_t vk_handle_idx(uint64_t h) {
+    uint32_t raw = (uint32_t)(h & 0xFFFFFFFFu);
+    return raw ? raw - 1u : UINT32_MAX;
+}
+
+static uint32_t vk_handle_gen(uint64_t h) {
+    return (uint32_t)(h >> 32);
+}
+
+static SageGpuProcAddress vk_resolve_inst(VkBackend* vk, VkInstance inst, const char* name) {
+    if (vk->host.get_vk_proc_addr) {
+        return vk->host.get_vk_proc_addr(vk->host.user_data, inst, name);
+    }
+    if (vk->dl_gipa) {
+        return vk->dl_gipa(inst, name);
+    }
+    return NULL;
+}
+
+static SageGpuProcAddress vk_resolve_dev(VkBackend* vk, const char* name) {
+    if (vk->fpGetDeviceProcAddr && vk->device) {
+        SageGpuProcAddress p = vk->fpGetDeviceProcAddr(vk->device, name);
+        if (p) return p;
+    }
+    return vk_resolve_inst(vk, vk->instance, name);
+}
+
+static int32_t map_vk_format(SageGpuFormat fmt) {
+    switch (fmt) {
+        case SAGE_GPU_FORMAT_RGBA8_UNORM:     return VK_FORMAT_R8G8B8A8_UNORM;
+        case SAGE_GPU_FORMAT_BGRA8_UNORM:     return VK_FORMAT_B8G8R8A8_UNORM;
+        case SAGE_GPU_FORMAT_RGBA16_FLOAT:    return VK_FORMAT_R16G16B16A16_SFLOAT;
+        case SAGE_GPU_FORMAT_D24_UNORM_S8_UINT: return VK_FORMAT_D24_UNORM_S8_UINT;
+        case SAGE_GPU_FORMAT_D32_FLOAT:       return VK_FORMAT_D32_SFLOAT;
+        case SAGE_GPU_FORMAT_ASTC_4x4_UNORM:  return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
+        case SAGE_GPU_FORMAT_ASTC_6x6_UNORM:  return VK_FORMAT_ASTC_6x6_UNORM_BLOCK;
+        case SAGE_GPU_FORMAT_ASTC_8x8_UNORM:  return VK_FORMAT_ASTC_8x8_UNORM_BLOCK;
+        default:                              return VK_FORMAT_UNDEFINED;
+    }
+}
+
+static int is_depth_format(SageGpuFormat fmt) {
+    return fmt == SAGE_GPU_FORMAT_D24_UNORM_S8_UINT || fmt == SAGE_GPU_FORMAT_D32_FLOAT;
+}
+
+static int32_t find_memory_type(const VkBackend* vk, uint32_t type_bits, VkFlags required) {
+    uint32_t i;
+    for (i = 0u; i < vk->mem_props.memoryTypeCount; ++i) {
+        if ((type_bits & (1u << i)) &&
+            (vk->mem_props.memoryTypes[i].propertyFlags & required) == required) {
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+static SageResult vk_alloc_memory(VkBackend* vk,
+                                  const VkMemoryRequirements* req,
+                                  VkFlags preferred,
+                                  VkFlags fallback,
+                                  VkDeviceMemory* out_mem) {
+    int32_t mem_idx;
+    VkMemoryAllocateInfo ai;
+    if (req->size > vk->memory_budget_bytes ||
+        vk->memory_used_bytes > vk->memory_budget_bytes - req->size) {
+        return SAGE_ERR_LIMIT;
+    }
+    mem_idx = find_memory_type(vk, req->memoryTypeBits, preferred);
+    if (mem_idx < 0 && fallback) mem_idx = find_memory_type(vk, req->memoryTypeBits, fallback);
+    if (mem_idx < 0) mem_idx = find_memory_type(vk, req->memoryTypeBits, 0u);
+    if (mem_idx < 0) return SAGE_ERR_RENDER;
+
+    memset(&ai, 0, sizeof(ai));
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req->size;
+    ai.memoryTypeIndex = (uint32_t)mem_idx;
+    if (vk->fpAllocateMemory(vk->device, &ai, NULL, out_mem) != VK_SUCCESS) {
+        return SAGE_ERR_NOMEM;
+    }
+    vk->memory_used_bytes += req->size;
+    return SAGE_OK;
+}
+
+static void vk_free_memory(VkBackend* vk, VkDeviceMemory mem, uint64_t alloc_size) {
+    if (mem != VK_NULL_HANDLE) {
+        vk->fpFreeMemory(vk->device, mem, NULL);
+        if (vk->memory_used_bytes >= alloc_size) vk->memory_used_bytes -= alloc_size;
+        else vk->memory_used_bytes = 0u;
+    }
+}
+
+static void vk_clear_fb_cache(VkBackend* vk) {
+    uint32_t i;
+    for (i = 0u; i < VK_MAX_FB_CACHE; ++i) {
+        if (vk->fb_cache[i].occupied && vk->fb_cache[i].framebuffer != VK_NULL_HANDLE) {
+            vk->fpDestroyFramebuffer(vk->device, vk->fb_cache[i].framebuffer, NULL);
+        }
+        memset(&vk->fb_cache[i], 0, sizeof(vk->fb_cache[i]));
+    }
+}
+
+static SageResult vk_ensure_staging(VkBackend* vk, uint64_t needed) {
+    VkBufferCreateInfo bci;
+    VkMemoryRequirements req;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* mapped = NULL;
+    SageResult res;
+
+    if (needed <= vk->staging_size && vk->staging_buf != VK_NULL_HANDLE) return SAGE_OK;
+    if (needed < 65536u) needed = 65536u;
+
+    if (vk->staging_buf != VK_NULL_HANDLE) {
+        vk->fpDeviceWaitIdle(vk->device);
+        if (vk->staging_mapped) vk->fpUnmapMemory(vk->device, vk->staging_mem);
+        vk->fpDestroyBuffer(vk->device, vk->staging_buf, NULL);
+        vk_free_memory(vk, vk->staging_mem, vk->staging_size);
+        vk->staging_buf = VK_NULL_HANDLE;
+        vk->staging_mem = VK_NULL_HANDLE;
+        vk->staging_mapped = NULL;
+        vk->staging_size = 0u;
+    }
+
+    memset(&bci, 0, sizeof(bci));
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = needed;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vk->fpCreateBuffer(vk->device, &bci, NULL, &buf) != VK_SUCCESS) return SAGE_ERR_RENDER;
+
+    vk->fpGetBufferMemoryRequirements(vk->device, buf, &req);
+    res = vk_alloc_memory(vk, &req,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                          &mem);
+    if (res != SAGE_OK) {
+        vk->fpDestroyBuffer(vk->device, buf, NULL);
+        return res;
+    }
+    if (vk->fpBindBufferMemory(vk->device, buf, mem, 0u) != VK_SUCCESS ||
+        vk->fpMapMemory(vk->device, mem, 0u, req.size, 0u, &mapped) != VK_SUCCESS) {
+        vk->fpDestroyBuffer(vk->device, buf, NULL);
+        vk_free_memory(vk, mem, req.size);
+        return SAGE_ERR_RENDER;
+    }
+    vk->staging_buf = buf;
+    vk->staging_mem = mem;
+    vk->staging_size = req.size;
+    vk->staging_mapped = mapped;
+    return SAGE_OK;
+}
+
+static SageResult vk_begin_util_cmd(VkBackend* vk) {
+    VkCommandBufferBeginInfo bi;
+    vk->fpResetCommandBuffer(vk->util_cmd, 0u);
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    return vk->fpBeginCommandBuffer(vk->util_cmd, &bi) == VK_SUCCESS ? SAGE_OK : SAGE_ERR_RENDER;
+}
+
+static SageResult vk_end_util_cmd(VkBackend* vk) {
+    VkSubmitInfo si;
+    if (vk->fpEndCommandBuffer(vk->util_cmd) != VK_SUCCESS) return SAGE_ERR_RENDER;
+    vk->fpResetFences(vk->device, 1u, &vk->util_fence);
+    memset(&si, 0, sizeof(si));
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers = &vk->util_cmd;
+    if (vk->fpQueueSubmit(vk->queue, 1u, &si, vk->util_fence) != VK_SUCCESS) return SAGE_ERR_RENDER;
+    return vk->fpWaitForFences(vk->device, 1u, &vk->util_fence, VK_TRUE, ~0ull) == VK_SUCCESS
+               ? SAGE_OK
+               : SAGE_ERR_RENDER;
+}
+
+static void vk_transition_image(VkBackend* vk,
+                                VkCommandBuffer cmd,
+                                VkImage image,
+                                VkFlags aspect,
+                                int32_t old_layout,
+                                int32_t new_layout) {
+    VkImageMemoryBarrier bar;
+    if (old_layout == new_layout) return;
+    memset(&bar, 0, sizeof(bar));
+    bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    bar.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    bar.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    bar.oldLayout = old_layout;
+    bar.newLayout = new_layout;
+    bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.image = image;
+    bar.subresourceRange.aspectMask = aspect;
+    bar.subresourceRange.baseMipLevel = 0u;
+    bar.subresourceRange.levelCount = 1u;
+    bar.subresourceRange.baseArrayLayer = 0u;
+    bar.subresourceRange.layerCount = 1u;
+    vk->fpCmdPipelineBarrier(cmd,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0u, 0u, NULL, 0u, NULL, 1u, &bar);
+}
+
+static void vk_destroy_swapchain_objects(VkBackend* vk) {
+    uint32_t i;
+    vk_clear_fb_cache(vk);
+    for (i = 0u; i < vk->swapchain_image_count; ++i) {
+        if (vk->swapchain_views[i] != VK_NULL_HANDLE) {
+            vk->fpDestroyImageView(vk->device, vk->swapchain_views[i], NULL);
+            vk->swapchain_views[i] = VK_NULL_HANDLE;
+        }
+    }
+    vk->swapchain_image_count = 0u;
+    if (vk->swapchain != VK_NULL_HANDLE && vk->fpDestroySwapchainKHR) {
+        vk->fpDestroySwapchainKHR(vk->device, vk->swapchain, NULL);
+        vk->swapchain = VK_NULL_HANDLE;
+    }
+}
+
+static SageResult vk_create_swapchain_objects(VkBackend* vk,
+                                              int32_t req_w,
+                                              int32_t req_h,
+                                              int32_t vsync) {
+    VkSurfaceCapabilitiesKHR caps;
+    VkSurfaceFormatKHR formats[32];
+    uint32_t format_count = 32u;
+    int32_t modes[8];
+    uint32_t mode_count = 8u;
+    VkSurfaceFormatKHR chosen_fmt;
+    int32_t chosen_mode = VK_PRESENT_MODE_FIFO_KHR;
+    VkExtent2D extent;
+    uint32_t img_count;
+    VkSwapchainCreateInfoKHR sci;
+    uint32_t i;
+
+    if (vk->surface == VK_NULL_HANDLE || !vk->fpCreateSwapchainKHR) return SAGE_ERR_RENDER;
+    if (vk->fpGetPhysicalDeviceSurfaceCapabilitiesKHR(vk->phys, vk->surface, &caps) != VK_SUCCESS)
+        return SAGE_ERR_RENDER;
+
+    VkResult r_fmt = vk->fpGetPhysicalDeviceSurfaceFormatsKHR(vk->phys, vk->surface, &format_count, formats);
+    if ((r_fmt != VK_SUCCESS && r_fmt != VK_INCOMPLETE) || format_count == 0u) {
+        return SAGE_ERR_RENDER;
+    }
+    chosen_fmt = formats[0];
+    for (i = 0u; i < format_count; ++i) {
+        if (formats[i].format == VK_FORMAT_B8G8R8A8_UNORM ||
+            formats[i].format == VK_FORMAT_R8G8B8A8_UNORM) {
+            chosen_fmt = formats[i];
+            break;
+        }
+    }
+
+    {
+        VkResult r_pm = vk->fpGetPhysicalDeviceSurfacePresentModesKHR(vk->phys, vk->surface, &mode_count, modes);
+        if (r_pm == VK_SUCCESS || r_pm == VK_INCOMPLETE) {
+            if (!vsync) {
+                for (i = 0u; i < mode_count; ++i) {
+                    if (modes[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) {
+                        chosen_mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+                        break;
+                    }
+                    if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) {
+                        chosen_mode = VK_PRESENT_MODE_MAILBOX_KHR;
+                    }
+                }
+            }
+        }
+    }
+
+    if (caps.currentExtent.width != 0xFFFFFFFFu && caps.currentExtent.width > 0u) {
+        extent = caps.currentExtent;
+    } else {
+        uint32_t w = (uint32_t)(req_w > 1 ? req_w : 1);
+        uint32_t h = (uint32_t)(req_h > 1 ? req_h : 1);
+        if (w < caps.minImageExtent.width) w = caps.minImageExtent.width;
+        if (w > caps.maxImageExtent.width) w = caps.maxImageExtent.width;
+        if (h < caps.minImageExtent.height) h = caps.minImageExtent.height;
+        if (h > caps.maxImageExtent.height) h = caps.maxImageExtent.height;
+        extent.width = w;
+        extent.height = h;
+    }
+    if (extent.width == 0u || extent.height == 0u) return SAGE_ERR_RENDER;
+
+    img_count = caps.minImageCount + 1u;
+    if (caps.maxImageCount > 0u && img_count > caps.maxImageCount) img_count = caps.maxImageCount;
+    if (img_count > VK_MAX_SWAPCHAIN_IMAGES) img_count = VK_MAX_SWAPCHAIN_IMAGES;
+
+    vk_destroy_swapchain_objects(vk);
+
+    memset(&sci, 0, sizeof(sci));
+    sci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    sci.surface = vk->surface;
+    sci.minImageCount = img_count;
+    sci.imageFormat = chosen_fmt.format;
+    sci.imageColorSpace = chosen_fmt.colorSpace;
+    sci.imageExtent = extent;
+    sci.imageArrayLayers = 1u;
+    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) {
+        sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    }
+    sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    sci.preTransform = caps.currentTransform;
+    sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    sci.presentMode = chosen_mode;
+    sci.clipped = VK_TRUE;
+    sci.oldSwapchain = VK_NULL_HANDLE;
+
+    if (vk->fpCreateSwapchainKHR(vk->device, &sci, NULL, &vk->swapchain) != VK_SUCCESS) {
+        return SAGE_ERR_RENDER;
+    }
+
+    img_count = VK_MAX_SWAPCHAIN_IMAGES;
+    if (vk->fpGetSwapchainImagesKHR(vk->device, vk->swapchain, &img_count, vk->swapchain_images) != VK_SUCCESS ||
+        img_count == 0u) {
+        vk_destroy_swapchain_objects(vk);
+        return SAGE_ERR_RENDER;
+    }
+    vk->swapchain_image_count = img_count;
+    vk->swapchain_format = chosen_fmt.format;
+    vk->swapchain_w = (int32_t)extent.width;
+    vk->swapchain_h = (int32_t)extent.height;
+    vk->vsync = vsync ? 1 : 0;
+
+    for (i = 0u; i < img_count; ++i) {
+        VkImageViewCreateInfo ivci;
+        memset(&ivci, 0, sizeof(ivci));
+        ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        ivci.image = vk->swapchain_images[i];
+        ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        ivci.format = chosen_fmt.format;
+        ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ivci.subresourceRange.levelCount = 1u;
+        ivci.subresourceRange.layerCount = 1u;
+        if (vk->fpCreateImageView(vk->device, &ivci, NULL, &vk->swapchain_views[i]) != VK_SUCCESS) {
+            vk_destroy_swapchain_objects(vk);
+            return SAGE_ERR_RENDER;
+        }
+    }
+    vk->swapchain_needs_recreate = 0;
+    return SAGE_OK;
+}
+
+/* =========================================================================
+ * Backend Operations
+ * =========================================================================*/
+static void vk_get_info(const void* impl, SageGpuInfo* out_info) {
+    const VkBackend* vk = (const VkBackend*)impl;
+    memset(out_info, 0, sizeof(*out_info));
+    out_info->backend = SAGE_GPU_BACKEND_VULKAN;
+    out_info->present_mode = vk->present_mode;
+    memcpy(out_info->device_name, vk->device_name, sizeof(out_info->device_name));
+    memcpy(out_info->api_version, vk->api_version, sizeof(out_info->api_version));
+    out_info->memory_budget_bytes = vk->memory_budget_bytes;
+    out_info->memory_used_bytes = vk->memory_used_bytes;
+    out_info->swapchain_width = vk->swapchain_w;
+    out_info->swapchain_height = vk->swapchain_h;
+    out_info->is_gles = 0;
+    out_info->has_compute = vk->has_compute;
+    out_info->has_astc = vk->has_astc;
+    out_info->has_fp16 = 1;
+    out_info->last_gpu_time_ms = vk->last_gpu_time_ms;
+}
+
+static SageResult vk_wait_idle(void* impl) {
+    VkBackend* vk = (VkBackend*)impl;
+    return vk->fpDeviceWaitIdle(vk->device) == VK_SUCCESS ? SAGE_OK : SAGE_ERR_RENDER;
+}
+
+static SageResult vk_swapchain_resize(void* impl, int32_t width, int32_t height, int32_t vsync) {
+    VkBackend* vk = (VkBackend*)impl;
+    if (vk->present_mode != SAGE_GPU_PRESENT_SWAPCHAIN || vk->surface == VK_NULL_HANDLE) {
+        vk->swapchain_w = width;
+        vk->swapchain_h = height;
+        vk->vsync = vsync ? 1 : 0;
+        return SAGE_OK;
+    }
+    vk->fpDeviceWaitIdle(vk->device);
+    return vk_create_swapchain_objects(vk, width, height, vsync);
+}
+
+static VkBufSlot* vk_get_buf(VkBackend* vk, SageGpuBuffer h) {
+    uint32_t idx = vk_handle_idx(h);
+    if (idx >= VK_MAX_BUFFERS || !vk->buffers[idx].occupied ||
+        vk->buffers[idx].gen != vk_handle_gen(h)) return NULL;
+    return &vk->buffers[idx];
+}
+
+static VkTexSlot* vk_get_tex(VkBackend* vk, SageGpuTexture h) {
+    uint32_t idx = vk_handle_idx(h);
+    if (idx >= VK_MAX_TEXTURES || !vk->textures[idx].occupied ||
+        vk->textures[idx].gen != vk_handle_gen(h)) return NULL;
+    return &vk->textures[idx];
+}
+
+static VkSamplerSlot* vk_get_sampler(VkBackend* vk, SageGpuSampler h) {
+    uint32_t idx = vk_handle_idx(h);
+    if (idx >= VK_MAX_SAMPLERS || !vk->samplers[idx].occupied ||
+        vk->samplers[idx].gen != vk_handle_gen(h)) return NULL;
+    return &vk->samplers[idx];
+}
+
+static VkShaderSlot* vk_get_shader(VkBackend* vk, SageGpuShader h) {
+    uint32_t idx = vk_handle_idx(h);
+    if (idx >= VK_MAX_SHADERS || !vk->shaders[idx].occupied ||
+        vk->shaders[idx].gen != vk_handle_gen(h)) return NULL;
+    return &vk->shaders[idx];
+}
+
+static VkPassSlot* vk_get_pass(VkBackend* vk, SageGpuRenderPass h) {
+    uint32_t idx = vk_handle_idx(h);
+    if (idx >= VK_MAX_RENDER_PASSES || !vk->passes[idx].occupied ||
+        vk->passes[idx].gen != vk_handle_gen(h)) return NULL;
+    return &vk->passes[idx];
+}
+
+static VkPipeSlot* vk_get_pipe(VkBackend* vk, SageGpuPipeline h) {
+    uint32_t idx = vk_handle_idx(h);
+    if (idx >= VK_MAX_PIPELINES || !vk->pipelines[idx].occupied ||
+        vk->pipelines[idx].gen != vk_handle_gen(h)) return NULL;
+    return &vk->pipelines[idx];
+}
+
+static SageResult vk_buffer_create(void* impl, const SageGpuBufferDesc* desc, SageGpuBuffer* out_buf) {
+    VkBackend* vk = (VkBackend*)impl;
+    uint32_t slot = VK_MAX_BUFFERS;
+    uint32_t i;
+    VkFlags usage = 0u;
+    VkBufferCreateInfo bci;
+    VkMemoryRequirements req;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* mapped = NULL;
+    SageResult res;
+
+    if (!desc || desc->size_bytes == 0u || !out_buf) return SAGE_ERR_ARGUMENT;
+    for (i = 0u; i < VK_MAX_BUFFERS; ++i) {
+        if (!vk->buffers[i].occupied) { slot = i; break; }
+    }
+    if (slot == VK_MAX_BUFFERS) return SAGE_ERR_LIMIT;
+
+    if (desc->usage & SAGE_GPU_BUFFER_VERTEX) usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    if (desc->usage & SAGE_GPU_BUFFER_INDEX) usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    if (desc->usage & SAGE_GPU_BUFFER_UNIFORM) usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    if (desc->usage & SAGE_GPU_BUFFER_STORAGE) usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (desc->usage & SAGE_GPU_BUFFER_TRANSFER_SRC) usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (desc->usage & SAGE_GPU_BUFFER_TRANSFER_DST) usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+    memset(&bci, 0, sizeof(bci));
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = desc->size_bytes;
+    bci.usage = usage;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vk->fpCreateBuffer(vk->device, &bci, NULL, &buf) != VK_SUCCESS) return SAGE_ERR_RENDER;
+
+    vk->fpGetBufferMemoryRequirements(vk->device, buf, &req);
+    /* Use host-visible coherent memory (unified on Apple Silicon & RK3588 Mali) so upload/readback stay zero-copy. */
+    res = vk_alloc_memory(vk, &req,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                          &mem);
+    if (res != SAGE_OK) {
+        vk->fpDestroyBuffer(vk->device, buf, NULL);
+        return res;
+    }
+    if (vk->fpBindBufferMemory(vk->device, buf, mem, 0u) != VK_SUCCESS ||
+        vk->fpMapMemory(vk->device, mem, 0u, req.size, 0u, &mapped) != VK_SUCCESS) {
+        vk->fpDestroyBuffer(vk->device, buf, NULL);
+        vk_free_memory(vk, mem, req.size);
+        return SAGE_ERR_RENDER;
+    }
+    if (desc->initial_data) {
+        memcpy(mapped, desc->initial_data, (size_t)desc->size_bytes);
+    }
+
+    vk->buffers[slot].occupied = 1;
+    vk->buffers[slot].gen++;
+    if (vk->buffers[slot].gen == 0u) vk->buffers[slot].gen = 1u;
+    vk->buffers[slot].buffer = buf;
+    vk->buffers[slot].memory = mem;
+    vk->buffers[slot].size = desc->size_bytes;
+    vk->buffers[slot].alloc_size = req.size;
+    vk->buffers[slot].mapped = mapped;
+    *out_buf = vk_make_handle(slot, vk->buffers[slot].gen);
+    return SAGE_OK;
+}
+
+static void vk_buffer_destroy(void* impl, SageGpuBuffer handle) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkBufSlot* b = vk_get_buf(vk, handle);
+    if (!b) return;
+    vk->fpDeviceWaitIdle(vk->device);
+    if (b->mapped) vk->fpUnmapMemory(vk->device, b->memory);
+    vk->fpDestroyBuffer(vk->device, b->buffer, NULL);
+    vk_free_memory(vk, b->memory, b->alloc_size);
+    b->occupied = 0;
+    b->buffer = VK_NULL_HANDLE;
+    b->memory = VK_NULL_HANDLE;
+    b->mapped = NULL;
+}
+
+static SageResult vk_buffer_upload(void* impl, SageGpuBuffer handle, uint64_t offset, const void* data, uint64_t size) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkBufSlot* b = vk_get_buf(vk, handle);
+    if (!b || !data || offset > b->size || size > b->size - offset) return SAGE_ERR_ARGUMENT;
+    memcpy((uint8_t*)b->mapped + offset, data, (size_t)size);
+    return SAGE_OK;
+}
+
+static SageResult vk_buffer_readback(void* impl, SageGpuBuffer handle, uint64_t offset, void* out_data, uint64_t size) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkBufSlot* b = vk_get_buf(vk, handle);
+    if (!b || !out_data || offset > b->size || size > b->size - offset) return SAGE_ERR_ARGUMENT;
+    vk->fpDeviceWaitIdle(vk->device);
+    memcpy(out_data, (const uint8_t*)b->mapped + offset, (size_t)size);
+    return SAGE_OK;
+}
+
+static SageResult vk_texture_create(void* impl, const SageGpuTextureDesc* desc, SageGpuTexture* out_tex) {
+    VkBackend* vk = (VkBackend*)impl;
+    uint32_t slot = VK_MAX_TEXTURES;
+    uint32_t i;
+    int32_t vk_fmt;
+    int depth;
+    int is_transient;
+    int is_linear;
+    VkFlags usage = 0u;
+    VkImageCreateInfo ici;
+    VkMemoryRequirements req;
+    VkImage img = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VkImageViewCreateInfo ivci;
+    VkFlags pref_mem;
+    VkFlags fb_mem;
+    SageResult res;
+
+    if (!desc || desc->width == 0u || desc->height == 0u || !out_tex) return SAGE_ERR_ARGUMENT;
+    vk_fmt = map_vk_format(desc->format);
+    if (vk_fmt == VK_FORMAT_UNDEFINED) return SAGE_ERR_ARGUMENT;
+
+    for (i = 0u; i < VK_MAX_TEXTURES; ++i) {
+        if (!vk->textures[i].occupied) { slot = i; break; }
+    }
+    if (slot == VK_MAX_TEXTURES) return SAGE_ERR_LIMIT;
+
+    depth = is_depth_format(desc->format);
+    is_transient = (desc->usage & SAGE_GPU_TEXTURE_TRANSIENT) != 0u;
+    is_linear = (desc->usage & SAGE_GPU_TEXTURE_LINEAR_HOST) != 0u && !depth && !is_transient;
+
+    if (desc->usage & SAGE_GPU_TEXTURE_SAMPLED) usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (desc->usage & SAGE_GPU_TEXTURE_COLOR_ATTACHMENT) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (desc->usage & SAGE_GPU_TEXTURE_DEPTH_ATTACHMENT) usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (desc->usage & SAGE_GPU_TEXTURE_STORAGE) usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if (is_transient) {
+        usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+        if (!depth && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+            usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        }
+    } else {
+        if (desc->usage & SAGE_GPU_TEXTURE_TRANSFER_SRC) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (desc->usage & SAGE_GPU_TEXTURE_TRANSFER_DST) usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (!depth) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    }
+    if (usage == 0u) usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+    memset(&ici, 0, sizeof(ici));
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = vk_fmt;
+    ici.extent.width = desc->width;
+    ici.extent.height = desc->height;
+    ici.extent.depth = 1u;
+    ici.mipLevels = desc->mip_levels ? desc->mip_levels : 1u;
+    ici.arrayLayers = 1u;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = is_linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    if (vk->fpCreateImage(vk->device, &ici, NULL, &img) != VK_SUCCESS) {
+        /* Fallback to optimal tiling if driver rejects linear color attachment. */
+        if (is_linear) {
+            is_linear = 0;
+            ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+            if (vk->fpCreateImage(vk->device, &ici, NULL, &img) != VK_SUCCESS) {
+                return SAGE_ERR_RENDER;
+            }
+        } else {
+            return SAGE_ERR_RENDER;
+        }
+    }
+
+    vk->fpGetImageMemoryRequirements(vk->device, img, &req);
+    if (is_transient) {
+        pref_mem = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+        fb_mem = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    } else if (is_linear) {
+        pref_mem = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        fb_mem = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    } else {
+        pref_mem = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        fb_mem = 0u;
+    }
+
+    res = vk_alloc_memory(vk, &req, pref_mem, fb_mem, &mem);
+    if (res != SAGE_OK) {
+        vk->fpDestroyImage(vk->device, img, NULL);
+        return res;
+    }
+    if (vk->fpBindImageMemory(vk->device, img, mem, 0u) != VK_SUCCESS) {
+        vk->fpDestroyImage(vk->device, img, NULL);
+        vk_free_memory(vk, mem, req.size);
+        return SAGE_ERR_RENDER;
+    }
+
+    memset(&ivci, 0, sizeof(ivci));
+    ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ivci.image = img;
+    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.format = vk_fmt;
+    ivci.subresourceRange.aspectMask = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    ivci.subresourceRange.levelCount = ici.mipLevels;
+    ivci.subresourceRange.layerCount = 1u;
+    if (vk->fpCreateImageView(vk->device, &ivci, NULL, &view) != VK_SUCCESS) {
+        vk->fpDestroyImage(vk->device, img, NULL);
+        vk_free_memory(vk, mem, req.size);
+        return SAGE_ERR_RENDER;
+    }
+
+    vk->textures[slot].occupied = 1;
+    vk->textures[slot].gen++;
+    if (vk->textures[slot].gen == 0u) vk->textures[slot].gen = 1u;
+    vk->textures[slot].image = img;
+    vk->textures[slot].view = view;
+    vk->textures[slot].memory = mem;
+    vk->textures[slot].alloc_size = req.size;
+    vk->textures[slot].width = desc->width;
+    vk->textures[slot].height = desc->height;
+    vk->textures[slot].mip_levels = ici.mipLevels;
+    vk->textures[slot].format = desc->format;
+    vk->textures[slot].vk_format = vk_fmt;
+    vk->textures[slot].current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    vk->textures[slot].is_depth = depth;
+    vk->textures[slot].is_linear = is_linear;
+    vk->textures[slot].mapped = NULL;
+    *out_tex = vk_make_handle(slot, vk->textures[slot].gen);
+    return SAGE_OK;
+}
+
+static void vk_texture_destroy(void* impl, SageGpuTexture handle) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkTexSlot* t = vk_get_tex(vk, handle);
+    if (!t) return;
+    vk->fpDeviceWaitIdle(vk->device);
+    vk_clear_fb_cache(vk);
+    if (t->mapped) vk->fpUnmapMemory(vk->device, t->memory);
+    vk->fpDestroyImageView(vk->device, t->view, NULL);
+    vk->fpDestroyImage(vk->device, t->image, NULL);
+    vk_free_memory(vk, t->memory, t->alloc_size);
+    t->occupied = 0;
+    t->image = VK_NULL_HANDLE;
+    t->view = VK_NULL_HANDLE;
+    t->memory = VK_NULL_HANDLE;
+    t->mapped = NULL;
+}
+
+static SageResult vk_texture_upload(void* impl, SageGpuTexture handle, const void* data, size_t size) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkTexSlot* t = vk_get_tex(vk, handle);
+    VkBufferImageCopy region;
+    SageResult res;
+    if (!t || !data || size == 0u || t->is_depth) return SAGE_ERR_ARGUMENT;
+
+    res = vk_ensure_staging(vk, (uint64_t)size);
+    if (res != SAGE_OK) return res;
+    memcpy(vk->staging_mapped, data, size);
+
+    res = vk_begin_util_cmd(vk);
+    if (res != SAGE_OK) return res;
+    vk_transition_image(vk, vk->util_cmd, t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                        t->current_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    memset(&region, 0, sizeof(region));
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1u;
+    region.imageExtent.width = t->width;
+    region.imageExtent.height = t->height;
+    region.imageExtent.depth = 1u;
+    vk->fpCmdCopyBufferToImage(vk->util_cmd, vk->staging_buf, t->image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
+    vk_transition_image(vk, vk->util_cmd, t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    t->current_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    return vk_end_util_cmd(vk);
+}
+
+static SageResult vk_texture_readback_rgba8(void* impl, SageGpuTexture handle, uint8_t* out_rgba, int32_t stride_bytes) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkTexSlot* t = vk_get_tex(vk, handle);
+    uint64_t tight_size;
+    VkBufferImageCopy region;
+    SageResult res;
+    uint32_t y;
+
+    if (!t || !out_rgba || t->is_depth ||
+        (t->format != SAGE_GPU_FORMAT_RGBA8_UNORM && t->format != SAGE_GPU_FORMAT_BGRA8_UNORM) ||
+        stride_bytes < (int32_t)(t->width * 4u)) {
+        return SAGE_ERR_ARGUMENT;
+    }
+
+    tight_size = (uint64_t)t->width * (uint64_t)t->height * 4u;
+    res = vk_ensure_staging(vk, tight_size);
+    if (res != SAGE_OK) return res;
+
+    vk->fpDeviceWaitIdle(vk->device);
+    res = vk_begin_util_cmd(vk);
+    if (res != SAGE_OK) return res;
+    vk_transition_image(vk, vk->util_cmd, t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                        t->current_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    memset(&region, 0, sizeof(region));
+    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    region.imageSubresource.layerCount = 1u;
+    region.imageExtent.width = t->width;
+    region.imageExtent.height = t->height;
+    region.imageExtent.depth = 1u;
+    vk->fpCmdCopyImageToBuffer(vk->util_cmd, t->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               vk->staging_buf, 1u, &region);
+    vk_transition_image(vk, vk->util_cmd, t->image, VK_IMAGE_ASPECT_COLOR_BIT,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    t->current_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    res = vk_end_util_cmd(vk);
+    if (res != SAGE_OK) return res;
+
+    for (y = 0u; y < t->height; ++y) {
+        const uint8_t* src_row = (const uint8_t*)vk->staging_mapped + (size_t)y * t->width * 4u;
+        uint8_t* dst_row = out_rgba + (size_t)y * (size_t)stride_bytes;
+        if (t->format == SAGE_GPU_FORMAT_BGRA8_UNORM) {
+            uint32_t x;
+            for (x = 0u; x < t->width; ++x) {
+                dst_row[x * 4u + 0u] = src_row[x * 4u + 2u];
+                dst_row[x * 4u + 1u] = src_row[x * 4u + 1u];
+                dst_row[x * 4u + 2u] = src_row[x * 4u + 0u];
+                dst_row[x * 4u + 3u] = src_row[x * 4u + 3u];
+            }
+        } else {
+            memcpy(dst_row, src_row, (size_t)t->width * 4u);
+        }
+    }
+    return SAGE_OK;
+}
+
+static int32_t map_address_mode(SageGpuAddressMode m) {
+    switch (m) {
+        case SAGE_GPU_ADDRESS_REPEAT:          return 0;
+        case SAGE_GPU_ADDRESS_MIRRORED_REPEAT: return 1;
+        default:                               return 2; /* CLAMP_TO_EDGE */
+    }
+}
+
+static SageResult vk_sampler_create(void* impl, const SageGpuSamplerDesc* desc, SageGpuSampler* out_sampler) {
+    VkBackend* vk = (VkBackend*)impl;
+    uint32_t slot = VK_MAX_SAMPLERS;
+    uint32_t i;
+    VkSamplerCreateInfo sci;
+    VkSampler s = VK_NULL_HANDLE;
+    if (!desc || !out_sampler) return SAGE_ERR_ARGUMENT;
+    for (i = 0u; i < VK_MAX_SAMPLERS; ++i) {
+        if (!vk->samplers[i].occupied) { slot = i; break; }
+    }
+    if (slot == VK_MAX_SAMPLERS) return SAGE_ERR_LIMIT;
+
+    memset(&sci, 0, sizeof(sci));
+    sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    sci.magFilter = (desc->mag_filter == SAGE_GPU_FILTER_LINEAR) ? 1 : 0;
+    sci.minFilter = (desc->min_filter == SAGE_GPU_FILTER_LINEAR) ? 1 : 0;
+    sci.mipmapMode = (desc->mip_filter == SAGE_GPU_FILTER_LINEAR) ? 1 : 0;
+    sci.addressModeU = map_address_mode(desc->address_u);
+    sci.addressModeV = map_address_mode(desc->address_v);
+    sci.addressModeW = map_address_mode(desc->address_w);
+    sci.maxLod = 16.0f;
+    if (vk->fpCreateSampler(vk->device, &sci, NULL, &s) != VK_SUCCESS) return SAGE_ERR_RENDER;
+
+    vk->samplers[slot].occupied = 1;
+    vk->samplers[slot].gen++;
+    if (vk->samplers[slot].gen == 0u) vk->samplers[slot].gen = 1u;
+    vk->samplers[slot].sampler = s;
+    *out_sampler = vk_make_handle(slot, vk->samplers[slot].gen);
+    return SAGE_OK;
+}
+
+static void vk_sampler_destroy(void* impl, SageGpuSampler handle) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkSamplerSlot* s = vk_get_sampler(vk, handle);
+    if (!s) return;
+    vk->fpDeviceWaitIdle(vk->device);
+    vk->fpDestroySampler(vk->device, s->sampler, NULL);
+    s->occupied = 0;
+    s->sampler = VK_NULL_HANDLE;
+}
+
+static SageResult vk_shader_create(void* impl, const SageGpuShaderDesc* desc, SageGpuShader* out_shader) {
+    VkBackend* vk = (VkBackend*)impl;
+    uint32_t slot = VK_MAX_SHADERS;
+    uint32_t i;
+    VkShaderModuleCreateInfo smci;
+    VkShaderModule mod = VK_NULL_HANDLE;
+    const char* entry;
+    if (!desc || !desc->spirv_words || desc->spirv_word_count == 0u || !out_shader)
+        return SAGE_ERR_ARGUMENT;
+    for (i = 0u; i < VK_MAX_SHADERS; ++i) {
+        if (!vk->shaders[i].occupied) { slot = i; break; }
+    }
+    if (slot == VK_MAX_SHADERS) return SAGE_ERR_LIMIT;
+
+    memset(&smci, 0, sizeof(smci));
+    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smci.codeSize = desc->spirv_word_count * sizeof(uint32_t);
+    smci.pCode = desc->spirv_words;
+    if (vk->fpCreateShaderModule(vk->device, &smci, NULL, &mod) != VK_SUCCESS)
+        return SAGE_ERR_RENDER;
+
+    vk->shaders[slot].occupied = 1;
+    vk->shaders[slot].gen++;
+    if (vk->shaders[slot].gen == 0u) vk->shaders[slot].gen = 1u;
+    vk->shaders[slot].module = mod;
+    vk->shaders[slot].stage = desc->stage;
+    entry = desc->entry_point ? desc->entry_point : "main";
+    snprintf(vk->shaders[slot].entry, sizeof(vk->shaders[slot].entry), "%s", entry);
+    *out_shader = vk_make_handle(slot, vk->shaders[slot].gen);
+    return SAGE_OK;
+}
+
+static void vk_shader_destroy(void* impl, SageGpuShader handle) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkShaderSlot* s = vk_get_shader(vk, handle);
+    if (!s) return;
+    vk->fpDeviceWaitIdle(vk->device);
+    vk->fpDestroyShaderModule(vk->device, s->module, NULL);
+    s->occupied = 0;
+    s->module = VK_NULL_HANDLE;
+}
+
+static int32_t map_load_op(SageGpuLoadOp op) {
+    switch (op) {
+        case SAGE_GPU_LOAD_OP_LOAD:      return 0;
+        case SAGE_GPU_LOAD_OP_CLEAR:     return 1;
+        default:                         return 2; /* DONT_CARE */
+    }
+}
+
+static int32_t map_store_op(SageGpuStoreOp op) {
+    return (op == SAGE_GPU_STORE_OP_DONT_CARE) ? 1 : 0;
+}
+
+static SageResult vk_render_pass_create(void* impl, const SageGpuRenderPassDesc* desc, SageGpuRenderPass* out_pass) {
+    VkBackend* vk = (VkBackend*)impl;
+    uint32_t slot = VK_MAX_RENDER_PASSES;
+    uint32_t i;
+    uint32_t att_count = 0u;
+    VkAttachmentDescription atts[SAGE_GPU_MAX_COLOR_ATTACHMENTS + 1u];
+    VkAttachmentReference color_refs[SAGE_GPU_MAX_SUBPASSES][SAGE_GPU_MAX_COLOR_ATTACHMENTS];
+    VkAttachmentReference input_refs[SAGE_GPU_MAX_SUBPASSES][SAGE_GPU_MAX_COLOR_ATTACHMENTS];
+    VkAttachmentReference depth_ref;
+    VkSubpassDescription subpasses[SAGE_GPU_MAX_SUBPASSES];
+    VkSubpassDependency deps[SAGE_GPU_MAX_SUBPASSES + 2u];
+    uint32_t subpass_count;
+    uint32_t dep_count = 0u;
+    VkRenderPassCreateInfo rpci;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    int is_swapchain_pass = 0;
+    int32_t color_final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    int32_t depth_final_layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    int needs_external_dep = 0;
+
+    if (!desc || desc->color_attachment_count > SAGE_GPU_MAX_COLOR_ATTACHMENTS || !out_pass)
+        return SAGE_ERR_ARGUMENT;
+    for (i = 0u; i < VK_MAX_RENDER_PASSES; ++i) {
+        if (!vk->passes[i].occupied) { slot = i; break; }
+    }
+    if (slot == VK_MAX_RENDER_PASSES) return SAGE_ERR_LIMIT;
+
+    memset(atts, 0, sizeof(atts));
+    for (i = 0u; i < desc->color_attachment_count; ++i) {
+        const SageGpuAttachmentDesc* a = &desc->color_attachments[i];
+        int32_t fmt = a->is_swapchain && vk->swapchain_format != VK_FORMAT_UNDEFINED
+                          ? vk->swapchain_format
+                          : map_vk_format(a->format);
+        if (fmt == VK_FORMAT_UNDEFINED) return SAGE_ERR_ARGUMENT;
+        if (a->is_swapchain) is_swapchain_pass = 1;
+        atts[att_count].format = fmt;
+        atts[att_count].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts[att_count].loadOp = map_load_op(a->load_op);
+        atts[att_count].storeOp = map_store_op(a->store_op);
+        atts[att_count].stencilLoadOp = 2; /* DONT_CARE */
+        atts[att_count].stencilStoreOp = 1; /* DONT_CARE */
+        atts[att_count].initialLayout =
+            (a->load_op == SAGE_GPU_LOAD_OP_LOAD && !a->is_swapchain)
+                ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                : VK_IMAGE_LAYOUT_UNDEFINED;
+        atts[att_count].finalLayout =
+            a->is_swapchain
+                ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+                : (a->store_op == SAGE_GPU_STORE_OP_STORE
+                       ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                       : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        if (!a->is_swapchain) {
+            color_final_layout = atts[att_count].finalLayout;
+            if (a->store_op == SAGE_GPU_STORE_OP_STORE) needs_external_dep = 1;
+        }
+        att_count++;
+    }
+
+    if (desc->has_depth_attachment) {
+        int32_t dfmt = map_vk_format(desc->depth_attachment.format);
+        if (dfmt == VK_FORMAT_UNDEFINED) return SAGE_ERR_ARGUMENT;
+        atts[att_count].format = dfmt;
+        atts[att_count].samples = VK_SAMPLE_COUNT_1_BIT;
+        atts[att_count].loadOp = map_load_op(desc->depth_attachment.load_op);
+        atts[att_count].storeOp = map_store_op(desc->depth_attachment.store_op);
+        atts[att_count].stencilLoadOp = 2;
+        atts[att_count].stencilStoreOp = 1;
+        atts[att_count].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        depth_final_layout = (desc->depth_attachment.store_op == SAGE_GPU_STORE_OP_STORE)
+                                 ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                 : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        if (desc->depth_attachment.store_op == SAGE_GPU_STORE_OP_STORE) needs_external_dep = 1;
+        atts[att_count].finalLayout = depth_final_layout;
+        depth_ref.attachment = att_count;
+        depth_ref.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        att_count++;
+    }
+
+    memset(subpasses, 0, sizeof(subpasses));
+    memset(deps, 0, sizeof(deps));
+
+    if (desc->subpass_count == 0u) {
+        subpass_count = 1u;
+        for (i = 0u; i < desc->color_attachment_count; ++i) {
+            color_refs[0][i].attachment = i;
+            color_refs[0][i].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        }
+        subpasses[0].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subpasses[0].colorAttachmentCount = desc->color_attachment_count;
+        subpasses[0].pColorAttachments = desc->color_attachment_count ? color_refs[0] : NULL;
+        subpasses[0].pDepthStencilAttachment = desc->has_depth_attachment ? &depth_ref : NULL;
+    } else {
+        uint32_t s;
+        if (desc->subpass_count > SAGE_GPU_MAX_SUBPASSES) return SAGE_ERR_ARGUMENT;
+        subpass_count = desc->subpass_count;
+        for (s = 0u; s < subpass_count; ++s) {
+            const SageGpuSubpassDesc* sd = &desc->subpasses[s];
+            uint32_t k;
+            if (sd->color_attachment_count > SAGE_GPU_MAX_COLOR_ATTACHMENTS ||
+                sd->input_attachment_count > SAGE_GPU_MAX_COLOR_ATTACHMENTS) {
+                return SAGE_ERR_ARGUMENT;
+            }
+            for (k = 0u; k < sd->color_attachment_count; ++k) {
+                color_refs[s][k].attachment = sd->color_attachments[k];
+                color_refs[s][k].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            }
+            for (k = 0u; k < sd->input_attachment_count; ++k) {
+                input_refs[s][k].attachment = sd->input_attachments[k];
+                input_refs[s][k].layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            }
+            subpasses[s].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            subpasses[s].colorAttachmentCount = sd->color_attachment_count;
+            subpasses[s].pColorAttachments = sd->color_attachment_count ? color_refs[s] : NULL;
+            subpasses[s].inputAttachmentCount = sd->input_attachment_count;
+            subpasses[s].pInputAttachments = sd->input_attachment_count ? input_refs[s] : NULL;
+            subpasses[s].pDepthStencilAttachment =
+                (sd->has_depth_attachment && desc->has_depth_attachment) ? &depth_ref : NULL;
+
+            if (s > 0u) {
+                deps[dep_count].srcSubpass = s - 1u;
+                deps[dep_count].dstSubpass = s;
+                deps[dep_count].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                deps[dep_count].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                               VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+                deps[dep_count].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                deps[dep_count].dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                                                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+                deps[dep_count].dependencyFlags = 1u; /* VK_DEPENDENCY_BY_REGION_BIT (on-tile Mali!) */
+                dep_count++;
+            }
+        }
+    }
+
+    if (needs_external_dep && dep_count < SAGE_GPU_MAX_SUBPASSES + 2u) {
+        deps[dep_count].srcSubpass = subpass_count - 1u;
+        deps[dep_count].dstSubpass = 0xFFFFFFFFu; /* VK_SUBPASS_EXTERNAL */
+        deps[dep_count].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        deps[dep_count].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        deps[dep_count].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                        0x00000400u; /* VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT */
+        deps[dep_count].dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                                        VK_ACCESS_TRANSFER_READ_BIT;
+        deps[dep_count].dependencyFlags = 0u;
+        dep_count++;
+    }
+
+    memset(&rpci, 0, sizeof(rpci));
+    rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpci.attachmentCount = att_count;
+    rpci.pAttachments = atts;
+    rpci.subpassCount = subpass_count;
+    rpci.pSubpasses = subpasses;
+    rpci.dependencyCount = dep_count;
+    rpci.pDependencies = dep_count ? deps : NULL;
+
+    if (vk->fpCreateRenderPass(vk->device, &rpci, NULL, &rp) != VK_SUCCESS)
+        return SAGE_ERR_RENDER;
+
+    vk->passes[slot].occupied = 1;
+    vk->passes[slot].gen++;
+    if (vk->passes[slot].gen == 0u) vk->passes[slot].gen = 1u;
+    vk->passes[slot].render_pass = rp;
+    vk->passes[slot].color_count = desc->color_attachment_count;
+    vk->passes[slot].has_depth = desc->has_depth_attachment ? 1 : 0;
+    vk->passes[slot].is_swapchain_pass = is_swapchain_pass;
+    vk->passes[slot].color_final_layout = color_final_layout;
+    vk->passes[slot].depth_final_layout = depth_final_layout;
+    *out_pass = vk_make_handle(slot, vk->passes[slot].gen);
+    return SAGE_OK;
+}
+
+static void vk_render_pass_destroy(void* impl, SageGpuRenderPass handle) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkPassSlot* p = vk_get_pass(vk, handle);
+    if (!p) return;
+    vk->fpDeviceWaitIdle(vk->device);
+    vk_clear_fb_cache(vk);
+    vk->fpDestroyRenderPass(vk->device, p->render_pass, NULL);
+    p->occupied = 0;
+    p->render_pass = VK_NULL_HANDLE;
+}
+
+static int32_t map_attrib_format(uint32_t comps) {
+    switch (comps) {
+        case 1u: return VK_FORMAT_R32_SFLOAT;
+        case 2u: return VK_FORMAT_R32G32_SFLOAT;
+        case 3u: return VK_FORMAT_R32G32B32_SFLOAT;
+        case 4u: return VK_FORMAT_R32G32B32A32_SFLOAT;
+        default: return VK_FORMAT_UNDEFINED;
+    }
+}
+
+static int32_t map_compare_op(SageGpuCompareOp op) {
+    switch (op) {
+        case SAGE_GPU_COMPARE_LESS:          return VK_COMPARE_OP_LESS;
+        case SAGE_GPU_COMPARE_LESS_OR_EQUAL: return VK_COMPARE_OP_LESS_OR_EQUAL;
+        case SAGE_GPU_COMPARE_GREATER:       return VK_COMPARE_OP_GREATER;
+        case SAGE_GPU_COMPARE_EQUAL:         return VK_COMPARE_OP_EQUAL;
+        default:                             return VK_COMPARE_OP_ALWAYS;
+    }
+}
+
+static SageResult vk_graphics_pipeline_create(void* impl,
+                                              const SageGpuGraphicsPipelineDesc* desc,
+                                              SageGpuPipeline* out_pipe) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkShaderSlot* vs;
+    VkShaderSlot* fs;
+    VkPassSlot* rp;
+    uint32_t slot = VK_MAX_PIPELINES;
+    uint32_t i;
+    VkDescriptorSetLayoutBinding bindings[SAGE_GPU_MAX_BINDINGS];
+    uint32_t bcount = 0u;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPushConstantRange pcr;
+    VkPipelineLayoutCreateInfo plci;
+    VkPipelineShaderStageCreateInfo stages[2];
+    VkVertexInputBindingDescription vbind;
+    VkVertexInputAttributeDescription vattrs[SAGE_GPU_MAX_VERTEX_ATTRIBUTES];
+    VkPipelineVertexInputStateCreateInfo vi;
+    VkPipelineInputAssemblyStateCreateInfo ia;
+    VkPipelineViewportStateCreateInfo vp;
+    VkPipelineRasterizationStateCreateInfo rs;
+    VkPipelineMultisampleStateCreateInfo ms;
+    VkPipelineDepthStencilStateCreateInfo ds;
+    VkPipelineColorBlendAttachmentState cb_atts[SAGE_GPU_MAX_COLOR_ATTACHMENTS];
+    VkPipelineColorBlendStateCreateInfo cb;
+    int32_t dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+    VkPipelineDynamicStateCreateInfo dyn;
+    VkGraphicsPipelineCreateInfo gpci;
+
+    if (!desc || !out_pipe || desc->push_constant_size > SAGE_GPU_MAX_PUSH_CONSTANT_BYTES ||
+        desc->vertex_attribute_count > SAGE_GPU_MAX_VERTEX_ATTRIBUTES) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    vs = vk_get_shader(vk, desc->vertex_shader);
+    fs = vk_get_shader(vk, desc->fragment_shader);
+    rp = vk_get_pass(vk, desc->render_pass);
+    if (!vs || !fs || !rp) return SAGE_ERR_ARGUMENT;
+
+    for (i = 0u; i < VK_MAX_PIPELINES; ++i) {
+        if (!vk->pipelines[i].occupied) { slot = i; break; }
+    }
+    if (slot == VK_MAX_PIPELINES) return SAGE_ERR_LIMIT;
+
+    memset(bindings, 0, sizeof(bindings));
+    for (i = 0u; i < desc->uniform_buffer_count && bcount < SAGE_GPU_MAX_BINDINGS; ++i) {
+        bindings[bcount].binding = bcount;
+        bindings[bcount].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        bindings[bcount].descriptorCount = 1u;
+        bindings[bcount].stageFlags = VK_SHADER_STAGE_ALL;
+        bcount++;
+    }
+    for (i = 0u; i < desc->sampled_texture_count && bcount < SAGE_GPU_MAX_BINDINGS; ++i) {
+        bindings[bcount].binding = bcount;
+        bindings[bcount].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bindings[bcount].descriptorCount = 1u;
+        bindings[bcount].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        bcount++;
+    }
+
+    if (bcount > 0u) {
+        VkDescriptorSetLayoutCreateInfo dslci;
+        memset(&dslci, 0, sizeof(dslci));
+        dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.bindingCount = bcount;
+        dslci.pBindings = bindings;
+        if (vk->fpCreateDescriptorSetLayout(vk->device, &dslci, NULL, &set_layout) != VK_SUCCESS) {
+            return SAGE_ERR_RENDER;
+        }
+    }
+
+    memset(&plci, 0, sizeof(plci));
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    if (set_layout != VK_NULL_HANDLE) {
+        plci.setLayoutCount = 1u;
+        plci.pSetLayouts = &set_layout;
+    }
+    if (desc->push_constant_size > 0u) {
+        memset(&pcr, 0, sizeof(pcr));
+        pcr.stageFlags = VK_SHADER_STAGE_ALL;
+        pcr.offset = 0u;
+        pcr.size = desc->push_constant_size;
+        plci.pushConstantRangeCount = 1u;
+        plci.pPushConstantRanges = &pcr;
+    }
+    if (vk->fpCreatePipelineLayout(vk->device, &plci, NULL, &pipe_layout) != VK_SUCCESS) {
+        if (set_layout != VK_NULL_HANDLE) vk->fpDestroyDescriptorSetLayout(vk->device, set_layout, NULL);
+        return SAGE_ERR_RENDER;
+    }
+
+    memset(stages, 0, sizeof(stages));
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs->module;
+    stages[0].pName = vs->entry;
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs->module;
+    stages[1].pName = fs->entry;
+
+    memset(&vi, 0, sizeof(vi));
+    vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    if (desc->vertex_attribute_count > 0u && desc->vertex_stride_bytes > 0u) {
+        vbind.binding = 0u;
+        vbind.stride = desc->vertex_stride_bytes;
+        vbind.inputRate = 0; /* VERTEX */
+        for (i = 0u; i < desc->vertex_attribute_count; ++i) {
+            vattrs[i].location = desc->vertex_attributes[i].location;
+            vattrs[i].binding = 0u;
+            vattrs[i].format = map_attrib_format(desc->vertex_attributes[i].component_count);
+            vattrs[i].offset = desc->vertex_attributes[i].offset_bytes;
+        }
+        vi.vertexBindingDescriptionCount = 1u;
+        vi.pVertexBindingDescriptions = &vbind;
+        vi.vertexAttributeDescriptionCount = desc->vertex_attribute_count;
+        vi.pVertexAttributeDescriptions = vattrs;
+    }
+
+    memset(&ia, 0, sizeof(ia));
+    ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = (desc->topology == SAGE_GPU_TOPOLOGY_TRIANGLE_STRIP)
+                      ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+                      : (desc->topology == SAGE_GPU_TOPOLOGY_LINE_LIST
+                             ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+                             : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+
+    memset(&vp, 0, sizeof(vp));
+    vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vp.viewportCount = 1u;
+    vp.scissorCount = 1u;
+
+    memset(&rs, 0, sizeof(rs));
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = (desc->cull_mode == SAGE_GPU_CULL_BACK)
+                      ? VK_CULL_MODE_BACK_BIT
+                      : (desc->cull_mode == SAGE_GPU_CULL_FRONT ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE);
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+
+    memset(&ms, 0, sizeof(ms));
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    memset(&ds, 0, sizeof(ds));
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = desc->depth_test ? VK_TRUE : VK_FALSE;
+    ds.depthWriteEnable = desc->depth_write ? VK_TRUE : VK_FALSE;
+    ds.depthCompareOp = map_compare_op(desc->depth_compare);
+
+    memset(cb_atts, 0, sizeof(cb_atts));
+    for (i = 0u; i < rp->color_count; ++i) {
+        cb_atts[i].blendEnable = desc->blend_enable ? VK_TRUE : VK_FALSE;
+        cb_atts[i].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        cb_atts[i].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cb_atts[i].colorBlendOp = VK_BLEND_OP_ADD;
+        cb_atts[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        cb_atts[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        cb_atts[i].alphaBlendOp = VK_BLEND_OP_ADD;
+        cb_atts[i].colorWriteMask = VK_COLOR_COMPONENT_RGBA;
+    }
+    memset(&cb, 0, sizeof(cb));
+    cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cb.attachmentCount = rp->color_count;
+    cb.pAttachments = rp->color_count ? cb_atts : NULL;
+
+    memset(&dyn, 0, sizeof(dyn));
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = 2u;
+    dyn.pDynamicStates = dyn_states;
+
+    memset(&gpci, 0, sizeof(gpci));
+    gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpci.stageCount = 2u;
+    gpci.pStages = stages;
+    gpci.pVertexInputState = &vi;
+    gpci.pInputAssemblyState = &ia;
+    gpci.pViewportState = &vp;
+    gpci.pRasterizationState = &rs;
+    gpci.pMultisampleState = &ms;
+    gpci.pDepthStencilState = &ds;
+    gpci.pColorBlendState = &cb;
+    gpci.pDynamicState = &dyn;
+    gpci.layout = pipe_layout;
+    gpci.renderPass = rp->render_pass;
+    gpci.subpass = desc->subpass_index;
+    gpci.basePipelineIndex = -1;
+
+    if (vk->fpCreateGraphicsPipelines(vk->device, vk->pipeline_cache, 1u, &gpci, NULL, &pipeline) != VK_SUCCESS) {
+        vk->fpDestroyPipelineLayout(vk->device, pipe_layout, NULL);
+        if (set_layout != VK_NULL_HANDLE) vk->fpDestroyDescriptorSetLayout(vk->device, set_layout, NULL);
+        return SAGE_ERR_RENDER;
+    }
+
+    vk->pipelines[slot].occupied = 1;
+    vk->pipelines[slot].gen++;
+    if (vk->pipelines[slot].gen == 0u) vk->pipelines[slot].gen = 1u;
+    vk->pipelines[slot].pipeline = pipeline;
+    vk->pipelines[slot].layout = pipe_layout;
+    vk->pipelines[slot].set_layout = set_layout;
+    vk->pipelines[slot].is_compute = 0;
+    vk->pipelines[slot].push_constant_size = desc->push_constant_size;
+    vk->pipelines[slot].binding_count = bcount;
+    for (i = 0u; i < bcount; ++i) {
+        vk->pipelines[slot].binding_types[i] = bindings[i].descriptorType;
+    }
+    *out_pipe = vk_make_handle(slot, vk->pipelines[slot].gen);
+    return SAGE_OK;
+}
+
+static SageResult vk_compute_pipeline_create(void* impl,
+                                             const SageGpuComputePipelineDesc* desc,
+                                             SageGpuPipeline* out_pipe) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkShaderSlot* cs;
+    uint32_t slot = VK_MAX_PIPELINES;
+    uint32_t i;
+    VkDescriptorSetLayoutBinding bindings[SAGE_GPU_MAX_BINDINGS];
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout pipe_layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPushConstantRange pcr;
+    VkPipelineLayoutCreateInfo plci;
+    VkComputePipelineCreateInfo cpci;
+
+    if (!desc || !out_pipe || desc->push_constant_size > SAGE_GPU_MAX_PUSH_CONSTANT_BYTES ||
+        desc->storage_buffer_count > SAGE_GPU_MAX_BINDINGS) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    cs = vk_get_shader(vk, desc->compute_shader);
+    if (!cs) return SAGE_ERR_ARGUMENT;
+
+    for (i = 0u; i < VK_MAX_PIPELINES; ++i) {
+        if (!vk->pipelines[i].occupied) { slot = i; break; }
+    }
+    if (slot == VK_MAX_PIPELINES) return SAGE_ERR_LIMIT;
+
+    memset(bindings, 0, sizeof(bindings));
+    for (i = 0u; i < desc->storage_buffer_count; ++i) {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].descriptorCount = 1u;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    if (desc->storage_buffer_count > 0u) {
+        VkDescriptorSetLayoutCreateInfo dslci;
+        memset(&dslci, 0, sizeof(dslci));
+        dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.bindingCount = desc->storage_buffer_count;
+        dslci.pBindings = bindings;
+        if (vk->fpCreateDescriptorSetLayout(vk->device, &dslci, NULL, &set_layout) != VK_SUCCESS) {
+            return SAGE_ERR_RENDER;
+        }
+    }
+
+    memset(&plci, 0, sizeof(plci));
+    plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    if (set_layout != VK_NULL_HANDLE) {
+        plci.setLayoutCount = 1u;
+        plci.pSetLayouts = &set_layout;
+    }
+    if (desc->push_constant_size > 0u) {
+        memset(&pcr, 0, sizeof(pcr));
+        pcr.stageFlags = VK_SHADER_STAGE_ALL;
+        pcr.offset = 0u;
+        pcr.size = desc->push_constant_size;
+        plci.pushConstantRangeCount = 1u;
+        plci.pPushConstantRanges = &pcr;
+    }
+    if (vk->fpCreatePipelineLayout(vk->device, &plci, NULL, &pipe_layout) != VK_SUCCESS) {
+        if (set_layout != VK_NULL_HANDLE) vk->fpDestroyDescriptorSetLayout(vk->device, set_layout, NULL);
+        return SAGE_ERR_RENDER;
+    }
+
+    memset(&cpci, 0, sizeof(cpci));
+    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = cs->module;
+    cpci.stage.pName = cs->entry;
+    cpci.layout = pipe_layout;
+    cpci.basePipelineIndex = -1;
+
+    if (vk->fpCreateComputePipelines(vk->device, vk->pipeline_cache, 1u, &cpci, NULL, &pipeline) != VK_SUCCESS) {
+        vk->fpDestroyPipelineLayout(vk->device, pipe_layout, NULL);
+        if (set_layout != VK_NULL_HANDLE) vk->fpDestroyDescriptorSetLayout(vk->device, set_layout, NULL);
+        return SAGE_ERR_RENDER;
+    }
+
+    vk->pipelines[slot].occupied = 1;
+    vk->pipelines[slot].gen++;
+    if (vk->pipelines[slot].gen == 0u) vk->pipelines[slot].gen = 1u;
+    vk->pipelines[slot].pipeline = pipeline;
+    vk->pipelines[slot].layout = pipe_layout;
+    vk->pipelines[slot].set_layout = set_layout;
+    vk->pipelines[slot].is_compute = 1;
+    vk->pipelines[slot].push_constant_size = desc->push_constant_size;
+    vk->pipelines[slot].binding_count = desc->storage_buffer_count;
+    for (i = 0u; i < desc->storage_buffer_count; ++i) {
+        vk->pipelines[slot].binding_types[i] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    }
+    *out_pipe = vk_make_handle(slot, vk->pipelines[slot].gen);
+    return SAGE_OK;
+}
+
+static void vk_pipeline_destroy(void* impl, SageGpuPipeline handle) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkPipeSlot* p = vk_get_pipe(vk, handle);
+    if (!p) return;
+    vk->fpDeviceWaitIdle(vk->device);
+    vk->fpDestroyPipeline(vk->device, p->pipeline, NULL);
+    vk->fpDestroyPipelineLayout(vk->device, p->layout, NULL);
+    if (p->set_layout != VK_NULL_HANDLE) {
+        vk->fpDestroyDescriptorSetLayout(vk->device, p->set_layout, NULL);
+    }
+    p->occupied = 0;
+    p->pipeline = VK_NULL_HANDLE;
+    p->layout = VK_NULL_HANDLE;
+    p->set_layout = VK_NULL_HANDLE;
+}
+
+static VkFramebuffer vk_get_or_create_fb(VkBackend* vk,
+                                         VkRenderPass rp,
+                                         const VkImageView* views,
+                                         uint32_t count,
+                                         int32_t w,
+                                         int32_t h) {
+    uint32_t i;
+    uint32_t free_idx = VK_MAX_FB_CACHE;
+    VkFramebufferCreateInfo fbci;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+
+    for (i = 0u; i < VK_MAX_FB_CACHE; ++i) {
+        if (!vk->fb_cache[i].occupied) {
+            if (free_idx == VK_MAX_FB_CACHE) free_idx = i;
+            continue;
+        }
+        if (vk->fb_cache[i].render_pass == rp &&
+            vk->fb_cache[i].attachment_count == count &&
+            vk->fb_cache[i].width == w &&
+            vk->fb_cache[i].height == h &&
+            memcmp(vk->fb_cache[i].views, views, count * sizeof(VkImageView)) == 0) {
+            return vk->fb_cache[i].framebuffer;
+        }
+    }
+
+    if (free_idx == VK_MAX_FB_CACHE) {
+        vk_clear_fb_cache(vk);
+        free_idx = 0u;
+    }
+
+    memset(&fbci, 0, sizeof(fbci));
+    fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbci.renderPass = rp;
+    fbci.attachmentCount = count;
+    fbci.pAttachments = views;
+    fbci.width = (uint32_t)w;
+    fbci.height = (uint32_t)h;
+    fbci.layers = 1u;
+    if (vk->fpCreateFramebuffer(vk->device, &fbci, NULL, &fb) != VK_SUCCESS) return VK_NULL_HANDLE;
+
+    vk->fb_cache[free_idx].occupied = 1;
+    vk->fb_cache[free_idx].render_pass = rp;
+    vk->fb_cache[free_idx].attachment_count = count;
+    memcpy(vk->fb_cache[free_idx].views, views, count * sizeof(VkImageView));
+    vk->fb_cache[free_idx].width = w;
+    vk->fb_cache[free_idx].height = h;
+    vk->fb_cache[free_idx].framebuffer = fb;
+    return fb;
+}
+
+static SageResult vk_flush_descriptors(VkBackend* vk) {
+    VkPipeSlot* p = vk->bound_pipe;
+    VkDescriptorSetAllocateInfo dsai;
+    VkDescriptorSet dset = VK_NULL_HANDLE;
+    VkWriteDescriptorSet writes[SAGE_GPU_MAX_BINDINGS];
+    VkDescriptorBufferInfo binfo[SAGE_GPU_MAX_BINDINGS];
+    VkDescriptorImageInfo iinfo[SAGE_GPU_MAX_BINDINGS];
+    uint32_t wcount = 0u;
+    uint32_t i;
+
+    if (!p || p->set_layout == VK_NULL_HANDLE || !vk->descriptors_dirty) return SAGE_OK;
+
+    memset(&dsai, 0, sizeof(dsai));
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = vk->desc_pool;
+    dsai.descriptorSetCount = 1u;
+    dsai.pSetLayouts = &p->set_layout;
+    if (vk->fpAllocateDescriptorSets(vk->device, &dsai, &dset) != VK_SUCCESS) return SAGE_ERR_RENDER;
+
+    memset(writes, 0, sizeof(writes));
+    for (i = 0u; i < p->binding_count; ++i) {
+        int32_t dtype = p->binding_types[i];
+        writes[wcount].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[wcount].dstSet = dset;
+        writes[wcount].dstBinding = i;
+        writes[wcount].descriptorCount = 1u;
+        writes[wcount].descriptorType = dtype;
+        if (dtype == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && vk->bound_ubos[i]) {
+            binfo[wcount].buffer = vk->bound_ubos[i]->buffer;
+            binfo[wcount].offset = 0u;
+            binfo[wcount].range = VK_WHOLE_SIZE;
+            writes[wcount].pBufferInfo = &binfo[wcount];
+            wcount++;
+        } else if (dtype == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && vk->bound_ssbos[i]) {
+            binfo[wcount].buffer = vk->bound_ssbos[i]->buffer;
+            binfo[wcount].offset = 0u;
+            binfo[wcount].range = VK_WHOLE_SIZE;
+            writes[wcount].pBufferInfo = &binfo[wcount];
+            wcount++;
+        } else if (dtype == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+                   vk->bound_tex[i] && vk->bound_samp[i]) {
+            iinfo[wcount].sampler = vk->bound_samp[i]->sampler;
+            iinfo[wcount].imageView = vk->bound_tex[i]->view;
+            iinfo[wcount].imageLayout = vk->bound_tex[i]->is_depth
+                                            ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                            : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            writes[wcount].pImageInfo = &iinfo[wcount];
+            wcount++;
+        }
+    }
+    if (wcount > 0u) {
+        vk->fpUpdateDescriptorSets(vk->device, wcount, writes, 0u, NULL);
+    }
+    vk->fpCmdBindDescriptorSets(vk->cmd,
+                                p->is_compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                p->layout, 0u, 1u, &dset, 0u, NULL);
+    vk->descriptors_dirty = 0;
+    return SAGE_OK;
+}
+
+static SageResult vk_frame_begin(void* impl) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkCommandBufferBeginInfo bi;
+    if (vk->in_frame) return SAGE_ERR_BUSY;
+
+    vk->fpWaitForFences(vk->device, 1u, &vk->fence, VK_TRUE, ~0ull);
+    vk->fpResetFences(vk->device, 1u, &vk->fence);
+    vk->fpResetDescriptorPool(vk->device, vk->desc_pool, 0u);
+
+    vk->frame_has_swapchain = 0;
+    if (vk->present_mode == SAGE_GPU_PRESENT_SWAPCHAIN && vk->swapchain != VK_NULL_HANDLE) {
+        VkResult acq;
+        if (vk->swapchain_needs_recreate) {
+            int32_t w = vk->swapchain_w;
+            int32_t h = vk->swapchain_h;
+            if (vk->host.get_drawable_size) vk->host.get_drawable_size(vk->host.user_data, &w, &h);
+            if (vk_swapchain_resize(vk, w, h, vk->vsync) != SAGE_OK) return SAGE_ERR_RENDER;
+        }
+        acq = vk->fpAcquireNextImageKHR(vk->device, vk->swapchain, ~0ull,
+                                        vk->img_avail_sem, VK_NULL_HANDLE, &vk->acquired_image);
+        if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
+            int32_t w = vk->swapchain_w;
+            int32_t h = vk->swapchain_h;
+            if (vk->host.get_drawable_size) vk->host.get_drawable_size(vk->host.user_data, &w, &h);
+            if (vk_swapchain_resize(vk, w, h, vk->vsync) != SAGE_OK) return SAGE_ERR_RENDER;
+            acq = vk->fpAcquireNextImageKHR(vk->device, vk->swapchain, ~0ull,
+                                            vk->img_avail_sem, VK_NULL_HANDLE, &vk->acquired_image);
+        }
+        if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) return SAGE_ERR_RENDER;
+        vk->frame_has_swapchain = 1;
+    }
+
+    vk->fpResetCommandBuffer(vk->cmd, 0u);
+    memset(&bi, 0, sizeof(bi));
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vk->fpBeginCommandBuffer(vk->cmd, &bi) != VK_SUCCESS) return SAGE_ERR_RENDER;
+
+    vk->in_frame = 1;
+    vk->in_render_pass = 0;
+    vk->bound_pipe = NULL;
+    vk->descriptors_dirty = 0;
+    memset(vk->bound_ubos, 0, sizeof(vk->bound_ubos));
+    memset(vk->bound_ssbos, 0, sizeof(vk->bound_ssbos));
+    memset(vk->bound_tex, 0, sizeof(vk->bound_tex));
+    memset(vk->bound_samp, 0, sizeof(vk->bound_samp));
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_begin_render_pass(void* impl, const SageGpuRenderPassBegin* info) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkPassSlot* rp;
+    VkImageView views[SAGE_GPU_MAX_COLOR_ATTACHMENTS + 1u];
+    VkClearValue clears[SAGE_GPU_MAX_COLOR_ATTACHMENTS + 1u];
+    uint32_t vcount = 0u;
+    int32_t w;
+    int32_t h;
+    VkFramebuffer fb;
+    VkRenderPassBeginInfo rpbi;
+    uint32_t i;
+
+    if (!vk->in_frame || vk->in_render_pass || !info) return SAGE_ERR_ARGUMENT;
+    rp = vk_get_pass(vk, info->render_pass);
+    if (!rp) return SAGE_ERR_ARGUMENT;
+
+    memset(clears, 0, sizeof(clears));
+    if (info->use_swapchain) {
+        if (!vk->frame_has_swapchain || vk->acquired_image >= vk->swapchain_image_count)
+            return SAGE_ERR_RENDER;
+        views[vcount] = vk->swapchain_views[vk->acquired_image];
+        memcpy(clears[vcount].color.float32, info->color_clears[0].color, 16u);
+        vcount++;
+        w = vk->swapchain_w;
+        h = vk->swapchain_h;
+    } else {
+        if (info->color_texture_count > SAGE_GPU_MAX_COLOR_ATTACHMENTS ||
+            (info->color_texture_count == 0u && (!rp->has_depth || info->depth_texture == SAGE_GPU_INVALID_HANDLE))) {
+            return SAGE_ERR_ARGUMENT;
+        }
+        w = info->width;
+        h = info->height;
+        for (i = 0u; i < info->color_texture_count; ++i) {
+            VkTexSlot* t = vk_get_tex(vk, info->color_textures[i]);
+            if (!t) return SAGE_ERR_ARGUMENT;
+            views[vcount] = t->view;
+            memcpy(clears[vcount].color.float32, info->color_clears[i].color, 16u);
+            if (w <= 0) w = (int32_t)t->width;
+            if (h <= 0) h = (int32_t)t->height;
+            t->current_layout = rp->color_final_layout;
+            vcount++;
+        }
+    }
+
+    if (rp->has_depth && info->depth_texture != SAGE_GPU_INVALID_HANDLE) {
+        VkTexSlot* dt = vk_get_tex(vk, info->depth_texture);
+        if (!dt) return SAGE_ERR_ARGUMENT;
+        views[vcount] = dt->view;
+        clears[vcount].depthStencil.depth = info->depth_clear.depth;
+        clears[vcount].depthStencil.stencil = info->depth_clear.stencil;
+        if (w <= 0) w = (int32_t)dt->width;
+        if (h <= 0) h = (int32_t)dt->height;
+        dt->current_layout = rp->depth_final_layout;
+        vcount++;
+    }
+
+    fb = vk_get_or_create_fb(vk, rp->render_pass, views, vcount, w, h);
+    if (fb == VK_NULL_HANDLE) return SAGE_ERR_RENDER;
+
+    memset(&rpbi, 0, sizeof(rpbi));
+    rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rpbi.renderPass = rp->render_pass;
+    rpbi.framebuffer = fb;
+    rpbi.renderArea.extent.width = (uint32_t)w;
+    rpbi.renderArea.extent.height = (uint32_t)h;
+    rpbi.clearValueCount = vcount;
+    rpbi.pClearValues = clears;
+
+    vk->fpCmdBeginRenderPass(vk->cmd, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
+    vk->in_render_pass = 1;
+
+    /* Set default full-area viewport & scissor. */
+    {
+        VkViewport vp_st = { 0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f };
+        VkRect2D sc = { { 0, 0 }, { (uint32_t)w, (uint32_t)h } };
+        vk->fpCmdSetViewport(vk->cmd, 0u, 1u, &vp_st);
+        vk->fpCmdSetScissor(vk->cmd, 0u, 1u, &sc);
+    }
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_next_subpass(void* impl) {
+    VkBackend* vk = (VkBackend*)impl;
+    if (!vk->in_render_pass) return SAGE_ERR_ARGUMENT;
+    vk->fpCmdNextSubpass(vk->cmd, VK_SUBPASS_CONTENTS_INLINE);
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_end_render_pass(void* impl) {
+    VkBackend* vk = (VkBackend*)impl;
+    if (!vk->in_render_pass) return SAGE_ERR_ARGUMENT;
+    vk->fpCmdEndRenderPass(vk->cmd);
+    vk->in_render_pass = 0;
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_set_viewport(void* impl, float x, float y, float w, float h) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkViewport vp_st;
+    if (!vk->in_frame) return SAGE_ERR_ARGUMENT;
+    vp_st.x = x; vp_st.y = y; vp_st.width = w; vp_st.height = h;
+    vp_st.minDepth = 0.0f; vp_st.maxDepth = 1.0f;
+    vk->fpCmdSetViewport(vk->cmd, 0u, 1u, &vp_st);
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_set_scissor(void* impl, int32_t x, int32_t y, int32_t w, int32_t h) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkRect2D sc;
+    if (!vk->in_frame || w < 0 || h < 0) return SAGE_ERR_ARGUMENT;
+    sc.offset.x = x; sc.offset.y = y;
+    sc.extent.width = (uint32_t)w; sc.extent.height = (uint32_t)h;
+    vk->fpCmdSetScissor(vk->cmd, 0u, 1u, &sc);
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_bind_pipeline(void* impl, SageGpuPipeline handle) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkPipeSlot* p = vk_get_pipe(vk, handle);
+    if (!vk->in_frame || !p) return SAGE_ERR_ARGUMENT;
+    vk->fpCmdBindPipeline(vk->cmd,
+                          p->is_compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          p->pipeline);
+    vk->bound_pipe = p;
+    vk->descriptors_dirty = (p->set_layout != VK_NULL_HANDLE);
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_push_constants(void* impl, const void* data, uint32_t size) {
+    VkBackend* vk = (VkBackend*)impl;
+    if (!vk->in_frame || !vk->bound_pipe || !data || size == 0u ||
+        size > vk->bound_pipe->push_constant_size) return SAGE_ERR_ARGUMENT;
+    vk->fpCmdPushConstants(vk->cmd, vk->bound_pipe->layout, VK_SHADER_STAGE_ALL, 0u, size, data);
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_bind_vertex_buffer(void* impl, SageGpuBuffer handle, uint64_t offset) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkBufSlot* b = vk_get_buf(vk, handle);
+    VkDeviceSize off = offset;
+    if (!vk->in_frame || !b) return SAGE_ERR_ARGUMENT;
+    vk->fpCmdBindVertexBuffers(vk->cmd, 0u, 1u, &b->buffer, &off);
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_bind_index_buffer(void* impl, SageGpuBuffer handle, uint64_t offset, SageGpuIndexType type) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkBufSlot* b = vk_get_buf(vk, handle);
+    if (!vk->in_frame || !b) return SAGE_ERR_ARGUMENT;
+    vk->fpCmdBindIndexBuffer(vk->cmd, b->buffer, offset,
+                             type == SAGE_GPU_INDEX_UINT16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_bind_storage_buffer(void* impl, uint32_t binding, SageGpuBuffer handle) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkBufSlot* b = vk_get_buf(vk, handle);
+    if (!vk->in_frame || !b || binding >= SAGE_GPU_MAX_BINDINGS) return SAGE_ERR_ARGUMENT;
+    vk->bound_ssbos[binding] = b;
+    vk->descriptors_dirty = 1;
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_bind_uniform_buffer(void* impl, uint32_t binding, SageGpuBuffer handle) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkBufSlot* b = vk_get_buf(vk, handle);
+    if (!vk->in_frame || !b || binding >= SAGE_GPU_MAX_BINDINGS) return SAGE_ERR_ARGUMENT;
+    vk->bound_ubos[binding] = b;
+    vk->descriptors_dirty = 1;
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_bind_texture(void* impl, uint32_t binding, SageGpuTexture tex, SageGpuSampler samp) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkTexSlot* t = vk_get_tex(vk, tex);
+    VkSamplerSlot* s = vk_get_sampler(vk, samp);
+    if (!vk->in_frame || !t || !s || binding >= SAGE_GPU_MAX_BINDINGS) return SAGE_ERR_ARGUMENT;
+    vk->bound_tex[binding] = t;
+    vk->bound_samp[binding] = s;
+    vk->descriptors_dirty = 1;
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_draw(void* impl, uint32_t vcount, uint32_t icount, uint32_t first_v, uint32_t first_i) {
+    VkBackend* vk = (VkBackend*)impl;
+    SageResult res;
+    if (!vk->in_render_pass || !vk->bound_pipe || vk->bound_pipe->is_compute) return SAGE_ERR_ARGUMENT;
+    res = vk_flush_descriptors(vk);
+    if (res != SAGE_OK) return res;
+    vk->fpCmdDraw(vk->cmd, vcount, icount, first_v, first_i);
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_draw_indexed(void* impl, uint32_t idx_count, uint32_t inst_count, uint32_t first_idx, int32_t v_off, uint32_t first_inst) {
+    VkBackend* vk = (VkBackend*)impl;
+    SageResult res;
+    if (!vk->in_render_pass || !vk->bound_pipe || vk->bound_pipe->is_compute) return SAGE_ERR_ARGUMENT;
+    res = vk_flush_descriptors(vk);
+    if (res != SAGE_OK) return res;
+    vk->fpCmdDrawIndexed(vk->cmd, idx_count, inst_count, first_idx, v_off, first_inst);
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_dispatch(void* impl, uint32_t gx, uint32_t gy, uint32_t gz) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkMemoryBarrier mb;
+    SageResult res;
+    if (!vk->in_frame || vk->in_render_pass || !vk->bound_pipe || !vk->bound_pipe->is_compute)
+        return SAGE_ERR_ARGUMENT;
+    res = vk_flush_descriptors(vk);
+    if (res != SAGE_OK) return res;
+    vk->fpCmdDispatch(vk->cmd, gx, gy, gz);
+    memset(&mb, 0, sizeof(mb));
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    vk->fpCmdPipelineBarrier(vk->cmd,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             0u, 1u, &mb, 0u, NULL, 0u, NULL);
+    return SAGE_OK;
+}
+
+static SageResult vk_cmd_memory_barrier(void* impl) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkMemoryBarrier mb;
+    if (!vk->in_frame || vk->in_render_pass) return SAGE_ERR_ARGUMENT;
+    memset(&mb, 0, sizeof(mb));
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+    vk->fpCmdPipelineBarrier(vk->cmd,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                             0u, 1u, &mb, 0u, NULL, 0u, NULL);
+    return SAGE_OK;
+}
+
+static SageResult vk_frame_end(void* impl) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkSubmitInfo si;
+    VkFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    uint64_t t0;
+    uint64_t t1;
+
+    if (!vk->in_frame) return SAGE_ERR_ARGUMENT;
+    if (vk->in_render_pass) {
+        vk->fpCmdEndRenderPass(vk->cmd);
+        vk->in_render_pass = 0;
+    }
+    if (vk->fpEndCommandBuffer(vk->cmd) != VK_SUCCESS) {
+        vk->in_frame = 0;
+        return SAGE_ERR_RENDER;
+    }
+
+    t0 = vk_now_ns();
+    memset(&si, 0, sizeof(si));
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1u;
+    si.pCommandBuffers = &vk->cmd;
+    if (vk->frame_has_swapchain) {
+        si.waitSemaphoreCount = 1u;
+        si.pWaitSemaphores = &vk->img_avail_sem;
+        si.pWaitDstStageMask = &wait_stage;
+        si.signalSemaphoreCount = 1u;
+        si.pSignalSemaphores = &vk->render_done_sem;
+    }
+    if (vk->fpQueueSubmit(vk->queue, 1u, &si, vk->fence) != VK_SUCCESS) {
+        vk->in_frame = 0;
+        return SAGE_ERR_RENDER;
+    }
+
+    vk->fpWaitForFences(vk->device, 1u, &vk->fence, VK_TRUE, ~0ull);
+    t1 = vk_now_ns();
+    if (t1 >= t0) vk->last_gpu_time_ms = (double)(t1 - t0) / 1000000.0;
+
+    if (vk->frame_has_swapchain && vk->fpQueuePresentKHR) {
+        VkPresentInfoKHR pi;
+        VkResult pres;
+        memset(&pi, 0, sizeof(pi));
+        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi.waitSemaphoreCount = 1u;
+        pi.pWaitSemaphores = &vk->render_done_sem;
+        pi.swapchainCount = 1u;
+        pi.pSwapchains = &vk->swapchain;
+        pi.pImageIndices = &vk->acquired_image;
+        pres = vk->fpQueuePresentKHR(vk->queue, &pi);
+        if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
+            vk->swapchain_needs_recreate = 1;
+        }
+    }
+
+    vk->in_frame = 0;
+    return SAGE_OK;
+}
+
+static void vk_destroy(void* impl) {
+    VkBackend* vk = (VkBackend*)impl;
+    uint32_t i;
+    if (!vk) return;
+
+    if (vk->device) {
+        if (vk->fpDeviceWaitIdle) vk->fpDeviceWaitIdle(vk->device);
+        vk_destroy_swapchain_objects(vk);
+
+        for (i = 0u; i < VK_MAX_PIPELINES; ++i) {
+            if (vk->pipelines[i].occupied)
+                vk_pipeline_destroy(vk, vk_make_handle(i, vk->pipelines[i].gen));
+        }
+        for (i = 0u; i < VK_MAX_RENDER_PASSES; ++i) {
+            if (vk->passes[i].occupied)
+                vk_render_pass_destroy(vk, vk_make_handle(i, vk->passes[i].gen));
+        }
+        for (i = 0u; i < VK_MAX_SHADERS; ++i) {
+            if (vk->shaders[i].occupied)
+                vk_shader_destroy(vk, vk_make_handle(i, vk->shaders[i].gen));
+        }
+        for (i = 0u; i < VK_MAX_SAMPLERS; ++i) {
+            if (vk->samplers[i].occupied)
+                vk_sampler_destroy(vk, vk_make_handle(i, vk->samplers[i].gen));
+        }
+        for (i = 0u; i < VK_MAX_TEXTURES; ++i) {
+            if (vk->textures[i].occupied)
+                vk_texture_destroy(vk, vk_make_handle(i, vk->textures[i].gen));
+        }
+        for (i = 0u; i < VK_MAX_BUFFERS; ++i) {
+            if (vk->buffers[i].occupied)
+                vk_buffer_destroy(vk, vk_make_handle(i, vk->buffers[i].gen));
+        }
+        if (vk->staging_buf != VK_NULL_HANDLE) {
+            if (vk->staging_mapped) vk->fpUnmapMemory(vk->device, vk->staging_mem);
+            vk->fpDestroyBuffer(vk->device, vk->staging_buf, NULL);
+            vk_free_memory(vk, vk->staging_mem, vk->staging_size);
+        }
+        if (vk->pipeline_cache != VK_NULL_HANDLE && vk->fpDestroyPipelineCache) {
+            vk->fpDestroyPipelineCache(vk->device, vk->pipeline_cache, NULL);
+        }
+        if (vk->desc_pool != VK_NULL_HANDLE) vk->fpDestroyDescriptorPool(vk->device, vk->desc_pool, NULL);
+        if (vk->cmd_pool != VK_NULL_HANDLE) vk->fpDestroyCommandPool(vk->device, vk->cmd_pool, NULL);
+        if (vk->fence != VK_NULL_HANDLE) vk->fpDestroyFence(vk->device, vk->fence, NULL);
+        if (vk->util_fence != VK_NULL_HANDLE) vk->fpDestroyFence(vk->device, vk->util_fence, NULL);
+        if (vk->img_avail_sem != VK_NULL_HANDLE) vk->fpDestroySemaphore(vk->device, vk->img_avail_sem, NULL);
+        if (vk->render_done_sem != VK_NULL_HANDLE) vk->fpDestroySemaphore(vk->device, vk->render_done_sem, NULL);
+        if (vk->fpDestroyDevice) vk->fpDestroyDevice(vk->device, NULL);
+    }
+
+    if (vk->surface != VK_NULL_HANDLE && vk->host.destroy_vk_surface) {
+        vk->host.destroy_vk_surface(vk->host.user_data, vk->instance, vk->surface);
+    }
+    if (vk->instance && vk->fpDestroyInstance) {
+        vk->fpDestroyInstance(vk->instance, NULL);
+    }
+#if SAGE_VK_HAVE_DLOPEN
+    if (vk->dl_handle) dlclose(vk->dl_handle);
+#endif
+    free(vk);
+}
+
+static SageResult vk_pipeline_cache_load(void* impl, const void* data, size_t size) {
+    VkBackend* vk = (VkBackend*)impl;
+    VkPipelineCacheCreateInfo pcci;
+    uint64_t next_cache = VK_NULL_HANDLE;
+    if (!vk->fpCreatePipelineCache) return SAGE_OK;
+    memset(&pcci, 0, sizeof(pcci));
+    pcci.sType = 17; /* VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO */
+    pcci.initialDataSize = data ? size : 0u;
+    pcci.pInitialData = data;
+    if (vk->fpCreatePipelineCache(vk->device, &pcci, NULL, &next_cache) != VK_SUCCESS) {
+        return SAGE_ERR_RENDER;
+    }
+    if (vk->pipeline_cache != VK_NULL_HANDLE && vk->fpDestroyPipelineCache) {
+        vk->fpDestroyPipelineCache(vk->device, vk->pipeline_cache, NULL);
+    }
+    vk->pipeline_cache = next_cache;
+    return SAGE_OK;
+}
+
+static SageResult vk_pipeline_cache_save(void* impl, void* out_data, size_t cap, size_t* out_size) {
+    VkBackend* vk = (VkBackend*)impl;
+    size_t sz = 0u;
+    if (!out_size) return SAGE_ERR_ARGUMENT;
+    *out_size = 0u;
+    if (!vk->fpGetPipelineCacheData || vk->pipeline_cache == VK_NULL_HANDLE) return SAGE_OK;
+    if (vk->fpGetPipelineCacheData(vk->device, vk->pipeline_cache, &sz, NULL) != VK_SUCCESS) {
+        return SAGE_ERR_RENDER;
+    }
+    *out_size = sz;
+    if (!out_data || cap == 0u) return SAGE_OK;
+    if (cap < sz) return SAGE_ERR_LIMIT;
+    if (vk->fpGetPipelineCacheData(vk->device, vk->pipeline_cache, &sz, out_data) != VK_SUCCESS) {
+        return SAGE_ERR_RENDER;
+    }
+    *out_size = sz;
+    return SAGE_OK;
+}
+
+static const SageGpuBackendOps kVkOps = {
+    vk_destroy,
+    vk_get_info,
+    vk_wait_idle,
+    vk_swapchain_resize,
+    vk_buffer_create,
+    vk_buffer_destroy,
+    vk_buffer_upload,
+    vk_buffer_readback,
+    vk_texture_create,
+    vk_texture_destroy,
+    vk_texture_upload,
+    vk_texture_readback_rgba8,
+    vk_sampler_create,
+    vk_sampler_destroy,
+    vk_shader_create,
+    vk_shader_destroy,
+    vk_render_pass_create,
+    vk_render_pass_destroy,
+    vk_graphics_pipeline_create,
+    vk_compute_pipeline_create,
+    vk_pipeline_destroy,
+    vk_frame_begin,
+    vk_cmd_begin_render_pass,
+    vk_cmd_next_subpass,
+    vk_cmd_end_render_pass,
+    vk_cmd_set_viewport,
+    vk_cmd_set_scissor,
+    vk_cmd_bind_pipeline,
+    vk_cmd_push_constants,
+    vk_cmd_bind_vertex_buffer,
+    vk_cmd_bind_index_buffer,
+    vk_cmd_bind_storage_buffer,
+    vk_cmd_bind_uniform_buffer,
+    vk_cmd_bind_texture,
+    vk_cmd_draw,
+    vk_cmd_draw_indexed,
+    vk_cmd_dispatch,
+    vk_cmd_memory_barrier,
+    vk_frame_end,
+    vk_pipeline_cache_load,
+    vk_pipeline_cache_save
+};
+
+#define LOAD_INST(field, sym) \
+    do { vk->field = (PFN_##sym)vk_resolve_inst(vk, vk->instance, #sym); if (!vk->field) goto fail; } while (0)
+#define LOAD_DEV(field, sym) \
+    do { vk->field = (PFN_##sym)vk_resolve_dev(vk, #sym); if (!vk->field) goto fail; } while (0)
+
+void* sage_gpu_vk_create(const SageGpuDeviceConfig* config, const SageGpuBackendOps** out_ops) {
+    VkBackend* vk = (VkBackend*)calloc(1u, sizeof(*vk));
+    const char* inst_exts[16];
+    uint32_t inst_ext_count = 0u;
+    VkFlags inst_flags = 0u;
+    VkApplicationInfo app_info;
+    VkInstanceCreateInfo ici;
+    VkPhysicalDevice phys_list[8];
+    uint32_t phys_count = 8u;
+    VkQueueFamilyProperties qprops[16];
+    uint32_t qcount = 16u;
+    VkPhysicalDevicePropertiesRaw props;
+    VkPhysicalDeviceFeaturesRaw feats;
+    VkExtensionProperties dev_exts[256];
+    uint32_t dev_ext_count = 256u;
+    const char* enabled_dev_exts[4];
+    uint32_t enabled_dev_ext_count = 0u;
+    int has_portability_subset = 0;
+    int has_swapchain_ext = 0;
+    float qprio = 1.0f;
+    VkDeviceQueueCreateInfo dqci;
+    VkDeviceCreateInfo dci;
+    VkCommandPoolCreateInfo cpci;
+    VkCommandBufferAllocateInfo cbai;
+    VkCommandBuffer cbs[2];
+    VkFenceCreateInfo fci;
+    VkSemaphoreCreateInfo smci;
+    VkDescriptorPoolSize pool_sizes[3];
+    VkDescriptorPoolCreateInfo dpci;
+    uint32_t i;
+
+    if (!vk) return NULL;
+    vk->host = config->host;
+    vk->present_mode = config->present_mode;
+    vk->vsync = config->vsync ? 1 : 0;
+    vk->memory_budget_bytes = config->memory_budget_bytes
+                                  ? config->memory_budget_bytes
+                                  : SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES;
+
+#if SAGE_VK_HAVE_DLOPEN
+    if (!vk->host.get_vk_proc_addr) {
+        static const char* const kLibNames[] = {
+#if defined(__APPLE__)
+            "libvulkan.1.dylib",
+            "/opt/homebrew/lib/libvulkan.1.dylib",
+            "/usr/local/lib/libvulkan.1.dylib",
+            "libMoltenVK.dylib",
+            "/opt/homebrew/lib/libMoltenVK.dylib",
+            "/usr/local/lib/libMoltenVK.dylib"
+#else
+            "libvulkan.so.1",
+            "libvulkan.so"
+#endif
+        };
+        for (i = 0u; i < sizeof(kLibNames) / sizeof(kLibNames[0]); ++i) {
+            vk->dl_handle = dlopen(kLibNames[i], RTLD_NOW | RTLD_LOCAL);
+            if (vk->dl_handle) {
+                vk->dl_gipa = (PFN_vkGetInstanceProcAddr)dlsym(vk->dl_handle, "vkGetInstanceProcAddr");
+                if (vk->dl_gipa) break;
+                dlclose(vk->dl_handle);
+                vk->dl_handle = NULL;
+            }
+        }
+    }
+#endif
+
+    vk->fpCreateInstance = (PFN_vkCreateInstance)vk_resolve_inst(vk, NULL, "vkCreateInstance");
+    vk->fpEnumerateInstanceExtensionProperties =
+        (PFN_vkEnumerateInstanceExtensionProperties)vk_resolve_inst(vk, NULL, "vkEnumerateInstanceExtensionProperties");
+    if (!vk->fpCreateInstance) goto fail;
+
+    if (vk->present_mode == SAGE_GPU_PRESENT_SWAPCHAIN && vk->host.get_vk_instance_extensions) {
+        uint32_t host_ext_count = 0u;
+        const char* const* host_exts = vk->host.get_vk_instance_extensions(vk->host.user_data, &host_ext_count);
+        for (i = 0u; i < host_ext_count && inst_ext_count < 14u; ++i) {
+            inst_exts[inst_ext_count++] = host_exts[i];
+        }
+    }
+
+    if (vk->fpEnumerateInstanceExtensionProperties) {
+        VkExtensionProperties avail[128];
+        uint32_t avail_count = 128u;
+        VkResult r_ext = vk->fpEnumerateInstanceExtensionProperties(NULL, &avail_count, avail);
+        if (r_ext == VK_SUCCESS || r_ext == VK_INCOMPLETE) {
+            for (i = 0u; i < avail_count; ++i) {
+                if (strcmp(avail[i].extensionName, "VK_KHR_portability_enumeration") == 0) {
+                    int already = 0;
+                    uint32_t k;
+                    for (k = 0u; k < inst_ext_count; ++k) {
+                        if (strcmp(inst_exts[k], "VK_KHR_portability_enumeration") == 0) already = 1;
+                    }
+                    if (!already && inst_ext_count < 16u) {
+                        inst_exts[inst_ext_count++] = "VK_KHR_portability_enumeration";
+                    }
+                    inst_flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+                    break;
+                }
+            }
+        }
+    }
+
+    memset(&app_info, 0, sizeof(app_info));
+    app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app_info.pApplicationName = "SAGE";
+    app_info.pEngineName = "SAGE";
+    app_info.apiVersion = VK_MAKE_API_VERSION(0u, 1u, 2u, 0u);
+
+    memset(&ici, 0, sizeof(ici));
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.flags = inst_flags;
+    ici.pApplicationInfo = &app_info;
+    ici.enabledExtensionCount = inst_ext_count;
+    ici.ppEnabledExtensionNames = inst_ext_count ? inst_exts : NULL;
+
+    if (vk->fpCreateInstance(&ici, NULL, &vk->instance) != VK_SUCCESS) {
+        app_info.apiVersion = VK_MAKE_API_VERSION(0u, 1u, 1u, 0u);
+        if (vk->fpCreateInstance(&ici, NULL, &vk->instance) != VK_SUCCESS) goto fail;
+    }
+
+    LOAD_INST(fpDestroyInstance, vkDestroyInstance);
+    LOAD_INST(fpEnumeratePhysicalDevices, vkEnumeratePhysicalDevices);
+    LOAD_INST(fpGetPhysicalDeviceProperties, vkGetPhysicalDeviceProperties);
+    LOAD_INST(fpGetPhysicalDeviceFeatures, vkGetPhysicalDeviceFeatures);
+    LOAD_INST(fpGetPhysicalDeviceQueueFamilyProperties, vkGetPhysicalDeviceQueueFamilyProperties);
+    LOAD_INST(fpGetPhysicalDeviceMemoryProperties, vkGetPhysicalDeviceMemoryProperties);
+    LOAD_INST(fpEnumerateDeviceExtensionProperties, vkEnumerateDeviceExtensionProperties);
+    LOAD_INST(fpCreateDevice, vkCreateDevice);
+    vk->fpGetDeviceProcAddr = (PFN_vkGetDeviceProcAddr)vk_resolve_inst(vk, vk->instance, "vkGetDeviceProcAddr");
+
+    if (vk->present_mode == SAGE_GPU_PRESENT_SWAPCHAIN && vk->host.create_vk_surface) {
+        if (vk->host.create_vk_surface(vk->host.user_data, vk->instance, &vk->surface) != SAGE_OK ||
+            vk->surface == VK_NULL_HANDLE) {
+            vk->present_mode = SAGE_GPU_PRESENT_OFFSCREEN;
+        } else {
+            vk->fpGetPhysicalDeviceSurfaceSupportKHR =
+                (PFN_vkGetPhysicalDeviceSurfaceSupportKHR)vk_resolve_inst(vk, vk->instance, "vkGetPhysicalDeviceSurfaceSupportKHR");
+            vk->fpGetPhysicalDeviceSurfaceCapabilitiesKHR =
+                (PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)vk_resolve_inst(vk, vk->instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+            vk->fpGetPhysicalDeviceSurfaceFormatsKHR =
+                (PFN_vkGetPhysicalDeviceSurfaceFormatsKHR)vk_resolve_inst(vk, vk->instance, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+            vk->fpGetPhysicalDeviceSurfacePresentModesKHR =
+                (PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)vk_resolve_inst(vk, vk->instance, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+        }
+    } else {
+        vk->present_mode = SAGE_GPU_PRESENT_OFFSCREEN;
+    }
+
+    {
+        VkResult r_pd = vk->fpEnumeratePhysicalDevices(vk->instance, &phys_count, phys_list);
+        if ((r_pd != VK_SUCCESS && r_pd != VK_INCOMPLETE) || phys_count == 0u) {
+            goto fail;
+        }
+    }
+
+    vk->phys = phys_list[0];
+    vk->fpGetPhysicalDeviceQueueFamilyProperties(vk->phys, &qcount, qprops);
+    vk->queue_family = UINT32_MAX;
+    for (i = 0u; i < qcount; ++i) {
+        VkBool32 present_ok = VK_TRUE;
+        if (!(qprops[i].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
+        if (vk->surface != VK_NULL_HANDLE && vk->fpGetPhysicalDeviceSurfaceSupportKHR) {
+            vk->fpGetPhysicalDeviceSurfaceSupportKHR(vk->phys, i, vk->surface, &present_ok);
+        }
+        if (present_ok) {
+            vk->queue_family = i;
+            vk->has_compute = (qprops[i].queueFlags & VK_QUEUE_COMPUTE_BIT) ? 1 : 0;
+            if (vk->has_compute) break;
+        }
+    }
+    if (vk->queue_family == UINT32_MAX) goto fail;
+
+    memset(&props, 0, sizeof(props));
+    vk->fpGetPhysicalDeviceProperties(vk->phys, &props);
+    snprintf(vk->device_name, sizeof(vk->device_name), "%s", props.deviceName);
+    snprintf(vk->api_version, sizeof(vk->api_version), "Vulkan %u.%u.%u",
+             (props.apiVersion >> 22) & 0x7Fu,
+             (props.apiVersion >> 12) & 0x3FFu,
+             props.apiVersion & 0xFFFu);
+
+    memset(&feats, 0, sizeof(feats));
+    vk->fpGetPhysicalDeviceFeatures(vk->phys, &feats);
+    vk->has_astc = feats.features[21] ? 1 : 0;
+    vk->fpGetPhysicalDeviceMemoryProperties(vk->phys, &vk->mem_props);
+
+    {
+        VkResult r_dext = vk->fpEnumerateDeviceExtensionProperties(vk->phys, NULL, &dev_ext_count, dev_exts);
+        if (r_dext == VK_SUCCESS || r_dext == VK_INCOMPLETE) {
+            for (i = 0u; i < dev_ext_count; ++i) {
+                if (strcmp(dev_exts[i].extensionName, "VK_KHR_portability_subset") == 0)
+                    has_portability_subset = 1;
+                if (strcmp(dev_exts[i].extensionName, "VK_KHR_swapchain") == 0)
+                    has_swapchain_ext = 1;
+            }
+        }
+    }
+    if (has_portability_subset) enabled_dev_exts[enabled_dev_ext_count++] = "VK_KHR_portability_subset";
+    if (vk->surface != VK_NULL_HANDLE && has_swapchain_ext) {
+        enabled_dev_exts[enabled_dev_ext_count++] = "VK_KHR_swapchain";
+    } else if (vk->surface != VK_NULL_HANDLE) {
+        vk->present_mode = SAGE_GPU_PRESENT_OFFSCREEN;
+    }
+
+    memset(&dqci, 0, sizeof(dqci));
+    dqci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    dqci.queueFamilyIndex = vk->queue_family;
+    dqci.queueCount = 1u;
+    dqci.pQueuePriorities = &qprio;
+
+    memset(&dci, 0, sizeof(dci));
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = 1u;
+    dci.pQueueCreateInfos = &dqci;
+    dci.enabledExtensionCount = enabled_dev_ext_count;
+    dci.ppEnabledExtensionNames = enabled_dev_ext_count ? enabled_dev_exts : NULL;
+
+    if (vk->fpCreateDevice(vk->phys, &dci, NULL, &vk->device) != VK_SUCCESS) goto fail;
+
+    LOAD_DEV(fpDestroyDevice, vkDestroyDevice);
+    LOAD_DEV(fpGetDeviceQueue, vkGetDeviceQueue);
+    LOAD_DEV(fpDeviceWaitIdle, vkDeviceWaitIdle);
+    LOAD_DEV(fpQueueSubmit, vkQueueSubmit);
+    LOAD_DEV(fpQueueWaitIdle, vkQueueWaitIdle);
+    LOAD_DEV(fpCreateCommandPool, vkCreateCommandPool);
+    LOAD_DEV(fpDestroyCommandPool, vkDestroyCommandPool);
+    LOAD_DEV(fpAllocateCommandBuffers, vkAllocateCommandBuffers);
+    LOAD_DEV(fpResetCommandBuffer, vkResetCommandBuffer);
+    LOAD_DEV(fpBeginCommandBuffer, vkBeginCommandBuffer);
+    LOAD_DEV(fpEndCommandBuffer, vkEndCommandBuffer);
+    LOAD_DEV(fpCreateFence, vkCreateFence);
+    LOAD_DEV(fpDestroyFence, vkDestroyFence);
+    LOAD_DEV(fpWaitForFences, vkWaitForFences);
+    LOAD_DEV(fpResetFences, vkResetFences);
+    LOAD_DEV(fpCreateSemaphore, vkCreateSemaphore);
+    LOAD_DEV(fpDestroySemaphore, vkDestroySemaphore);
+    LOAD_DEV(fpCreateBuffer, vkCreateBuffer);
+    LOAD_DEV(fpDestroyBuffer, vkDestroyBuffer);
+    LOAD_DEV(fpGetBufferMemoryRequirements, vkGetBufferMemoryRequirements);
+    LOAD_DEV(fpBindBufferMemory, vkBindBufferMemory);
+    LOAD_DEV(fpCreateImage, vkCreateImage);
+    LOAD_DEV(fpDestroyImage, vkDestroyImage);
+    LOAD_DEV(fpGetImageMemoryRequirements, vkGetImageMemoryRequirements);
+    LOAD_DEV(fpBindImageMemory, vkBindImageMemory);
+    LOAD_DEV(fpCreateImageView, vkCreateImageView);
+    LOAD_DEV(fpDestroyImageView, vkDestroyImageView);
+    LOAD_DEV(fpCreateSampler, vkCreateSampler);
+    LOAD_DEV(fpDestroySampler, vkDestroySampler);
+    LOAD_DEV(fpAllocateMemory, vkAllocateMemory);
+    LOAD_DEV(fpFreeMemory, vkFreeMemory);
+    LOAD_DEV(fpMapMemory, vkMapMemory);
+    LOAD_DEV(fpUnmapMemory, vkUnmapMemory);
+    LOAD_DEV(fpCreateShaderModule, vkCreateShaderModule);
+    LOAD_DEV(fpDestroyShaderModule, vkDestroyShaderModule);
+    LOAD_DEV(fpCreateRenderPass, vkCreateRenderPass);
+    LOAD_DEV(fpDestroyRenderPass, vkDestroyRenderPass);
+    LOAD_DEV(fpCreateFramebuffer, vkCreateFramebuffer);
+    LOAD_DEV(fpDestroyFramebuffer, vkDestroyFramebuffer);
+    LOAD_DEV(fpCreateDescriptorSetLayout, vkCreateDescriptorSetLayout);
+    LOAD_DEV(fpDestroyDescriptorSetLayout, vkDestroyDescriptorSetLayout);
+    LOAD_DEV(fpCreateDescriptorPool, vkCreateDescriptorPool);
+    LOAD_DEV(fpDestroyDescriptorPool, vkDestroyDescriptorPool);
+    LOAD_DEV(fpResetDescriptorPool, vkResetDescriptorPool);
+    LOAD_DEV(fpAllocateDescriptorSets, vkAllocateDescriptorSets);
+    LOAD_DEV(fpUpdateDescriptorSets, vkUpdateDescriptorSets);
+    vk->fpCreatePipelineCache = (PFN_vkCreatePipelineCache)vk_resolve_dev(vk, "vkCreatePipelineCache");
+    vk->fpDestroyPipelineCache = (PFN_vkDestroyPipelineCache)vk_resolve_dev(vk, "vkDestroyPipelineCache");
+    vk->fpGetPipelineCacheData = (PFN_vkGetPipelineCacheData)vk_resolve_dev(vk, "vkGetPipelineCacheData");
+    LOAD_DEV(fpCreatePipelineLayout, vkCreatePipelineLayout);
+    LOAD_DEV(fpDestroyPipelineLayout, vkDestroyPipelineLayout);
+    LOAD_DEV(fpCreateGraphicsPipelines, vkCreateGraphicsPipelines);
+    LOAD_DEV(fpCreateComputePipelines, vkCreateComputePipelines);
+    LOAD_DEV(fpDestroyPipeline, vkDestroyPipeline);
+    LOAD_DEV(fpCmdBeginRenderPass, vkCmdBeginRenderPass);
+    LOAD_DEV(fpCmdNextSubpass, vkCmdNextSubpass);
+    LOAD_DEV(fpCmdEndRenderPass, vkCmdEndRenderPass);
+    LOAD_DEV(fpCmdSetViewport, vkCmdSetViewport);
+    LOAD_DEV(fpCmdSetScissor, vkCmdSetScissor);
+    LOAD_DEV(fpCmdBindPipeline, vkCmdBindPipeline);
+    LOAD_DEV(fpCmdBindDescriptorSets, vkCmdBindDescriptorSets);
+    LOAD_DEV(fpCmdPushConstants, vkCmdPushConstants);
+    LOAD_DEV(fpCmdBindVertexBuffers, vkCmdBindVertexBuffers);
+    LOAD_DEV(fpCmdBindIndexBuffer, vkCmdBindIndexBuffer);
+    LOAD_DEV(fpCmdDraw, vkCmdDraw);
+    LOAD_DEV(fpCmdDrawIndexed, vkCmdDrawIndexed);
+    LOAD_DEV(fpCmdDispatch, vkCmdDispatch);
+    LOAD_DEV(fpCmdPipelineBarrier, vkCmdPipelineBarrier);
+    LOAD_DEV(fpCmdCopyBufferToImage, vkCmdCopyBufferToImage);
+    LOAD_DEV(fpCmdCopyImageToBuffer, vkCmdCopyImageToBuffer);
+
+    if (vk->present_mode == SAGE_GPU_PRESENT_SWAPCHAIN) {
+        LOAD_DEV(fpCreateSwapchainKHR, vkCreateSwapchainKHR);
+        LOAD_DEV(fpDestroySwapchainKHR, vkDestroySwapchainKHR);
+        LOAD_DEV(fpGetSwapchainImagesKHR, vkGetSwapchainImagesKHR);
+        LOAD_DEV(fpAcquireNextImageKHR, vkAcquireNextImageKHR);
+        LOAD_DEV(fpQueuePresentKHR, vkQueuePresentKHR);
+    }
+
+    vk->fpGetDeviceQueue(vk->device, vk->queue_family, 0u, &vk->queue);
+
+    memset(&cpci, 0, sizeof(cpci));
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cpci.queueFamilyIndex = vk->queue_family;
+    if (vk->fpCreateCommandPool(vk->device, &cpci, NULL, &vk->cmd_pool) != VK_SUCCESS) goto fail;
+
+    memset(&cbai, 0, sizeof(cbai));
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = vk->cmd_pool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 2u;
+    if (vk->fpAllocateCommandBuffers(vk->device, &cbai, cbs) != VK_SUCCESS) goto fail;
+    vk->cmd = cbs[0];
+    vk->util_cmd = cbs[1];
+
+    memset(&fci, 0, sizeof(fci));
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    if (vk->fpCreateFence(vk->device, &fci, NULL, &vk->fence) != VK_SUCCESS) goto fail;
+    fci.flags = 0u;
+    if (vk->fpCreateFence(vk->device, &fci, NULL, &vk->util_fence) != VK_SUCCESS) goto fail;
+
+    memset(&smci, 0, sizeof(smci));
+    smci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    if (vk->fpCreateSemaphore(vk->device, &smci, NULL, &vk->img_avail_sem) != VK_SUCCESS ||
+        vk->fpCreateSemaphore(vk->device, &smci, NULL, &vk->render_done_sem) != VK_SUCCESS) goto fail;
+
+    pool_sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    pool_sizes[0].descriptorCount = 128u;
+    pool_sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    pool_sizes[1].descriptorCount = 128u;
+    pool_sizes[2].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    pool_sizes[2].descriptorCount = 128u;
+    memset(&dpci, 0, sizeof(dpci));
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = 128u;
+    dpci.poolSizeCount = 3u;
+    dpci.pPoolSizes = pool_sizes;
+    if (vk->fpCreateDescriptorPool(vk->device, &dpci, NULL, &vk->desc_pool) != VK_SUCCESS) goto fail;
+    (void)vk_pipeline_cache_load(vk, NULL, 0u);
+
+    if (vk->present_mode == SAGE_GPU_PRESENT_SWAPCHAIN) {
+        int32_t w = config->surface_width > 0 ? config->surface_width : 960;
+        int32_t h = config->surface_height > 0 ? config->surface_height : 540;
+        if (vk->host.get_drawable_size) vk->host.get_drawable_size(vk->host.user_data, &w, &h);
+        if (vk_create_swapchain_objects(vk, w, h, vk->vsync) != SAGE_OK) goto fail;
+    } else {
+        vk->swapchain_w = config->surface_width > 0 ? config->surface_width : 0;
+        vk->swapchain_h = config->surface_height > 0 ? config->surface_height : 0;
+    }
+
+    *out_ops = &kVkOps;
+    return vk;
+
+fail:
+    vk_destroy(vk);
+    return NULL;
+}
