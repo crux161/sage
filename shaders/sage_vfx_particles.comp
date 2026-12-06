@@ -1,0 +1,61 @@
+#version 450
+/*
+ * SAGE M12 GPU Compute Particle Integrator (Valhall / Mali-G610 64-thread workgroup).
+ */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct Particle {
+    vec4 pos_age;
+    vec4 vel_life;
+    vec4 color_rgba;
+    vec4 size_kind_g;
+};
+
+layout(std430, set = 0, binding = 0) buffer ParticleBuf {
+    Particle items[];
+};
+
+layout(push_constant) uniform ParticlePush {
+    float dt;
+    float wind_x;
+    float wind_z;
+    uint count;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.count) return;
+    Particle p = items[idx];
+    float kind = p.size_kind_g.y;
+    if (kind < 0.5) return;
+
+    p.pos_age.w += pc.dt;
+    if (p.pos_age.w >= p.vel_life.w) {
+        p.size_kind_g.y = 0.0;
+        items[idx] = p;
+        return;
+    }
+
+    float g = -9.81 * p.size_kind_g.z;
+    float drag = max(0.0, 1.0 - p.size_kind_g.w * pc.dt);
+    p.vel_life.y += g * pc.dt;
+    p.vel_life.x = (p.vel_life.x + pc.wind_x * 0.15 * pc.dt) * drag;
+    p.vel_life.z = (p.vel_life.z + pc.wind_z * 0.15 * pc.dt) * drag;
+    p.pos_age.xyz += p.vel_life.xyz * pc.dt;
+
+    /* Ground bounce for sparks & debris */
+    if (p.pos_age.y < 0.05) {
+        if (kind > 2.5 && kind < 3.5) {
+            p.pos_age.y = 0.05;
+            p.vel_life.y = abs(p.vel_life.y) * 0.45;
+            p.vel_life.xz *= 0.72;
+        } else if (kind < 1.5) {
+            p.size_kind_g.y = 0.0;
+        } else {
+            p.pos_age.y = 0.05;
+            p.vel_life.y = 0.0;
+        }
+    }
+
+    items[idx] = p;
+}

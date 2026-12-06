@@ -200,3 +200,140 @@ uint64_t sage_platform_kumo_budget_bytes(const SagePlatform* platform) {
 }
 
 #endif
+
+/* =========================================================================
+ * KUMO / RK3588 Custom-OS Ink Bring-Up HAL & Golden-Frame CRC32 Parity
+ * =========================================================================*/
+#include <string.h>
+#include <time.h>
+
+typedef struct SageKumoInkBackend {
+    SageAllocator allocator;
+    int32_t width;
+    int32_t height;
+    uint32_t last_crc32;
+    uint64_t frames_presented;
+    uint64_t fallback_ticks;
+} SageKumoInkBackend;
+
+static uint32_t kumo_ink_crc32_bytes(const uint8_t* data, size_t len) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0u; i < len; ++i) {
+        crc ^= (uint32_t)data[i];
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
+static SageResult kumo_ink_poll(void* backend, SageInput* input, int* out_quit, int* out_resized) {
+    (void)backend; (void)input;
+    if (out_quit) *out_quit = 0;
+    if (out_resized) *out_resized = 0;
+    return SAGE_OK;
+}
+
+static void kumo_ink_output_size(void* backend, int32_t* w, int32_t* h, float* scale) {
+    const SageKumoInkBackend* k = (const SageKumoInkBackend*)backend;
+    if (w) *w = k ? k->width : 320;
+    if (h) *h = k ? k->height : 180;
+    if (scale) *scale = 1.0f;
+}
+
+static SageVsyncMode kumo_ink_vsync(void* backend, SageVsyncMode req) { (void)backend; return req; }
+static SageVsyncMode kumo_ink_get_vsync(void* backend) { (void)backend; return SAGE_VSYNC_OFF; }
+
+static SageResult kumo_ink_present(void* backend,
+                                   const uint8_t* pixels,
+                                   int32_t width,
+                                   int32_t height,
+                                   int32_t stride_bytes,
+                                   const SageRectF* dst_viewport,
+                                   const char* const* overlay_lines,
+                                   uint32_t overlay_line_count) {
+    SageKumoInkBackend* k = (SageKumoInkBackend*)backend;
+    (void)dst_viewport; (void)overlay_lines; (void)overlay_line_count;
+    if (!k || !pixels || width <= 0 || height <= 0) return SAGE_ERR_ARGUMENT;
+    int32_t stride = (stride_bytes > 0) ? stride_bytes : (width * 4);
+    uint32_t crc = 0xFFFFFFFFu;
+    for (int32_t y = 0; y < height; ++y) {
+        const uint8_t* row = pixels + (size_t)y * (size_t)stride;
+        for (int32_t x = 0; x < width * 4; ++x) {
+            crc ^= (uint32_t)row[x];
+            for (int b = 0; b < 8; ++b) {
+                uint32_t mask = (uint32_t)-(int32_t)(crc & 1u);
+                crc = (crc >> 1) ^ (0xEDB88320u & mask);
+            }
+        }
+    }
+    k->last_crc32 = ~crc;
+    k->frames_presented++;
+    return SAGE_OK;
+}
+
+static uint64_t kumo_ink_time_ns(void* backend) {
+    SageKumoInkBackend* k = (SageKumoInkBackend*)backend;
+#if defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    }
+#endif
+    if (k) {
+        k->fallback_ticks += 16666667ull;
+        return k->fallback_ticks;
+    }
+    return 0u;
+}
+
+static void kumo_ink_destroy(void* backend) {
+    SageKumoInkBackend* k = (SageKumoInkBackend*)backend;
+    if (!k) return;
+    SageAllocator alloc = k->allocator;
+    sage_free(&alloc, k);
+}
+
+static const SagePlatformOps kSageKumoInkOps = {
+    "kumo-ink",
+    kumo_ink_poll,
+    kumo_ink_output_size,
+    kumo_ink_vsync,
+    kumo_ink_get_vsync,
+    kumo_ink_present,
+    kumo_ink_time_ns,
+    NULL, NULL, NULL, NULL,
+    NULL, NULL, NULL, NULL,
+    NULL, NULL, NULL,
+    kumo_ink_destroy
+};
+
+SagePlatform* sage_platform_kumo_ink_create(int32_t width,
+                                            int32_t height,
+                                            const SageAllocator* allocator) {
+    SageAllocator alloc = allocator ? *allocator : sage_allocator_default();
+    SageKumoInkBackend* k = (SageKumoInkBackend*)sage_calloc(&alloc, 1u, sizeof(*k));
+    if (!k) return NULL;
+    k->allocator = alloc;
+    k->width = width > 16 ? width : 320;
+    k->height = height > 16 ? height : 180;
+    SagePlatform* p = sage_platform_create(&kSageKumoInkOps, k, &alloc);
+    if (!p) {
+        sage_free(&alloc, k);
+        return NULL;
+    }
+    (void)kumo_ink_crc32_bytes;
+    return p;
+}
+
+uint32_t sage_platform_kumo_golden_crc32(const SagePlatform* platform,
+                                         uint64_t* out_frames_presented) {
+    if (!platform) return 0u;
+    const char* name = sage_platform_name(platform);
+    if (!name || strcmp(name, "kumo-ink") != 0) return 0u;
+    const SageKumoInkBackend* k = (const SageKumoInkBackend*)sage_platform_backend(platform);
+    if (!k) return 0u;
+    if (out_frames_presented) *out_frames_presented = k->frames_presented;
+    return k->last_crc32;
+}

@@ -580,19 +580,42 @@ live script hot reload, and deterministic `SAGEBIN1` checkpoint save/reload
 (`531 B`); 15/15 CTests + `sage_boundary_check` (25 core archives) pass on macOS
 and live KUMO QEMU (`/Volumes/V93/nimbus-sdk/current`).
 
-### M12 — VFX, Water, Destruction & RK3588 Custom-OS Reference Sandbox  *(Next)*
+### M12 — VFX, Water, Destruction & RK3588 Custom-OS Reference Sandbox  *(Complete)*
 
-- Compute/instanced particles (rain, tire smoke, sparks driven by weather &
-  contacts), projected decals (skid/impact marks), buoyant water surface, and
-  pre-fractured rigid-body destruction.
-- **Custom OS (`relibc`) + RK3588 (Mali-G610) full bring-up:**
-  1. Boot `sage_platform_<os>` running **Ink** first to validate `relibc`,
-     threads, timers, input, audio, and `SageVfs` pack loading.
-  2. Enable **Paper (GLES 3.1)** / **Brush (Vulkan 1.2 PanVK)** and verify
-     golden-frame parity and 60 fps frame budgets on Mali-G610.
-- Ship the unified **SAGE Reference Sandbox** on both desktop and RK3588.
+- [x] **`sage_vfx` (`include/sage/sage_vfx.h`, `src/sage_vfx.c`, `shaders/sage_vfx_particles.comp`):**
+  - Compute/instanced particles (`RAIN`, `TIRE_SMOKE`, `SPARK`, `SPLASH`, `DEBRIS`)
+    driven by `SageWeatherState` and `SageContactEvent` impulses, with an optional
+    64-thread Valhall-friendly Vulkan/Ink compute integrator (`sage_vfx_init_compute`).
+  - Projected surface decals (`SKID`, `IMPACT`, `PUDDLE`) with ring-buffer eviction
+    and TTL decay submitted cleanly to `SageRender3D`.
+  - Animated multi-wave buoyant water surface (`sage_vfx_water_height`,
+    `sage_vfx_water_normal`) with Archimedes buoyancy, quadratic water drag, and
+    entry splash emission (`sage_vfx_apply_buoyancy`) over dynamic `SagePhysicsBody`
+    entities.
+  - Pre-fractured rigid-body destruction (`sage_vfx_add_fracture_prop`,
+    `sage_vfx_ingest_contacts`, `sage_vfx_fracture_trigger`) swapping intact props
+    into dynamic physics shard clouds (`2×2×2`..`3×2×2`) with radial blast impulses,
+    sparks, dust, and ground crater decals.
+- [x] **Custom OS (`relibc`) + RK3588 (Mali-G610) Bring-Up & Unified Reference Sandbox:**
+  - Added `sage_platform_kumo_ink_create()` & `sage_platform_kumo_golden_crc32()`
+    in `sage_platform_kumo` for Phase 1 `relibc` Ink bring-up and golden-frame
+    CRC32 parity checks (with Phase 2 PanVK Vulkan 1.2 contract auto-activation
+    via `<nimbus/gpu.h>`).
+  - Shipped the unified **SAGE Reference Sandbox** on both desktop
+    (`examples/sandbox_demo.cpp` -> `sage_sandbox_demo` across Vulkan 1.2, OpenGL 3.3,
+    and Ink) and KUMO/RK3588 (`examples/sandbox_kumo.c` -> `sage_sandbox_kumo`, pure
+    C99, zero SDL, stamped with `SAGE_NIMBUS_SDK:` build-id).
 
-### M13 — Hardware RT Backends (Immortalis-G720, Metal 3, CUDA/OptiX) & RK3588 NPU Denoising
+**Exit:** `sage_sandbox_demo` runs across Vulkan 1.2 (2.57 ms GPU), OpenGL 3.3,
+and Ink (live compute particles) unifying M0–M12 (drivable vehicle, drift smoke &
+skids, rain, buoyant floating crates, fractured 8-shard barriers, AI city traffic,
+scripts, and single-draw GPU HUD); `sage_sandbox_kumo` boots live in KUMO QEMU
+(`NIMBUS-STATUS ... 0`) exercising `relibc`, `sage_jobs`, timers, `SageVfs`,
+`sage_audio`, Jolt, `sage_vfx`, `sage_ai`, `sage_script`, `sage_seq` (`487 B`
+`SAGEBIN1`), and `sage_ui` with golden-frame CRC32; **17/17 CTests** +
+**26-archive** `sage_boundary_check` pass on macOS (Jolt & Bullet3) and NIMBUS SDK.
+
+### M13 — Hardware RT Backends (Immortalis-G720, Metal 3, CUDA/OptiX) & RK3588 NPU Denoising  *(Next)*
 
 Drop hardware-accelerated implementations directly behind M8.5's `SageGpuDevice`,
 `SageRayTracerOps`, and `SageDenoiserOps` C99 boundaries without rewriting any

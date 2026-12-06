@@ -141,18 +141,26 @@ retained HUD/menu/radar/inspector layer batching SDF glyph text and quads into a
 single `sage_gpu` draw call; and a multi-track timeline sequencer with
 `XXH64`-verified `SAGEBIN1` deterministic checkpoints (`sage_mission_demo`).
 
+`sage_vfx` ([sage_vfx.h](include/sage/sage_vfx.h)) and the unified Reference
+Sandboxes (`sage_sandbox_demo` on desktop, `sage_sandbox_kumo` on KUMO/RK3588)
+deliver M12 VFX, Water, Destruction & Custom-OS Bring-Up: compute/instanced
+particles (rain, tire smoke, sparks, splashes, debris), projected decals,
+buoyant multi-wave water with Archimedes buoyancy/drag, pre-fractured
+rigid-body destruction, and `sage_platform_kumo_ink_create()` golden-frame
+CRC32 bring-up on `relibc`/KUMO.
+
 Build the subsystems and SDL3 demos (`sage_sdl3_demo`, `sage_arena3d_demo`,
 `sage_sky_demo`, `sage_vehicle_demo`, `sage_ragdoll_demo`, `sage_audio_demo`,
-`sage_rt_demo`, `sage_openworld_demo`, `sage_city_demo`, and
-`sage_mission_demo`) with:
+`sage_rt_demo`, `sage_openworld_demo`, `sage_city_demo`, `sage_mission_demo`,
+`sage_sandbox_demo`, and `sage_sandbox_kumo`) with:
 
 ```sh
 cmake -S . -B build \
   -DCMAKE_PREFIX_PATH="$(brew --prefix sdl3)" \
   -DSAGE_BUILD_SDL3_DEMO=ON \
   -DSAGE_BUILD_SDL3_AUDIO=ON
-cmake --build build --target sage_sdl3_demo sage_arena3d_demo sage_sky_demo sage_vehicle_demo sage_ragdoll_demo sage_audio_demo sage_rt_demo sage_openworld_demo sage_city_demo sage_mission_demo
-./build/sage_mission_demo --backend=vulkan
+cmake --build build --target sage_sdl3_demo sage_arena3d_demo sage_sky_demo sage_vehicle_demo sage_ragdoll_demo sage_audio_demo sage_rt_demo sage_openworld_demo sage_city_demo sage_mission_demo sage_sandbox_demo sage_sandbox_kumo
+./build/sage_sandbox_demo --backend=vulkan
 ```
 
 For a build without SDL3, leave both SDL3 options off and build/test the core targets:

@@ -30,6 +30,23 @@ extern "C" {
 SagePlatform* sage_platform_kumo_create(void* nimbus_gpu, const SageAllocator* allocator);
 
 /*
+ * Creates a standalone KUMO/relibc-compatible Ink bring-up platform backed by
+ * `clock_gettime(CLOCK_MONOTONIC)` and an internal RGBA8 capture buffer (zero
+ * SDL / windowing dependencies). Used for M12 Phase 1 bring-up on KUMO QEMU /
+ * RK3588 and golden-frame parity verification before enabling PanVK Vulkan 1.2.
+ */
+SagePlatform* sage_platform_kumo_ink_create(int32_t width,
+                                            int32_t height,
+                                            const SageAllocator* allocator);
+
+/*
+ * Returns the CRC32 golden-frame hash of the most recent RGBA8 frame presented
+ * through `sage_platform_kumo_ink_create()`, plus presented frame count.
+ */
+uint32_t sage_platform_kumo_golden_crc32(const SagePlatform* platform,
+                                         uint64_t* out_frames_presented);
+
+/*
  * Returns the device memory budget reported by `nimbus_gpu_budget_bytes()` for
  * a KUMO platform (contract R21), or 0 if not a KUMO GPU platform.
  */

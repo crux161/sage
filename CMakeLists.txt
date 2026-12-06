@@ -401,6 +401,12 @@ target_compile_features(sage_seq PUBLIC c_std_99)
 set_target_properties(sage_seq PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_seq PUBLIC sage_script sage_render3d sage_sky sage_audio sage_asset sage_platform sage_ecs)
 
+add_library(sage_vfx STATIC src/sage_vfx.c)
+target_include_directories(sage_vfx PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_vfx PUBLIC c_std_99)
+set_target_properties(sage_vfx PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_vfx PUBLIC sage_render3d sage_sky sage_phys sage_asset sage_gpu sage_platform sage_ecs)
+
 # ---------------------------------------------------------------------------
 # Offline asset compiler & .sagepack archive builder (host tool)
 # ---------------------------------------------------------------------------
@@ -580,6 +586,10 @@ if(NOT CMAKE_CROSSCOMPILING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.frag"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.frag.glsl330"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.frag.essl310"
+            --shader shaders/vfx_particles.comp comp
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_vfx_particles.comp"
+                "-"
+                "-"
             --texture textures/cloud_map "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cloud_map.png"
             --texture textures/terrain_splat "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/terrain_splat.png"
             --subpack subpacks/sprites.sagepack "${SAGE_SPRITES_SUBPACK_FILE}"
@@ -647,6 +657,7 @@ if(NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.frag"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.frag.glsl330"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.frag.essl310"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_vfx_particles.comp"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cloud_map.png"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/impact.wav"
@@ -805,7 +816,24 @@ if(SAGE_BUILD_SDL3_DEMO)
     if(TARGET sage_demo_pack)
         add_dependencies(sage_mission_demo sage_demo_pack)
     endif()
+
+    add_executable(sage_sandbox_demo examples/sandbox_demo.cpp)
+    target_compile_features(sage_sandbox_demo PRIVATE cxx_std_11)
+    set_target_properties(sage_sandbox_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_sandbox_demo)
+    target_compile_definitions(sage_sandbox_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_sandbox_demo PRIVATE sage_platform_sdl3 sage_vfx sage_vehicle sage_seq sage_ui sage_script sage_ai sage_sky sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_sandbox_demo sage_demo_pack)
+    endif()
 endif()
+
+# Unified KUMO / RK3588 Custom-OS Reference Sandbox (zero SDL, pure C99)
+add_executable(sage_sandbox_kumo examples/sandbox_kumo.c)
+target_compile_features(sage_sandbox_kumo PRIVATE c_std_99)
+set_target_properties(sage_sandbox_kumo PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_sandbox_kumo PRIVATE sage_vfx sage_seq sage_ui sage_script sage_ai sage_sky sage_audio sage_phys sage_platform sage_ecs)
 
 # ---------------------------------------------------------------------------
 # Unit tests & ABI/symbol portability gate
@@ -931,6 +959,12 @@ if(SAGE_BUILD_TESTS)
     target_link_libraries(sage_m11_test PRIVATE sage_seq sage_ui sage_script sage_sky sage_audio sage_asset sage_ecs)
     add_test(NAME sage_m11_test COMMAND sage_m11_test)
 
+    add_executable(sage_vfx_test tests/sage_vfx_test.c)
+    target_compile_features(sage_vfx_test PRIVATE c_std_99)
+    target_link_libraries(sage_vfx_test PRIVATE sage_vfx sage_sky sage_phys sage_gpu sage_platform sage_ecs)
+    add_test(NAME sage_vfx_test COMMAND sage_vfx_test)
+    add_test(NAME sage_sandbox_kumo_test COMMAND sage_sandbox_kumo)
+
     set(SAGE_CORE_ARCHIVE_FILES
         "$<TARGET_FILE:sage_ecs>"
         "$<TARGET_FILE:sage_jobs>"
@@ -957,6 +991,7 @@ if(SAGE_BUILD_TESTS)
         "$<TARGET_FILE:sage_script>"
         "$<TARGET_FILE:sage_ui>"
         "$<TARGET_FILE:sage_seq>"
+        "$<TARGET_FILE:sage_vfx>"
     )
     string(JOIN " " SAGE_CORE_ARCHIVES_ARG ${SAGE_CORE_ARCHIVE_FILES})
     add_test(
