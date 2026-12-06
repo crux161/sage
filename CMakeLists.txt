@@ -377,6 +377,30 @@ target_compile_features(sage_ai PUBLIC c_std_99)
 set_target_properties(sage_ai PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_ai PUBLIC sage_stream sage_sky sage_render3d sage_phys sage_platform sage_ecs)
 
+add_library(sage_script STATIC src/sage_script.c)
+target_include_directories(sage_script
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/xxhash
+)
+target_compile_features(sage_script PUBLIC c_std_99)
+set_target_properties(sage_script PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_script PUBLIC sage_platform sage_ecs)
+
+add_library(sage_ui STATIC src/sage_ui.c)
+target_include_directories(sage_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(sage_ui PUBLIC c_std_99)
+set_target_properties(sage_ui PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_ui PUBLIC sage_asset sage_gpu sage_platform sage_ecs)
+
+add_library(sage_seq STATIC src/sage_seq.c)
+target_include_directories(sage_seq
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/xxhash
+)
+target_compile_features(sage_seq PUBLIC c_std_99)
+set_target_properties(sage_seq PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_seq PUBLIC sage_script sage_render3d sage_sky sage_audio sage_asset sage_platform sage_ecs)
+
 # ---------------------------------------------------------------------------
 # Offline asset compiler & .sagepack archive builder (host tool)
 # ---------------------------------------------------------------------------
@@ -548,6 +572,14 @@ if(NOT CMAKE_CROSSCOMPILING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_rt_svgf.comp"
                 "-"
                 "-"
+            --shader shaders/ui.vert vert
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.vert.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.vert.essl310"
+            --shader shaders/ui.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.frag.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.frag.essl310"
             --texture textures/cloud_map "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cloud_map.png"
             --texture textures/terrain_splat "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/terrain_splat.png"
             --subpack subpacks/sprites.sagepack "${SAGE_SPRITES_SUBPACK_FILE}"
@@ -609,6 +641,12 @@ if(NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_comp.frag"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_rt_trace.comp"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_rt_svgf.comp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.vert"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.vert.glsl330"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.vert.essl310"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.frag.glsl330"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.frag.essl310"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cloud_map.png"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/impact.wav"
@@ -756,6 +794,17 @@ if(SAGE_BUILD_SDL3_DEMO)
     if(TARGET sage_demo_pack)
         add_dependencies(sage_city_demo sage_demo_pack)
     endif()
+
+    add_executable(sage_mission_demo examples/mission_demo.cpp)
+    target_compile_features(sage_mission_demo PRIVATE cxx_std_11)
+    set_target_properties(sage_mission_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_mission_demo)
+    target_compile_definitions(sage_mission_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_mission_demo PRIVATE sage_platform_sdl3 sage_seq sage_ui sage_script sage_ai sage_sky sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_mission_demo sage_demo_pack)
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -877,6 +926,11 @@ if(SAGE_BUILD_TESTS)
     target_link_libraries(sage_ai_test PRIVATE sage_ai sage_stream sage_sky sage_phys sage_ecs)
     add_test(NAME sage_ai_test COMMAND sage_ai_test)
 
+    add_executable(sage_m11_test tests/sage_m11_test.c)
+    target_compile_features(sage_m11_test PRIVATE c_std_99)
+    target_link_libraries(sage_m11_test PRIVATE sage_seq sage_ui sage_script sage_sky sage_audio sage_asset sage_ecs)
+    add_test(NAME sage_m11_test COMMAND sage_m11_test)
+
     set(SAGE_CORE_ARCHIVE_FILES
         "$<TARGET_FILE:sage_ecs>"
         "$<TARGET_FILE:sage_jobs>"
@@ -900,6 +954,9 @@ if(SAGE_BUILD_TESTS)
         "$<TARGET_FILE:sage_rt>"
         "$<TARGET_FILE:sage_stream>"
         "$<TARGET_FILE:sage_ai>"
+        "$<TARGET_FILE:sage_script>"
+        "$<TARGET_FILE:sage_ui>"
+        "$<TARGET_FILE:sage_seq>"
     )
     string(JOIN " " SAGE_CORE_ARCHIVES_ARG ${SAGE_CORE_ARCHIVE_FILES})
     add_test(

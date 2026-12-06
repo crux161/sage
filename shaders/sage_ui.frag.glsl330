@@ -1,0 +1,22 @@
+#version 330 core
+uniform sampler2D u_tex0;
+
+in vec2 v_uv;
+in vec4 v_color;
+in float v_sdf;
+
+out vec4 out_rgba;
+
+void main() {
+    vec4 tex = texture(u_tex0, v_uv);
+    float alpha = v_color.a;
+    if (v_sdf > 0.5) {
+        float dist = tex.a;
+        float w = max(fwidth(dist), 0.04);
+        alpha *= smoothstep(0.5 - w, 0.5 + w, dist);
+    } else {
+        alpha *= tex.a;
+    }
+    if (alpha < 0.01) discard;
+    out_rgba = vec4(v_color.rgb, alpha);
+}

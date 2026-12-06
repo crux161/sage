@@ -132,17 +132,27 @@ LOS & audio stimulus perception, data-oriented `SageUtilityTree` evaluation, and
 cell/radius-coupled ambient pedestrians & signaled lane-graph traffic reacting
 to horns, collisions, and `SageWeatherState` (`sage_city_demo`).
 
+`sage_script` ([sage_script.h](include/sage/sage_script.h)), `sage_ui`
+([sage_ui.h](include/sage/sage_ui.h)), and `sage_seq`
+([sage_seq.h](include/sage/sage_seq.h)) deliver M11 Gameplay Scripting, UI &
+Cinematics: a pure-C99 bytecode VM with 64-bit `XXH64` hash-dispatched natives,
+cooperative fibers (`yield` / `wait` / `wait_event`), and VFS hot reload; a
+retained HUD/menu/radar/inspector layer batching SDF glyph text and quads into a
+single `sage_gpu` draw call; and a multi-track timeline sequencer with
+`XXH64`-verified `SAGEBIN1` deterministic checkpoints (`sage_mission_demo`).
+
 Build the subsystems and SDL3 demos (`sage_sdl3_demo`, `sage_arena3d_demo`,
 `sage_sky_demo`, `sage_vehicle_demo`, `sage_ragdoll_demo`, `sage_audio_demo`,
-`sage_rt_demo`, `sage_openworld_demo`, and `sage_city_demo`) with:
+`sage_rt_demo`, `sage_openworld_demo`, `sage_city_demo`, and
+`sage_mission_demo`) with:
 
 ```sh
 cmake -S . -B build \
   -DCMAKE_PREFIX_PATH="$(brew --prefix sdl3)" \
   -DSAGE_BUILD_SDL3_DEMO=ON \
   -DSAGE_BUILD_SDL3_AUDIO=ON
-cmake --build build --target sage_sdl3_demo sage_arena3d_demo sage_sky_demo sage_vehicle_demo sage_ragdoll_demo sage_audio_demo sage_rt_demo sage_openworld_demo sage_city_demo
-./build/sage_city_demo --backend=vulkan
+cmake --build build --target sage_sdl3_demo sage_arena3d_demo sage_sky_demo sage_vehicle_demo sage_ragdoll_demo sage_audio_demo sage_rt_demo sage_openworld_demo sage_city_demo sage_mission_demo
+./build/sage_mission_demo --backend=vulkan
 ```
 
 For a build without SDL3, leave both SDL3 options off and build/test the core targets:

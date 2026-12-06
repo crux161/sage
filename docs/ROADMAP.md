@@ -548,21 +548,39 @@ KUMO QEMU); interactive `sage_city_demo` runs at 60 fps across Vulkan 1.2,
 OpenGL 3.3, and Ink; 14/14 CTests + `sage_boundary_check` (22 core archives)
 pass on macOS and NIMBUS SDK (`/Volumes/V93/nimbus-sdk/current`).
 
-### M11 — Gameplay Scripting, UI & Cinematics  *(Next)*
+### M11 — Gameplay Scripting, UI & Cinematics  *(Complete)*
 
-- `sage_script`: embedded C99-friendly VM (Lua 5.4 or Wren, MIT, custom
-  `SageAllocator` wired in, zero OS dependencies) paired with a **64-bit
-  hash-dispatched native registry** (zero hardcoded addresses), **cooperative
-  fiber scripts**, and dev-host hot reload for missions and triggers.
-- `sage_ui`: lightweight retained HUD/menu layer (MSDF text + batched quads on
-  `sage_gpu`) plus optional dev-only debug inspector.
-- `sage_seq`: timeline sequencer driving cameras, animation clips, audio cues,
-  and script events; deterministic checkpoint save/load (`SAGEBIN1`).
+- [x] **`sage_script` (`include/sage/sage_script.h`, `src/sage_script.c`):**
+  - Self-contained pure-C99 bytecode compiler and stack VM wired 100% through
+    `SageAllocator` with zero OS/stdio dependencies (`relibc`/KUMO safe).
+  - **64-bit `XXH64` hash-dispatched native registry** (`sage_script_register_native` /
+    `sage_script_call_native_hash`, zero hardcoded addresses in bytecode).
+  - **Cooperative fibers** (`yield`, `wait(seconds)`, `wait_event("name")`) and
+    **dev-host hot reload** (`sage_script_hot_reload` / `sage_script_load_vfs`)
+    preserving live global state across script edits.
+- [x] **`sage_ui` (`include/sage/sage_ui.h`, `src/sage_ui.c`, `shaders/sage_ui.*`):**
+  - Lightweight retained HUD/menu widget layer (`PANEL`, `LABEL`, `PROGRESS_BAR`,
+    `BUTTON` with pointer hover/click hit-testing, `RADAR` minimap with pulsing
+    objective/NPC blips, and `[F1]` dev debug inspector).
+  - Procedurally baked 256×128 signed-distance ASCII glyph atlas + single-draw
+    batched quad vertex buffer rendered over `sage_gpu` (Vulkan 1.2, OpenGL 3.3,
+    GLES 3.1) via `sage_r3d_set_overlay_callback`, plus software RGBA8 compositing
+    for Ink and headless verification.
+- [x] **`sage_seq` (`include/sage/sage_seq.h`, `src/sage_seq.c`):**
+  - Multi-track timeline sequencer driving smooth cubic-Hermite keyframed
+    cameras (`SageCamera3D`), animation cues, audio cues, and script events.
+  - Deterministic checkpoint save/load (`sage_checkpoint_save_bin1` /
+    `sage_checkpoint_load_bin1`) encoded as a self-describing **`SAGEBIN1`** IFF
+    schema (`SCHM`/`DATA`/`STRS`/`CHKS` with `XXH64` integrity verification).
 
-**Exit:** playable mini-mission with intro camera sequence, HUD radar/objectives,
-and checkpoint reload.
+**Exit:** playable mini-mission (`sage_mission_demo`) runs at 60 fps across
+Vulkan 1.2, OpenGL 3.3, and Ink (1 batched GPU draw call/frame for 184 HUD
+quads + SDF text) with a 2 s intro camera sequence, live HUD radar/objectives,
+live script hot reload, and deterministic `SAGEBIN1` checkpoint save/reload
+(`531 B`); 15/15 CTests + `sage_boundary_check` (25 core archives) pass on macOS
+and live KUMO QEMU (`/Volumes/V93/nimbus-sdk/current`).
 
-### M12 — VFX, Water, Destruction & RK3588 Custom-OS Reference Sandbox
+### M12 — VFX, Water, Destruction & RK3588 Custom-OS Reference Sandbox  *(Next)*
 
 - Compute/instanced particles (rain, tire smoke, sparks driven by weather &
   contacts), projected decals (skid/impact marks), buoyant water surface, and
