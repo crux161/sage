@@ -488,6 +488,19 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_link_libraries(sage_pack PRIVATE
         sage_platform miniaudio sage_lz4_hc sage_zstd sage_meshopt sage_bc7enc sage_astcenc)
 
+    # Optional offline Amazon Lumberyard Bistro FBX/DDS -> SAGEBST1 baker (requires Assimp on host)
+    find_path(SAGE_ASSIMP_INCLUDE_DIR assimp/Importer.hpp HINTS /opt/homebrew/include /usr/local/include)
+    find_library(SAGE_ASSIMP_LIBRARY assimp HINTS /opt/homebrew/lib /usr/local/lib)
+    if(SAGE_ASSIMP_INCLUDE_DIR AND SAGE_ASSIMP_LIBRARY)
+        add_executable(sage_bistro_bake tools/sage_bistro_bake.cpp)
+        target_include_directories(sage_bistro_bake PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${SAGE_ASSIMP_INCLUDE_DIR}
+        )
+        target_compile_features(sage_bistro_bake PRIVATE cxx_std_17)
+        target_link_libraries(sage_bistro_bake PRIVATE sage_lz4_hc sage_meshopt ${SAGE_ASSIMP_LIBRARY})
+    endif()
+
     set(SAGE_SPRITES_SUBPACK_FILE "${CMAKE_CURRENT_BINARY_DIR}/sprites.sagepack")
     add_custom_command(
         OUTPUT "${SAGE_SPRITES_SUBPACK_FILE}"
@@ -854,6 +867,17 @@ if(SAGE_BUILD_SDL3_DEMO)
     target_link_libraries(sage_sandbox_demo PRIVATE sage_platform_sdl3 sage_vfx sage_vehicle sage_seq sage_ui sage_script sage_ai sage_sky sage_asset)
     if(TARGET sage_demo_pack)
         add_dependencies(sage_sandbox_demo sage_demo_pack)
+    endif()
+
+    add_executable(sage_bistro_demo examples/bistro_demo.cpp)
+    target_compile_features(sage_bistro_demo PRIVATE cxx_std_11)
+    set_target_properties(sage_bistro_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_bistro_demo)
+    target_compile_definitions(sage_bistro_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_bistro_demo PRIVATE sage_platform_sdl3 sage_render3d sage_ui sage_sky sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_bistro_demo sage_demo_pack)
     endif()
 endif()
 

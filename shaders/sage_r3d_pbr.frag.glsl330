@@ -21,12 +21,15 @@ layout(std140) uniform SageUbo0 {
 } frame;
 
 uniform sampler2D u_tex2;
+uniform sampler2D u_tex3;
+uniform sampler2D u_tex4;
 
 in vec3 v_world_pos;
 in vec3 v_world_normal;
 in vec4 v_albedo_rough;
 in vec4 v_metal_emis_ao;
 in vec4 v_shadow_coord;
+in vec2 v_uv;
 
 out vec4 out_hdr;
 
@@ -114,15 +117,21 @@ float sample_cloud_ground_shadow(vec3 world_pos, vec3 Lsun) {
 }
 
 void main() {
+    vec4 base_s = texture(u_tex3, v_uv);
+    if (v_metal_emis_ao.w > 0.01 && base_s.a < v_metal_emis_ao.w) discard;
+    vec3 orm_s = texture(u_tex4, v_uv).rgb;
+
     vec3 N = normalize(v_world_normal);
     vec3 V = normalize(frame.camera_pos.xyz - v_world_pos);
-    vec3 albedo = v_albedo_rough.rgb;
+    if (v_metal_emis_ao.w > 0.01 && dot(N, V) < 0.0) N = -N;
+
+    vec3 albedo = v_albedo_rough.rgb * pow(max(base_s.rgb, vec3(0.0)), vec3(2.2));
+    float metallic = clamp(v_metal_emis_ao.x * orm_s.b, 0.0, 1.0);
     float wetness = clamp(frame.lightning_col_storm.w, 0.0, 1.0);
-    albedo *= mix(1.0, 0.78, wetness * (1.0 - clamp(v_metal_emis_ao.x, 0.0, 1.0)));
-    float rough = clamp(v_albedo_rough.w * mix(1.0, 0.42, wetness), 0.05, 1.0);
-    float metallic = clamp(v_metal_emis_ao.x, 0.0, 1.0);
+    albedo *= mix(1.0, 0.78, wetness * (1.0 - metallic));
+    float rough = clamp(v_albedo_rough.w * orm_s.g * mix(1.0, 0.42, wetness), 0.05, 1.0);
     float emissive = v_metal_emis_ao.y;
-    float ao = v_metal_emis_ao.z;
+    float ao = clamp(v_metal_emis_ao.z * orm_s.r, 0.0, 1.0);
 
     /* Sun directional light + 3x3 PCF shadow + M5 cloud ground shadow */
     vec3 Lsun = normalize(frame.sun_dir_bias.xyz);

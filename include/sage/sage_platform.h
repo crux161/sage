@@ -387,6 +387,7 @@ typedef struct SageAppConfig {
     SageGpuBackend gpu_backend;
     SageGpuPresentMode gpu_present_mode;
     int32_t enable_gpu;
+    uint64_t gpu_memory_budget_bytes; /* 0 selects SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES (128 MiB). */
 
     SageWorldConfig ecs;
     SagePhysicsConfig physics;

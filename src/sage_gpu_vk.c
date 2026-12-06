@@ -967,8 +967,8 @@ typedef VkResult (*PFN_vkQueuePresentKHR)(VkQueue, const VkPresentInfoKHR*);
 /* =========================================================================
  * Resource slot tables (bounded, generational handles)
  * =========================================================================*/
-#define VK_MAX_BUFFERS 128u
-#define VK_MAX_TEXTURES 128u
+#define VK_MAX_BUFFERS 1024u
+#define VK_MAX_TEXTURES 512u
 #define VK_MAX_SAMPLERS 32u
 #define VK_MAX_SHADERS 64u
 #define VK_MAX_RENDER_PASSES 32u
@@ -3551,14 +3551,14 @@ void* sage_gpu_vk_create(const SageGpuDeviceConfig* config, const SageGpuBackend
         vk->fpCreateSemaphore(vk->device, &smci, NULL, &vk->render_done_sem) != VK_SUCCESS) goto fail;
 
     pool_sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    pool_sizes[0].descriptorCount = 128u;
+    pool_sizes[0].descriptorCount = 4096u;
     pool_sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    pool_sizes[1].descriptorCount = 128u;
+    pool_sizes[1].descriptorCount = 1024u;
     pool_sizes[2].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    pool_sizes[2].descriptorCount = 128u;
+    pool_sizes[2].descriptorCount = 6144u;
     memset(&dpci, 0, sizeof(dpci));
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 128u;
+    dpci.maxSets = 2048u;
     dpci.poolSizeCount = 3u;
     dpci.pPoolSizes = pool_sizes;
     if (vk->fpCreateDescriptorPool(vk->device, &dpci, NULL, &vk->desc_pool) != VK_SUCCESS) goto fail;

@@ -161,15 +161,28 @@ verification, and RK3588 6 TOPS NPU 1-frame async DMA VMO INT8 denoiser offload.
 Build the subsystems and SDL3 demos (`sage_sdl3_demo`, `sage_arena3d_demo`,
 `sage_sky_demo`, `sage_vehicle_demo`, `sage_ragdoll_demo`, `sage_audio_demo`,
 `sage_rt_demo`, `sage_openworld_demo`, `sage_city_demo`, `sage_mission_demo`,
-`sage_sandbox_demo`, and `sage_sandbox_kumo`) with:
+`sage_sandbox_demo`, `sage_bistro_demo`, and `sage_sandbox_kumo`) with:
 
 ```sh
 cmake -S . -B build \
   -DCMAKE_PREFIX_PATH="$(brew --prefix sdl3)" \
   -DSAGE_BUILD_SDL3_DEMO=ON \
   -DSAGE_BUILD_SDL3_AUDIO=ON
-cmake --build build --target sage_sdl3_demo sage_arena3d_demo sage_sky_demo sage_vehicle_demo sage_ragdoll_demo sage_audio_demo sage_rt_demo sage_openworld_demo sage_city_demo sage_mission_demo sage_sandbox_demo sage_sandbox_kumo
+cmake --build build --target sage_sdl3_demo sage_arena3d_demo sage_sky_demo sage_vehicle_demo sage_ragdoll_demo sage_audio_demo sage_rt_demo sage_openworld_demo sage_city_demo sage_mission_demo sage_sandbox_demo sage_bistro_demo sage_sandbox_kumo
 ./build/sage_sandbox_demo --backend=vulkan
+```
+
+To bake and run the **Amazon Lumberyard Bistro v5.2** benchmark (2.83M-triangle
+textured Exterior / 1.05M-triangle Interior, requires Assimp on host for offline
+baking; runtime loads strictly via `SageVfs` + LZ4):
+
+```sh
+cmake --build build --target sage_bistro_bake sage_bistro_demo
+./build/sage_bistro_bake resources/benchmark/Bistro_v5_2/BistroExterior.fbx build/bistro_exterior.sagebistro --max-tex=512
+./build/sage_bistro_bake resources/benchmark/Bistro_v5_2/BistroInterior.fbx build/bistro_interior.sagebistro --max-tex=512
+./build/sage_bistro_demo --backend=vulkan            # Interactive flythrough (1-4 cams, C tour, N time, R rain, H shadows)
+./build/sage_bistro_demo --backend=gl --bench-seconds=5
+./build/sage_bistro_demo --backend=vulkan --interior # Candlelit Bistro Interior (1.05M tris)
 ```
 
 For a build without SDL3, leave both SDL3 options off and build/test the core targets:

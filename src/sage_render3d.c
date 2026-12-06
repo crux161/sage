@@ -9,7 +9,8 @@
 #include <string.h>
 
 #define SAGE_R3D_PI 3.14159265358979323846f
-#define SAGE_R3D_MAX_SUBMITTED 1024u
+#define SAGE_R3D_MAX_SUBMITTED 2048u
+#define SAGE_R3D_MAX_BATCH_UBOS 512u
 
 /* =========================================================================
  * Pure-C99 3D Math & 6-Plane Frustum Culling
@@ -251,8 +252,17 @@ typedef struct MeshSlot {
     float aabb_max[3];
 } MeshSlot;
 
+typedef struct TexSlot {
+    int occupied;
+    SageGpuTexture tex;
+    uint32_t width;
+    uint32_t height;
+} TexSlot;
+
 typedef struct SubmittedItem {
     SageMesh3D mesh;
+    SageTexture3D albedo_tex;
+    SageTexture3D orm_tex;
     int32_t cast_shadow;
     int32_t visible_camera;
     SageR3DInstanceGpu gpu;
@@ -290,6 +300,7 @@ struct SageRender3D {
     SageGpuTexture tex_noise_atlas;
     SageGpuTexture tex_cloud_map;
     SageGpuTexture tex_shadow;
+    SageGpuTexture tex_white;
     SageGpuTexture tex_hdr_color;
     SageGpuTexture tex_hdr_depth;
     SageGpuTexture tex_out_rgba8; /* Only when use_swapchain == 0 */
@@ -299,7 +310,7 @@ struct SageRender3D {
 
     SageGpuBuffer ubo_frame;
     SageGpuBuffer ubo_sky;
-    SageGpuBuffer ubo_batches[32];
+    SageGpuBuffer ubo_batches[SAGE_R3D_MAX_BATCH_UBOS];
     uint32_t batch_cursor;
     SageGpuBuffer vb_debug;
 
@@ -308,6 +319,7 @@ struct SageRender3D {
     uint32_t frame_counter;
 
     MeshSlot meshes[SAGE_R3D_MAX_MESHES];
+    TexSlot textures[SAGE_R3D_MAX_TEXTURES];
 
     /* Per-frame scene state */
     SageCamera3D camera;
@@ -364,11 +376,15 @@ SageCamera3D sage_r3d_camera_default(void) {
 
 SageMaterial3D sage_r3d_material_default(void) {
     SageMaterial3D m;
+    memset(&m, 0, sizeof(m));
     m.base_color[0] = 0.78f; m.base_color[1] = 0.78f; m.base_color[2] = 0.76f; m.base_color[3] = 1.0f;
     m.metallic = 0.0f;
     m.roughness = 0.55f;
     m.emissive = 0.0f;
     m.ao = 1.0f;
+    m.albedo_tex = SAGE_R3D_INVALID_TEXTURE;
+    m.orm_tex = SAGE_R3D_INVALID_TEXTURE;
+    m.alpha_cutoff = 0.0f;
     return m;
 }
 
@@ -625,7 +641,24 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
         return NULL;
     }
 
-    /* Uniform & debug vertex buffers */
+    /* Built-in 1x1 opaque white RGBA8 fallback texture for untextured materials */
+    {
+        static const uint8_t white_px[4] = {255u, 255u, 255u, 255u};
+        SageGpuTextureDesc td;
+        memset(&td, 0, sizeof(td));
+        td.width = 1u;
+        td.height = 1u;
+        td.mip_levels = 1u;
+        td.format = SAGE_GPU_FORMAT_RGBA8_UNORM;
+        td.usage = SAGE_GPU_TEXTURE_SAMPLED | SAGE_GPU_TEXTURE_TRANSFER_DST;
+        if (sage_gpu_texture_create(gpu, &td, &r3d->tex_white) != SAGE_OK ||
+            sage_gpu_texture_upload(gpu, r3d->tex_white, white_px, sizeof(white_px)) != SAGE_OK) {
+            sage_r3d_destroy(r3d);
+            return NULL;
+        }
+    }
+
+    /* Uniform & debug vertex buffers (batch UBOs allocated lazily on demand) */
     memset(&bd, 0, sizeof(bd));
     bd.size_bytes = sizeof(SageR3DFrameUbo);
     bd.usage = SAGE_GPU_BUFFER_UNIFORM;
@@ -633,16 +666,6 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
     if (sage_gpu_buffer_create(gpu, &bd, &r3d->ubo_frame) != SAGE_OK) {
         sage_r3d_destroy(r3d);
         return NULL;
-    }
-    bd.size_bytes = sizeof(SageR3DBatchUbo);
-    {
-        uint32_t bi;
-        for (bi = 0u; bi < 32u; ++bi) {
-            if (sage_gpu_buffer_create(gpu, &bd, &r3d->ubo_batches[bi]) != SAGE_OK) {
-                sage_r3d_destroy(r3d);
-                return NULL;
-            }
-        }
     }
     bd.size_bytes = (uint64_t)SAGE_R3D_MAX_DEBUG_LINES * 2u * sizeof(SageR3DDebugVert);
     bd.usage = SAGE_GPU_BUFFER_VERTEX;
@@ -738,12 +761,12 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
         return NULL;
     }
 
-    /* Pipeline 2: Forward+ PBR (2 UBOs: frame + batch, 1 sampled shadow map at binding 2) */
+    /* Pipeline 2: Forward+ PBR (2 UBOs: frame + batch, 3 sampled textures: shadow, albedo, ORM) */
     pd.vertex_shader = r3d->sh_pbr_vs;
     pd.fragment_shader = r3d->sh_pbr_fs;
     pd.render_pass = r3d->rp_hdr;
     pd.cull_mode = SAGE_GPU_CULL_NONE;
-    pd.sampled_texture_count = 1u;
+    pd.sampled_texture_count = 3u;
     if (sage_gpu_graphics_pipeline_create(gpu, &pd, &r3d->pipe_pbr) != SAGE_OK) {
         sage_r3d_destroy(r3d);
         return NULL;
@@ -911,17 +934,25 @@ void sage_r3d_destroy(SageRender3D* r3d) {
                 sage_gpu_buffer_destroy(r3d->gpu, r3d->meshes[i].ib);
             }
         }
+        for (i = 0u; i < SAGE_R3D_MAX_TEXTURES; ++i) {
+            if (r3d->textures[i].occupied && r3d->textures[i].tex != SAGE_GPU_INVALID_HANDLE) {
+                sage_gpu_texture_destroy(r3d->gpu, r3d->textures[i].tex);
+            }
+        }
         destroy_size_targets(r3d);
         sage_gpu_texture_destroy(r3d->gpu, r3d->tex_noise_atlas);
         sage_gpu_texture_destroy(r3d->gpu, r3d->tex_cloud_map);
         sage_gpu_texture_destroy(r3d->gpu, r3d->tex_shadow);
+        sage_gpu_texture_destroy(r3d->gpu, r3d->tex_white);
         sage_gpu_sampler_destroy(r3d->gpu, r3d->samp_linear);
         sage_gpu_sampler_destroy(r3d->gpu, r3d->samp_repeat);
         sage_gpu_sampler_destroy(r3d->gpu, r3d->samp_shadow);
         sage_gpu_buffer_destroy(r3d->gpu, r3d->ubo_frame);
         sage_gpu_buffer_destroy(r3d->gpu, r3d->ubo_sky);
-        for (i = 0u; i < 32u; ++i) {
-            sage_gpu_buffer_destroy(r3d->gpu, r3d->ubo_batches[i]);
+        for (i = 0u; i < SAGE_R3D_MAX_BATCH_UBOS; ++i) {
+            if (r3d->ubo_batches[i] != SAGE_GPU_INVALID_HANDLE) {
+                sage_gpu_buffer_destroy(r3d->gpu, r3d->ubo_batches[i]);
+            }
         }
         sage_gpu_buffer_destroy(r3d->gpu, r3d->vb_debug);
         sage_gpu_pipeline_destroy(r3d->gpu, r3d->pipe_sky_vol);
@@ -1136,6 +1167,59 @@ void sage_r3d_mesh_destroy(SageRender3D* r3d, SageMesh3D mesh) {
     }
 }
 
+SageResult sage_r3d_texture_create_rgba8(SageRender3D* r3d,
+                                         uint32_t width,
+                                         uint32_t height,
+                                         const uint8_t* rgba8_pixels,
+                                         SageTexture3D* out_tex) {
+    uint32_t slot = SAGE_R3D_MAX_TEXTURES;
+    uint32_t i;
+    SageGpuTexture tex = SAGE_GPU_INVALID_HANDLE;
+
+    if (!r3d || width == 0u || height == 0u || !rgba8_pixels || !out_tex) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    for (i = 0u; i < SAGE_R3D_MAX_TEXTURES; ++i) {
+        if (!r3d->textures[i].occupied) { slot = i; break; }
+    }
+    if (slot == SAGE_R3D_MAX_TEXTURES) return SAGE_ERR_LIMIT;
+
+    if (!r3d->is_ink) {
+        SageGpuTextureDesc td;
+        size_t bytes = (size_t)width * (size_t)height * 4u;
+        memset(&td, 0, sizeof(td));
+        td.width = width;
+        td.height = height;
+        td.mip_levels = 1u;
+        td.format = SAGE_GPU_FORMAT_RGBA8_UNORM;
+        td.usage = SAGE_GPU_TEXTURE_SAMPLED | SAGE_GPU_TEXTURE_TRANSFER_DST;
+        if (sage_gpu_texture_create(r3d->gpu, &td, &tex) != SAGE_OK) return SAGE_ERR_RENDER;
+        if (sage_gpu_texture_upload(r3d->gpu, tex, rgba8_pixels, bytes) != SAGE_OK) {
+            sage_gpu_texture_destroy(r3d->gpu, tex);
+            return SAGE_ERR_RENDER;
+        }
+    }
+
+    r3d->textures[slot].occupied = 1;
+    r3d->textures[slot].tex = tex;
+    r3d->textures[slot].width = width;
+    r3d->textures[slot].height = height;
+    *out_tex = slot + 1u;
+    return SAGE_OK;
+}
+
+void sage_r3d_texture_destroy(SageRender3D* r3d, SageTexture3D tex) {
+    if (!r3d || tex == 0u || tex > SAGE_R3D_MAX_TEXTURES) return;
+    {
+        TexSlot* ts = &r3d->textures[tex - 1u];
+        if (!ts->occupied) return;
+        if (ts->tex != SAGE_GPU_INVALID_HANDLE) {
+            sage_gpu_texture_destroy(r3d->gpu, ts->tex);
+        }
+        memset(ts, 0, sizeof(*ts));
+    }
+}
+
 /* =========================================================================
  * Scene Submission, Frustum Culling & Debug Draw
  * =========================================================================*/
@@ -1263,6 +1347,15 @@ SageResult sage_r3d_add_point_light(SageRender3D* r3d, const SagePointLight3D* l
     return SAGE_OK;
 }
 
+static void quat_rot_v3(const float q[4], const float v[3], float out[3]) {
+    float tx = 2.0f * (q[1] * v[2] - q[2] * v[1]);
+    float ty = 2.0f * (q[2] * v[0] - q[0] * v[2]);
+    float tz = 2.0f * (q[0] * v[1] - q[1] * v[0]);
+    out[0] = v[0] + q[3] * tx + (q[1] * tz - q[2] * ty);
+    out[1] = v[1] + q[3] * ty + (q[2] * tx - q[0] * tz);
+    out[2] = v[2] + q[3] * tz + (q[0] * ty - q[1] * tx);
+}
+
 SageResult sage_r3d_submit_mesh(SageRender3D* r3d,
                                 SageMesh3D mesh,
                                 const SageTransform* transform,
@@ -1271,8 +1364,8 @@ SageResult sage_r3d_submit_mesh(SageRender3D* r3d,
     const MeshSlot* ms;
     SageMaterial3D mat;
     SubmittedItem* it;
-    float max_ext[3], world_min[3], world_max[3];
-    float rx, ry, rz, rad;
+    float sc[3], rc[3], world_min[3], world_max[3];
+    float hx, hy, hz, rad;
 
     if (!r3d || mesh == 0u || mesh > SAGE_R3D_MAX_MESHES || !transform) return SAGE_ERR_ARGUMENT;
     ms = &r3d->meshes[mesh - 1u];
@@ -1281,22 +1374,27 @@ SageResult sage_r3d_submit_mesh(SageRender3D* r3d,
 
     mat = material ? *material : sage_r3d_material_default();
 
-    /* Conservative world-space AABB (rotation-safe bounding sphere box) for frustum culling */
-    rx = fmaxf(fabsf(ms->aabb_min[0]), fabsf(ms->aabb_max[0])) * fabsf(transform->scale[0]);
-    ry = fmaxf(fabsf(ms->aabb_min[1]), fabsf(ms->aabb_max[1])) * fabsf(transform->scale[1]);
-    rz = fmaxf(fabsf(ms->aabb_min[2]), fabsf(ms->aabb_max[2])) * fabsf(transform->scale[2]);
-    rad = sqrtf(rx * rx + ry * ry + rz * rz);
-    max_ext[0] = max_ext[1] = max_ext[2] = rad;
-    world_min[0] = transform->position_m[0] - max_ext[0];
-    world_min[1] = transform->position_m[1] - max_ext[1];
-    world_min[2] = transform->position_m[2] - max_ext[2];
-    world_max[0] = transform->position_m[0] + max_ext[0];
-    world_max[1] = transform->position_m[1] + max_ext[1];
-    world_max[2] = transform->position_m[2] + max_ext[2];
+    /* Rotation-safe bounding sphere around transformed mesh AABB center (works for off-center baked scenes) */
+    sc[0] = 0.5f * (ms->aabb_min[0] + ms->aabb_max[0]) * transform->scale[0];
+    sc[1] = 0.5f * (ms->aabb_min[1] + ms->aabb_max[1]) * transform->scale[1];
+    sc[2] = 0.5f * (ms->aabb_min[2] + ms->aabb_max[2]) * transform->scale[2];
+    quat_rot_v3(transform->rotation_xyzw, sc, rc);
+    hx = 0.5f * (ms->aabb_max[0] - ms->aabb_min[0]) * fabsf(transform->scale[0]);
+    hy = 0.5f * (ms->aabb_max[1] - ms->aabb_min[1]) * fabsf(transform->scale[1]);
+    hz = 0.5f * (ms->aabb_max[2] - ms->aabb_min[2]) * fabsf(transform->scale[2]);
+    rad = sqrtf(hx * hx + hy * hy + hz * hz);
+    world_min[0] = transform->position_m[0] + rc[0] - rad;
+    world_min[1] = transform->position_m[1] + rc[1] - rad;
+    world_min[2] = transform->position_m[2] + rc[2] - rad;
+    world_max[0] = transform->position_m[0] + rc[0] + rad;
+    world_max[1] = transform->position_m[1] + rc[1] + rad;
+    world_max[2] = transform->position_m[2] + rc[2] + rad;
 
     r3d->stats.instances_submitted++;
     it = &r3d->items[r3d->item_count++];
     it->mesh = mesh;
+    it->albedo_tex = mat.albedo_tex;
+    it->orm_tex = mat.orm_tex;
     it->cast_shadow = cast_shadow ? 1 : 0;
     it->visible_camera = sage_frustum_intersects_aabb(&r3d->frustum, world_min, world_max);
     if (!it->visible_camera) {
@@ -1324,7 +1422,7 @@ SageResult sage_r3d_submit_mesh(SageRender3D* r3d,
     it->gpu.metal_emis_ao[0] = mat.metallic;
     it->gpu.metal_emis_ao[1] = mat.emissive;
     it->gpu.metal_emis_ao[2] = mat.ao > 0.0f ? mat.ao : 1.0f;
-    it->gpu.metal_emis_ao[3] = 0.0f;
+    it->gpu.metal_emis_ao[3] = mat.alpha_cutoff;
     return SAGE_OK;
 }
 
@@ -1438,6 +1536,60 @@ void sage_r3d_set_overlay_callback(SageRender3D* r3d,
 /* =========================================================================
  * Frame Execution: Shadow Pass -> HDR PBR + Debug -> Combined Post Pass
  * =========================================================================*/
+static SageGpuBuffer acquire_batch_ubo(SageRender3D* r3d) {
+    uint32_t idx = (r3d->batch_cursor++) % SAGE_R3D_MAX_BATCH_UBOS;
+    if (r3d->ubo_batches[idx] == SAGE_GPU_INVALID_HANDLE) {
+        SageGpuBufferDesc bd;
+        memset(&bd, 0, sizeof(bd));
+        bd.size_bytes = sizeof(SageR3DBatchUbo);
+        bd.usage = SAGE_GPU_BUFFER_UNIFORM;
+        bd.memory = SAGE_GPU_MEMORY_HOST_VISIBLE;
+        if (sage_gpu_buffer_create(r3d->gpu, &bd, &r3d->ubo_batches[idx]) != SAGE_OK) {
+            return SAGE_GPU_INVALID_HANDLE;
+        }
+    }
+    return r3d->ubo_batches[idx];
+}
+
+static SageGpuTexture resolve_r3d_tex(const SageRender3D* r3d, SageTexture3D h) {
+    if (h > 0u && h <= SAGE_R3D_MAX_TEXTURES &&
+        r3d->textures[h - 1u].occupied &&
+        r3d->textures[h - 1u].tex != SAGE_GPU_INVALID_HANDLE) {
+        return r3d->textures[h - 1u].tex;
+    }
+    return r3d->tex_white;
+}
+
+static SageResult flush_mesh_batch(SageRender3D* r3d,
+                                   const MeshSlot* ms,
+                                   const SageR3DBatchUbo* batch,
+                                   uint32_t bcount,
+                                   int shadow_pass,
+                                   SageTexture3D albedo_tex,
+                                   SageTexture3D orm_tex) {
+    SageGpuBuffer ubo_b = acquire_batch_ubo(r3d);
+    if (ubo_b == SAGE_GPU_INVALID_HANDLE) return SAGE_ERR_RENDER;
+    if (sage_gpu_buffer_upload(r3d->gpu, ubo_b, 0u, batch,
+                               bcount * sizeof(SageR3DInstanceGpu)) != SAGE_OK ||
+        sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 1u, ubo_b) != SAGE_OK) {
+        return SAGE_ERR_RENDER;
+    }
+    if (!shadow_pass) {
+        if (sage_gpu_cmd_bind_texture(r3d->gpu, 3u, resolve_r3d_tex(r3d, albedo_tex), r3d->samp_repeat) != SAGE_OK ||
+            sage_gpu_cmd_bind_texture(r3d->gpu, 4u, resolve_r3d_tex(r3d, orm_tex), r3d->samp_repeat) != SAGE_OK) {
+            return SAGE_ERR_RENDER;
+        }
+    }
+    if (sage_gpu_cmd_bind_vertex_buffer(r3d->gpu, ms->vb, 0u) != SAGE_OK ||
+        sage_gpu_cmd_bind_index_buffer(r3d->gpu, ms->ib, 0u, SAGE_GPU_INDEX_UINT32) != SAGE_OK ||
+        sage_gpu_cmd_draw_indexed(r3d->gpu, ms->index_count, bcount, 0u, 0, 0u) != SAGE_OK) {
+        return SAGE_ERR_RENDER;
+    }
+    r3d->stats.draw_calls++;
+    r3d->stats.triangles_drawn += (ms->index_count / 3u) * bcount;
+    return SAGE_OK;
+}
+
 static SageResult draw_batched_meshes(SageRender3D* r3d, int shadow_pass) {
     SageR3DBatchUbo batch;
     uint32_t m_idx;
@@ -1445,6 +1597,8 @@ static SageResult draw_batched_meshes(SageRender3D* r3d, int shadow_pass) {
     for (m_idx = 0u; m_idx < SAGE_R3D_MAX_MESHES; ++m_idx) {
         const MeshSlot* ms = &r3d->meshes[m_idx];
         uint32_t bcount = 0u;
+        SageTexture3D cur_albedo = SAGE_R3D_INVALID_TEXTURE;
+        SageTexture3D cur_orm = SAGE_R3D_INVALID_TEXTURE;
         uint32_t i;
         if (!ms->occupied) continue;
 
@@ -1454,34 +1608,29 @@ static SageResult draw_batched_meshes(SageRender3D* r3d, int shadow_pass) {
             if (shadow_pass && !it->cast_shadow) continue;
             if (!shadow_pass && !it->visible_camera) continue;
 
-            batch.inst[bcount++] = it->gpu;
-            if (bcount == SAGE_R3D_MAX_INSTANCES_PER_BATCH) {
-                SageGpuBuffer ubo_b = r3d->ubo_batches[r3d->batch_cursor++ & 31u];
-                if (sage_gpu_buffer_upload(r3d->gpu, ubo_b, 0u, &batch,
-                                           bcount * sizeof(SageR3DInstanceGpu)) != SAGE_OK ||
-                    sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 1u, ubo_b) != SAGE_OK ||
-                    sage_gpu_cmd_bind_vertex_buffer(r3d->gpu, ms->vb, 0u) != SAGE_OK ||
-                    sage_gpu_cmd_bind_index_buffer(r3d->gpu, ms->ib, 0u, SAGE_GPU_INDEX_UINT32) != SAGE_OK ||
-                    sage_gpu_cmd_draw_indexed(r3d->gpu, ms->index_count, bcount, 0u, 0, 0u) != SAGE_OK) {
+            if (bcount > 0u && !shadow_pass &&
+                (it->albedo_tex != cur_albedo || it->orm_tex != cur_orm)) {
+                if (flush_mesh_batch(r3d, ms, &batch, bcount, shadow_pass, cur_albedo, cur_orm) != SAGE_OK) {
                     return SAGE_ERR_RENDER;
                 }
-                r3d->stats.draw_calls++;
-                r3d->stats.triangles_drawn += (ms->index_count / 3u) * bcount;
+                bcount = 0u;
+            }
+            if (bcount == 0u) {
+                cur_albedo = it->albedo_tex;
+                cur_orm = it->orm_tex;
+            }
+            batch.inst[bcount++] = it->gpu;
+            if (bcount == SAGE_R3D_MAX_INSTANCES_PER_BATCH) {
+                if (flush_mesh_batch(r3d, ms, &batch, bcount, shadow_pass, cur_albedo, cur_orm) != SAGE_OK) {
+                    return SAGE_ERR_RENDER;
+                }
                 bcount = 0u;
             }
         }
         if (bcount > 0u) {
-            SageGpuBuffer ubo_b = r3d->ubo_batches[r3d->batch_cursor++ & 31u];
-            if (sage_gpu_buffer_upload(r3d->gpu, ubo_b, 0u, &batch,
-                                       bcount * sizeof(SageR3DInstanceGpu)) != SAGE_OK ||
-                sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 1u, ubo_b) != SAGE_OK ||
-                sage_gpu_cmd_bind_vertex_buffer(r3d->gpu, ms->vb, 0u) != SAGE_OK ||
-                sage_gpu_cmd_bind_index_buffer(r3d->gpu, ms->ib, 0u, SAGE_GPU_INDEX_UINT32) != SAGE_OK ||
-                sage_gpu_cmd_draw_indexed(r3d->gpu, ms->index_count, bcount, 0u, 0, 0u) != SAGE_OK) {
+            if (flush_mesh_batch(r3d, ms, &batch, bcount, shadow_pass, cur_albedo, cur_orm) != SAGE_OK) {
                 return SAGE_ERR_RENDER;
             }
-            r3d->stats.draw_calls++;
-            r3d->stats.triangles_drawn += (ms->index_count / 3u) * bcount;
         }
     }
     return SAGE_OK;

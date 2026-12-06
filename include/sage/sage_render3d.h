@@ -27,12 +27,15 @@ extern "C" {
 #endif
 
 #define SAGE_R3D_INVALID_MESH ((uint32_t)0u)
-#define SAGE_R3D_MAX_MESHES 64u
+#define SAGE_R3D_INVALID_TEXTURE ((uint32_t)0u)
+#define SAGE_R3D_MAX_MESHES 256u
+#define SAGE_R3D_MAX_TEXTURES 512u
 #define SAGE_R3D_MAX_POINT_LIGHTS 16u
 #define SAGE_R3D_MAX_INSTANCES_PER_BATCH 128u
 #define SAGE_R3D_MAX_DEBUG_LINES 4096u
 
 typedef uint32_t SageMesh3D;
+typedef uint32_t SageTexture3D;
 
 typedef enum SageTonemapMode {
     SAGE_TONEMAP_ACES = 0,
@@ -96,6 +99,9 @@ typedef struct SageMaterial3D {
     float roughness;     /* [0.04, 1] */
     float emissive;      /* Scalar HDR emissive multiplier on base_color */
     float ao;            /* [0, 1], default 1.0 */
+    SageTexture3D albedo_tex; /* Optional sRGB BaseColor + Alpha texture (0 = white) */
+    SageTexture3D orm_tex;    /* Optional linear ORM (R=AO, G=Rough, B=Metal) texture (0 = white) */
+    float alpha_cutoff;       /* > 0 enables alpha-cutout discard when base_color_tex.a < cutoff */
 } SageMaterial3D;
 
 typedef struct SageSunLight3D {
@@ -200,6 +206,14 @@ SageResult sage_r3d_mesh_create_plane(SageRender3D* r3d,
                                       float depth,
                                       SageMesh3D* out_mesh);
 void sage_r3d_mesh_destroy(SageRender3D* r3d, SageMesh3D mesh);
+
+/* RGBA8 texture resources for PBR BaseColor (sRGB+A) and ORM (linear) sampling. */
+SageResult sage_r3d_texture_create_rgba8(SageRender3D* r3d,
+                                         uint32_t width,
+                                         uint32_t height,
+                                         const uint8_t* rgba8_pixels,
+                                         SageTexture3D* out_tex);
+void sage_r3d_texture_destroy(SageRender3D* r3d, SageTexture3D tex);
 
 /* =========================================================================
  * Frame Submission (Frustum Culling, Instancing, Lights, Debug Draw)

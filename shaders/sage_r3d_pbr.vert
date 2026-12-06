@@ -41,6 +41,7 @@ layout(location = 1) out vec3 v_world_normal;
 layout(location = 2) out vec4 v_albedo_rough;
 layout(location = 3) out vec4 v_metal_emis_ao;
 layout(location = 4) out vec4 v_shadow_coord;
+layout(location = 5) out vec2 v_uv;
 
 vec3 quat_rot(vec4 q, vec3 v) {
     vec3 t = 2.0 * cross(q.xyz, v);
@@ -58,5 +59,6 @@ void main() {
     v_albedo_rough = d.albedo_rough;
     v_metal_emis_ao = d.metal_emis_ao;
     v_shadow_coord = frame.light_vp * vec4(wp + wn * 0.03, 1.0);
+    v_uv = a_uv;
     gl_Position = frame.view_proj * vec4(wp, 1.0);
 }

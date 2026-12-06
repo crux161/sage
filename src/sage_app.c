@@ -207,6 +207,7 @@ SageApp* sage_app_create(SagePlatform* platform,
         gcfg.surface_width = out_w > 0 ? out_w : cfg.width;
         gcfg.surface_height = out_h > 0 ? out_h : cfg.height;
         gcfg.vsync = (cfg.vsync != SAGE_VSYNC_OFF) ? 1 : 0;
+        gcfg.memory_budget_bytes = cfg.gpu_memory_budget_bytes;
         gcfg.job_pool = (sage_jobs_worker_count(app->jobs) > 0u) ? app->jobs : NULL;
         sage_platform_fill_gpu_hooks(platform, &gcfg.host);
         app->gpu = sage_gpu_device_create(&gcfg);

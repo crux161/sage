@@ -159,8 +159,8 @@ typedef void (*PFN_glDrawElements)(GLenum, GLsizei, GLenum, const void*);
 typedef void (*PFN_glDispatchCompute)(GLuint, GLuint, GLuint);
 typedef void (*PFN_glMemoryBarrier)(GLbitfield);
 
-#define GL_MAX_BUFFERS 128u
-#define GL_MAX_TEXTURES 128u
+#define GL_MAX_BUFFERS 1024u
+#define GL_MAX_TEXTURES 512u
 #define GL_MAX_SAMPLERS 32u
 #define GL_MAX_SHADERS 64u
 #define GL_MAX_PASSES 32u

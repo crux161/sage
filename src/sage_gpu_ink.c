@@ -11,8 +11,8 @@
 #include <string.h>
 #include <time.h>
 
-#define INK_MAX_BUFFERS 128u
-#define INK_MAX_TEXTURES 128u
+#define INK_MAX_BUFFERS 1024u
+#define INK_MAX_TEXTURES 512u
 #define INK_MAX_SAMPLERS 32u
 #define INK_MAX_SHADERS 64u
 #define INK_MAX_PASSES 32u
