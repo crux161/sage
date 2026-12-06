@@ -5,29 +5,39 @@
  * demo.sagepack and bistro_exterior.sagebistro exclusively through SageVfs):
  *   - 2.83M-triangle, 132-material textured Parisian Bistro Exterior (or 1.05M
  *     Bistro Interior via --interior) baked offline via sage_bistro_bake
- *   - Real sRGB BaseColor + Alpha-Cutout foliage/vines + Linear ORM PBR maps
- *   - 2048x2048 D32F 3x3 PCF sun shadow map + M5 volumetric sky & rain sheen
- *   - 16 warm Parisian streetlamp point lights + ACES/AgX HDR bloom
- *   - Single-draw-call sage_ui GPU telemetry HUD + --bench-seconds flythrough
+ *   - Full PBR texture set: sRGB BaseColor + Alpha-Cutout, ORM, BC5 Normal Maps,
+ *     GPU mipmaps + 8x anisotropic filtering
+ *   - 512x256 RGBA16F HDR IBL & sky dome from san_giuseppe_bridge_4k.hdr + M5
+ *     volumetric drifting clouds
+ *   - TBDR-friendly 2-cascade sun shadow maps (frustum-culled far + near) with
+ *     strictly TRANSIENT / STORE_OP_DONT_CARE HDR depth (Apple Silicon & Mali-G610)
+ *   - Realistic rain: procedural cobblestone puddles, animated raindrop ripples,
+ *     and sage_vfx falling rain streaks + street splashes (R cycles weather)
+ *   - Jolt static triangle-mesh collision + SageCharacterController walk mode
+ *     (F toggles Walk with Collision vs. Free-Fly no-clip; Space jumps)
  *
  * Controls:
- *   W/A/S/D, Q/E   : Free-fly camera (Shift = 3x speed)
+ *   W/A/S/D, Space : Walk with Jolt collision & jump (or Free-Fly with Q/E)
+ *   Shift          : Sprint (2.5x walk / 3x fly)
  *   Arrow Keys     : Look yaw / pitch
+ *   F              : Toggle Walk (Jolt Collision) <-> Free-Fly (No-Clip)
  *   1..4           : Curated Bistro camera presets
  *   C              : Toggle smooth cinematic benchmark flythrough
  *   N              : Cycle time-of-day (Afternoon / Golden Hour / Night / Morning)
- *   R              : Toggle Rain & wet cobblestone sheen
- *   H              : Toggle sun shadows
+ *   R              : Cycle weather (Partly Cloudy / Heavy Rain / Thunderstorm)
+ *   H              : Toggle 2-cascade sun shadows
  *   T / F1 / Esc   : ACES-AgX tonemap / Toggle HUD / Quit
  */
 #include "sage/sage_asset.h"
 #include "sage/sage_bistro_format.h"
 #include "sage/sage_build_info.h"
+#include "sage/sage_phys.h"
 #include "sage/sage_platform.h"
 #include "sage/sage_platform_sdl3.h"
 #include "sage/sage_render3d.h"
 #include "sage/sage_sky.h"
 #include "sage/sage_ui.h"
+#include "sage/sage_vfx.h"
 
 #include <cmath>
 #include <cstdio>
@@ -36,8 +46,8 @@
 
 namespace {
 
-static const float kPi = 3.14159265358979323846f;
 static const uint32_t kMaxFrameSamples = 8192u;
+static const float kEyeHeightAboveCenter = 0.72f;
 
 struct BistroMeshRuntime {
     SageMesh3D mesh;
@@ -56,7 +66,10 @@ struct BistroState {
     SageAssetManager* assets;
     SageSky* sky;
     SageRender3D* r3d;
+    SageVfxWorld* vfx;
     SageUiContext* ui;
+    SageCharacterController* character;
+    SageMesh3D m_unit_box;
     SageShaderAssetView sh_ui_vs, sh_ui_fs;
     int ui_gpu_inited;
     int show_hud;
@@ -72,18 +85,22 @@ struct BistroState {
     uint32_t texture_count;
     BistroMeshRuntime* meshes;
     uint32_t mesh_count;
+    uint32_t collider_mesh_count;
     double load_ms;
+    double phys_ms;
 
-    /* Camera & lighting controls */
+    /* Camera, walk/fly mode & weather controls */
     float cam_pos[3];
     float cam_yaw;
     float cam_pitch;
     float cam_fov;
     int active_preset;
     int cinematic_tour;
+    int walk_mode;    /* 1 = Jolt character collision, 0 = Free-Fly no-clip */
     float tour_time;
-    int time_mode; /* 0=Afternoon, 1=Golden Hour, 2=Night, 3=Morning */
-    int rain_enabled;
+    int time_mode;    /* 0=Afternoon, 1=Golden Hour, 2=Night, 3=Morning */
+    int weather_mode; /* 0=Partly Cloudy, 1=Heavy Rain, 2=Thunderstorm */
+    uint32_t rng_state;
     SageTonemapMode tonemap;
     int prev_keys[16];
 
@@ -109,6 +126,54 @@ struct BistroState {
     double hud_p99_ms;
 };
 
+static float next_rand01(uint32_t* s) {
+    uint32_t x = *s;
+    if (x == 0u) x = 0x9E3779B9u;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *s = x;
+    return (float)(x & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+}
+
+static int name_contains_ci(const char* hay, const char* needle) {
+    size_t nlen = std::strlen(needle);
+    if (nlen == 0u) return 1;
+    for (size_t i = 0u; hay[i] != '\0'; ++i) {
+        size_t j = 0u;
+        while (j < nlen && hay[i + j] != '\0') {
+            char a = hay[i + j];
+            char b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            ++j;
+        }
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static int is_non_solid_collider_mesh(const char* name) {
+    return name_contains_ci(name, "foliage") ||
+           name_contains_ci(name, "leaves") ||
+           name_contains_ci(name, "flower") ||
+           name_contains_ci(name, "ivy") ||
+           name_contains_ci(name, "stringlight") ||
+           name_contains_ci(name, "emissive") ||
+           name_contains_ci(name, "bulb") ||
+           name_contains_ci(name, "chains") ||
+           name_contains_ci(name, "curtain") ||
+           name_contains_ci(name, "cutlery") ||
+           name_contains_ci(name, "ashtray");
+}
+
+static void sync_character_to_camera(BistroState* st) {
+    if (!st->character) return;
+    float cpos[3] = { st->cam_pos[0], st->cam_pos[1] - kEyeHeightAboveCenter, st->cam_pos[2] };
+    sage_char_set_position(st->character, cpos);
+}
+
 static void apply_camera_preset(BistroState* st, int idx) {
     if (st->header.camera_count == 0u) return;
     if (idx < 0) idx = 0;
@@ -125,16 +190,38 @@ static void apply_camera_preset(BistroState* st, int idx) {
     st->cam_pitch = std::atan2(dy, horiz > 1e-4f ? horiz : 1e-4f);
     st->cam_fov = (c.fov_y_degrees > 20.0f && c.fov_y_degrees < 110.0f) ? c.fov_y_degrees : 52.0f;
     st->active_preset = idx;
+    /* Aerial rooftop vista stays in Free-Fly; street presets sync the Jolt walking controller */
+    if (c.position[1] > 6.5f) {
+        st->walk_mode = 0;
+    } else if (st->character) {
+        sync_character_to_camera(st);
+    }
 }
 
 static void apply_time_of_day(BistroState* st) {
-    static const float kHours[4] = { 14.25f, 18.00f, 21.00f, 10.00f };
+    static const float kHours[4] = { 14.50f, 18.05f, 21.15f, 9.85f };
     sage_sky_set_time_of_day(st->sky, kHours[st->time_mode & 3]);
 }
 
 static const char* time_mode_name(int mode) {
-    static const char* kNames[4] = { "AFTERNOON 14:15", "GOLDEN HR 18:00", "NIGHT 21:00", "MORNING 10:00" };
+    static const char* kNames[4] = { "AFTERNOON", "GOLDEN HR", "NIGHT", "MORNING" };
     return kNames[mode & 3];
+}
+
+static const char* weather_mode_name(int mode) {
+    static const char* kNames[3] = { "CLOUDS", "RAIN", "STORM" };
+    return kNames[mode % 3];
+}
+
+static void apply_weather_mode(BistroState* st) {
+    static const SageWeatherPreset kPres[3] = {
+        SAGE_WEATHER_PARTLY_CLOUDY, SAGE_WEATHER_RAIN, SAGE_WEATHER_THUNDERSTORM
+    };
+    sage_sky_set_weather(st->sky, kPres[st->weather_mode % 3]);
+    /* Fast-forward wetness/cloud transition so pressing R gives instant puddles + rain */
+    for (int i = 0; i < 60; ++i) {
+        sage_sky_update(st->sky, 0.25f);
+    }
 }
 
 static int cmp_float_asc(const void* a, const void* b) {
@@ -158,14 +245,12 @@ static float compute_percentile_ms(const float* samples, uint32_t count, float p
 
 static void eval_cinematic_camera(const BistroState* st, float t, SageCamera3D* out_cam) {
     if (st->header.camera_count >= 2u) {
-        /* Smooth cyclic Catmull-like cubic blend between curated street & vista presets. */
         float seg_dur = 4.5f;
         uint32_t n = st->header.camera_count;
         float u_total = std::fmod(t / seg_dur, (float)n);
         uint32_t i0 = (uint32_t)u_total % n;
         uint32_t i1 = (i0 + 1u) % n;
         float f = u_total - std::floor(u_total);
-        /* Smoothstep cubic easing */
         float s = f * f * (3.0f - 2.0f * f);
         const SageBistroCameraDesc& a = st->header.cameras[i0];
         const SageBistroCameraDesc& b = st->header.cameras[i1];
@@ -173,7 +258,6 @@ static void eval_cinematic_camera(const BistroState* st, float t, SageCamera3D* 
             out_cam->position[k] = a.position[k] + (b.position[k] - a.position[k]) * s;
             out_cam->target[k]   = a.target[k]   + (b.target[k]   - a.target[k])   * s;
         }
-        /* Gentle horizontal drift on the Hero Street shot so even short 3s benches move visibly */
         out_cam->position[0] += std::sin(t * 0.45f) * 1.2f;
         out_cam->position[1] += std::sin(t * 0.30f) * 0.25f;
         out_cam->fov_y_degrees = a.fov_y_degrees + (b.fov_y_degrees - a.fov_y_degrees) * s;
@@ -191,7 +275,7 @@ static void eval_cinematic_camera(const BistroState* st, float t, SageCamera3D* 
     out_cam->far_plane = 280.0f;
 }
 
-static SageResult load_bistro_scene(BistroState* st, SageVfs* vfs) {
+static SageResult load_bistro_scene(BistroState* st, SageApp* app, SageVfs* vfs) {
     uint64_t t0 = sage_platform_time_ns(st->platform);
     uint8_t* file_bytes = NULL;
     size_t file_size = 0u;
@@ -207,6 +291,8 @@ static SageResult load_bistro_scene(BistroState* st, SageVfs* vfs) {
     if (std::memcmp(st->header.magic, SAGE_BISTRO_MAGIC, 8u) != 0 ||
         st->header.version != SAGE_BISTRO_VERSION) {
         sage_free(NULL, file_bytes);
+        std::fprintf(stderr, "ERROR: '%s' is version %u (expected %u). Re-run sage_bistro_bake.\n",
+                     st->scene_file, st->header.version, SAGE_BISTRO_VERSION);
         return SAGE_ERR_ARGUMENT;
     }
 
@@ -218,12 +304,30 @@ static SageResult load_bistro_scene(BistroState* st, SageVfs* vfs) {
         return SAGE_ERR_ARGUMENT;
     }
 
+    /* Upload bundled HDR IBL + sky dome environment map (san_giuseppe_bridge_4k.hdr -> 512x256 RGBA16F) */
+    if (st->header.env_width > 0u && st->header.env_height > 0u &&
+        st->header.env_compressed_size > 0u &&
+        st->header.env_data_offset + st->header.env_compressed_size <= file_size) {
+        uint16_t* env_px = static_cast<uint16_t*>(sage_alloc(NULL, st->header.env_uncompressed_size));
+        if (env_px) {
+            size_t got = sage_lz4_decompress(file_bytes + st->header.env_data_offset,
+                                             st->header.env_compressed_size,
+                                             env_px,
+                                             st->header.env_uncompressed_size);
+            if (got == st->header.env_uncompressed_size) {
+                (void)sage_r3d_set_env_map_rgba16f(st->r3d, env_px,
+                                                   st->header.env_width, st->header.env_height, 1.15f);
+            }
+            sage_free(NULL, env_px);
+        }
+    }
+
     const SageBistroTextureEntry* tex_entries =
         reinterpret_cast<const SageBistroTextureEntry*>(file_bytes + tex_table_off);
     const SageBistroMeshEntry* mesh_entries =
         reinterpret_cast<const SageBistroMeshEntry*>(file_bytes + mesh_table_off);
 
-    /* Upload all LZ4-compressed RGBA8 PBR textures (BaseColor + ORM) */
+    /* Upload all LZ4-compressed RGBA8 PBR textures (BaseColor, ORM, DirectX Normal Maps — full GPU mips) */
     st->texture_count = st->header.texture_count;
     if (st->texture_count > 0u) {
         st->textures = static_cast<SageTexture3D*>(
@@ -254,7 +358,11 @@ static SageResult load_bistro_scene(BistroState* st, SageVfs* vfs) {
         sage_free(NULL, scratch);
     }
 
-    /* Upload all LZ4-compressed material mesh buckets (2.83M tris across 132 buckets) */
+    /* Upload all LZ4-compressed material mesh buckets & register street-level Jolt static colliders */
+    SageWorld* world = sage_app_world(app);
+    SagePhysicsWorld* phys = sage_app_physics(app);
+    uint64_t phys_ns = 0u;
+
     st->mesh_count = st->header.mesh_count;
     if (st->mesh_count > 0u) {
         st->meshes = static_cast<BistroMeshRuntime*>(
@@ -267,6 +375,8 @@ static SageResult load_bistro_scene(BistroState* st, SageVfs* vfs) {
         size_t vb_cap = 0u;
         uint8_t* ib_buf = NULL;
         size_t ib_cap = 0u;
+        float* col_xyz = NULL;
+        size_t col_xyz_cap = 0u;
 
         for (uint32_t i = 0u; i < st->mesh_count; ++i) {
             const SageBistroMeshEntry& me = mesh_entries[i];
@@ -274,13 +384,13 @@ static SageResult load_bistro_scene(BistroState* st, SageVfs* vfs) {
                 me.ib_offset + me.ib_compressed_size > file_size) continue;
             if (me.vb_uncompressed_size > vb_cap) {
                 uint8_t* next = static_cast<uint8_t*>(sage_realloc(NULL, vb_buf, me.vb_uncompressed_size));
-                if (!next) { sage_free(NULL, vb_buf); sage_free(NULL, ib_buf); sage_free(NULL, file_bytes); return SAGE_ERR_NOMEM; }
+                if (!next) { sage_free(NULL, vb_buf); sage_free(NULL, ib_buf); sage_free(NULL, col_xyz); sage_free(NULL, file_bytes); return SAGE_ERR_NOMEM; }
                 vb_buf = next;
                 vb_cap = me.vb_uncompressed_size;
             }
             if (me.ib_uncompressed_size > ib_cap) {
                 uint8_t* next = static_cast<uint8_t*>(sage_realloc(NULL, ib_buf, me.ib_uncompressed_size));
-                if (!next) { sage_free(NULL, vb_buf); sage_free(NULL, ib_buf); sage_free(NULL, file_bytes); return SAGE_ERR_NOMEM; }
+                if (!next) { sage_free(NULL, vb_buf); sage_free(NULL, ib_buf); sage_free(NULL, col_xyz); sage_free(NULL, file_bytes); return SAGE_ERR_NOMEM; }
                 ib_buf = next;
                 ib_cap = me.ib_uncompressed_size;
             }
@@ -290,10 +400,13 @@ static SageResult load_bistro_scene(BistroState* st, SageVfs* vfs) {
                                                 ib_buf, me.ib_uncompressed_size);
             if (got_vb != me.vb_uncompressed_size || got_ib != me.ib_uncompressed_size) continue;
 
+            const SageMeshVertex* verts = reinterpret_cast<const SageMeshVertex*>(vb_buf);
+            const uint32_t* indices = reinterpret_cast<const uint32_t*>(ib_buf);
+
             SageMeshAssetView mv = {};
-            mv.vertices = reinterpret_cast<const SageMeshVertex*>(vb_buf);
+            mv.vertices = verts;
             mv.vertex_count = me.vertex_count;
-            mv.indices = reinterpret_cast<const uint32_t*>(ib_buf);
+            mv.indices = indices;
             mv.index_count = me.index_count;
             std::memcpy(mv.aabb_min, me.aabb_min, sizeof(float) * 3u);
             std::memcpy(mv.aabb_max, me.aabb_max, sizeof(float) * 3u);
@@ -317,9 +430,51 @@ static SageResult load_bistro_scene(BistroState* st, SageVfs* vfs) {
             if (me.orm_tex_index >= 0 && (uint32_t)me.orm_tex_index < st->texture_count) {
                 rt.mat.orm_tex = st->textures[me.orm_tex_index];
             }
+            if (me.normal_tex_index >= 0 && (uint32_t)me.normal_tex_index < st->texture_count) {
+                rt.mat.normal_tex = st->textures[me.normal_tex_index];
+            }
             rt.cast_shadow = me.cast_shadow;
             rt.tri_count = me.index_count / 3u;
+
+            /* Build Jolt static triangle-mesh colliders for reachable street/building/prop meshes */
+            if (phys && world && !st->bench_mode &&
+                me.aabb_min[1] < 5.5f && me.index_count >= 3u &&
+                !is_non_solid_collider_mesh(me.name) &&
+                st->collider_mesh_count < 160u) {
+                uint64_t pt0 = sage_platform_time_ns(st->platform);
+                size_t needed_floats = (size_t)me.vertex_count * 3u;
+                if (needed_floats > col_xyz_cap) {
+                    float* next = static_cast<float*>(sage_realloc(NULL, col_xyz, needed_floats * sizeof(float)));
+                    if (next) { col_xyz = next; col_xyz_cap = needed_floats; }
+                }
+                if (col_xyz && needed_floats <= col_xyz_cap) {
+                    for (uint32_t v = 0u; v < me.vertex_count; ++v) {
+                        col_xyz[v * 3u + 0u] = verts[v].position[0];
+                        col_xyz[v * 3u + 1u] = verts[v].position[1];
+                        col_xyz[v * 3u + 2u] = verts[v].position[2];
+                    }
+                    SageEntity e = sage_ecs_entity_create(world);
+                    if (e != 0u) {
+                        SageTransform tf;
+                        sage_transform_identity(&tf);
+                        SagePhysicsBody pb = {};
+                        pb.shape = SAGE_PHYSICS_SHAPE_MESH;
+                        pb.flags = SAGE_PHYSICS_BODY_STATIC;
+                        pb.mass_kg = 0.0f;
+                        pb.friction = 0.75f;
+                        pb.restitution = 0.05f;
+                        sage_ecs_transform_set(world, e, &tf);
+                        sage_ecs_physics_body_set(world, e, &pb);
+                        if (sage_phys_body_add_triangle_mesh(phys, e, col_xyz, me.vertex_count,
+                                                             indices, me.index_count) == SAGE_OK) {
+                            st->collider_mesh_count++;
+                        }
+                    }
+                }
+                phys_ns += sage_platform_time_ns(st->platform) - pt0;
+            }
         }
+        sage_free(NULL, col_xyz);
         sage_free(NULL, vb_buf);
         sage_free(NULL, ib_buf);
     }
@@ -327,13 +482,15 @@ static SageResult load_bistro_scene(BistroState* st, SageVfs* vfs) {
     sage_free(NULL, file_bytes);
     uint64_t t1 = sage_platform_time_ns(st->platform);
     st->load_ms = (double)(t1 - t0) * 1e-6;
-    std::printf("Loaded %s in %.1f ms (%u meshes, %u textures, %u tris, %u streetlamps)\n",
+    st->phys_ms = (double)phys_ns * 1e-6;
+    std::printf("Loaded %s in %.1f ms (%u meshes, %u PBR+normal textures, %u tris, %u streetlamps, %u Jolt colliders in %.1f ms)\n",
                 st->scene_file, st->load_ms, st->mesh_count, st->texture_count,
-                st->header.total_triangles, st->header.light_count);
+                st->header.total_triangles, st->header.light_count,
+                st->collider_mesh_count, st->phys_ms);
     return SAGE_OK;
 }
 
-static void submit_bistro_scene(BistroState* st) {
+static void submit_bistro_scene(BistroState* st, SageApp* app) {
     SageCamera3D cam = sage_r3d_camera_default();
     if (st->cinematic_tour) {
         eval_cinematic_camera(st, st->tour_time, &cam);
@@ -363,14 +520,14 @@ static void submit_bistro_scene(BistroState* st) {
 
     SagePostConfig3D post = sage_r3d_post_default();
     post.tonemap = st->tonemap;
-    post.exposure = (st->time_mode == 2) ? 1.55f : 1.18f;
-    post.bloom_threshold = 1.20f;
-    post.bloom_strength = (st->time_mode == 2) ? 0.34f : 0.20f;
+    post.exposure = (st->time_mode == 2) ? 1.50f : ((st->weather_mode >= 1) ? 1.24f : 1.12f);
+    post.bloom_threshold = 1.15f;
+    post.bloom_strength = (st->time_mode == 2) ? 0.36f : 0.22f;
 
     sage_r3d_begin_scene(st->r3d, &cam, &sun, &post);
 
-    /* Add Parisian streetlamp & bistro terrace warm point lights (stronger at golden hour/night!) */
-    float lamp_boost = (st->time_mode == 2) ? 2.4f : ((st->time_mode == 1) ? 1.5f : 0.75f);
+    /* Add Parisian streetlamp & bistro terrace warm point lights (brighter at golden hour, night & storm!) */
+    float lamp_boost = (st->time_mode == 2) ? 2.5f : ((st->time_mode == 1 || st->weather_mode >= 1) ? 1.6f : 0.85f);
     for (uint32_t i = 0u; i < st->header.light_count && i < SAGE_R3D_MAX_POINT_LIGHTS; ++i) {
         SagePointLight3D pl;
         std::memcpy(pl.position, st->header.lights[i].position, sizeof(float) * 3u);
@@ -382,7 +539,7 @@ static void submit_bistro_scene(BistroState* st) {
 
     SageTransform id;
     sage_transform_identity(&id);
-    float emis_boost = (st->time_mode == 2) ? 2.2f : ((st->time_mode == 1) ? 1.35f : 0.85f);
+    float emis_boost = (st->time_mode == 2) ? 2.3f : ((st->time_mode == 1 || st->weather_mode >= 1) ? 1.5f : 0.90f);
     for (uint32_t i = 0u; i < st->mesh_count; ++i) {
         const BistroMeshRuntime& rt = st->meshes[i];
         if (rt.mesh == SAGE_R3D_INVALID_MESH) continue;
@@ -390,6 +547,11 @@ static void submit_bistro_scene(BistroState* st) {
         m.emissive *= emis_boost;
         (void)sage_r3d_submit_mesh(st->r3d, rt.mesh, &id, &m,
                                    (st->shadows_enabled && rt.cast_shadow) ? 1 : 0);
+    }
+
+    /* Submit falling rain streaks & cobblestone splashes from sage_vfx */
+    if (st->vfx && st->m_unit_box != SAGE_R3D_INVALID_MESH && st->weather_mode >= 1) {
+        sage_vfx_submit_render3d(st->vfx, sage_app_world(app), st->r3d, st->m_unit_box);
     }
 }
 
@@ -405,11 +567,11 @@ extern "C" SageResult bistro_ui_overlay(SageGpuDevice* gpu, SageGpuRenderPass pa
     return SAGE_OK;
 }
 
-extern "C" SageResult bistro_gpu_render(SageApp*, SageGpuDevice*, int32_t w, int32_t h, float, void* ud) {
+extern "C" SageResult bistro_gpu_render(SageApp* app, SageGpuDevice*, int32_t w, int32_t h, float, void* ud) {
     BistroState* st = static_cast<BistroState*>(ud);
     if (!st || !st->r3d) return SAGE_ERR_RENDER;
     (void)sage_r3d_resize(st->r3d, w, h);
-    submit_bistro_scene(st);
+    submit_bistro_scene(st, app);
     SageResult r = sage_r3d_render(st->r3d);
     if (r == SAGE_OK) {
         SageRender3DStats stats;
@@ -441,6 +603,7 @@ extern "C" void bistro_ink_blit(float out_rgba[4], float fx, float fy,
 extern "C" void bistro_frame(SageApp* app, float dt, void* ud) {
     BistroState* st = static_cast<BistroState*>(ud);
     const SageInput* in = sage_app_input(app);
+    SagePhysicsWorld* phys = sage_app_physics(app);
 
     if (dt > 0.0f) {
         float ms = dt * 1000.0f;
@@ -457,11 +620,11 @@ extern "C" void bistro_frame(SageApp* app, float dt, void* ud) {
 
     if (in && !st->bench_mode) {
         float look_spd = 1.65f * dt;
-        int moved = 0;
-        if (sage_input_key_down(in, SAGE_KEY_LEFT))  { st->cam_yaw += look_spd; moved = 1; }
-        if (sage_input_key_down(in, SAGE_KEY_RIGHT)) { st->cam_yaw -= look_spd; moved = 1; }
-        if (sage_input_key_down(in, SAGE_KEY_UP))    { st->cam_pitch += look_spd; moved = 1; }
-        if (sage_input_key_down(in, SAGE_KEY_DOWN))  { st->cam_pitch -= look_spd; moved = 1; }
+        int manual_input = 0;
+        if (sage_input_key_down(in, SAGE_KEY_LEFT))  { st->cam_yaw += look_spd; manual_input = 1; }
+        if (sage_input_key_down(in, SAGE_KEY_RIGHT)) { st->cam_yaw -= look_spd; manual_input = 1; }
+        if (sage_input_key_down(in, SAGE_KEY_UP))    { st->cam_pitch += look_spd; manual_input = 1; }
+        if (sage_input_key_down(in, SAGE_KEY_DOWN))  { st->cam_pitch -= look_spd; manual_input = 1; }
         if (st->cam_pitch > 1.35f) st->cam_pitch = 1.35f;
         if (st->cam_pitch < -1.35f) st->cam_pitch = -1.35f;
 
@@ -470,19 +633,48 @@ extern "C" void bistro_frame(SageApp* app, float dt, void* ud) {
         float fx = std::sin(st->cam_yaw) * cp;
         float fy = sp;
         float fz = std::cos(st->cam_yaw) * cp;
+        float hfx = std::sin(st->cam_yaw);
+        float hfz = std::cos(st->cam_yaw);
         float rx = std::cos(st->cam_yaw);
         float rz = -std::sin(st->cam_yaw);
+        int sprint = (sage_input_key_down(in, SAGE_KEY_LSHIFT) || sage_input_key_down(in, SAGE_KEY_RSHIFT)) ? 1 : 0;
 
-        float spd = (sage_input_key_down(in, SAGE_KEY_LSHIFT) || sage_input_key_down(in, SAGE_KEY_RSHIFT))
-                        ? 22.0f : 7.5f;
-        float step = spd * dt;
-        if (sage_input_key_down(in, SAGE_KEY_W)) { st->cam_pos[0] += fx * step; st->cam_pos[1] += fy * step; st->cam_pos[2] += fz * step; moved = 1; }
-        if (sage_input_key_down(in, SAGE_KEY_S)) { st->cam_pos[0] -= fx * step; st->cam_pos[1] -= fy * step; st->cam_pos[2] -= fz * step; moved = 1; }
-        if (sage_input_key_down(in, SAGE_KEY_A)) { st->cam_pos[0] += rx * step; st->cam_pos[2] += rz * step; moved = 1; }
-        if (sage_input_key_down(in, SAGE_KEY_D)) { st->cam_pos[0] -= rx * step; st->cam_pos[2] -= rz * step; moved = 1; }
-        if (sage_input_key_down(in, SAGE_KEY_E)) { st->cam_pos[1] += step; moved = 1; }
-        if (sage_input_key_down(in, SAGE_KEY_Q)) { st->cam_pos[1] -= step; moved = 1; }
-        if (moved) st->cinematic_tour = 0;
+        float move_f = 0.0f, move_s = 0.0f;
+        if (sage_input_key_down(in, SAGE_KEY_W)) { move_f += 1.0f; manual_input = 1; }
+        if (sage_input_key_down(in, SAGE_KEY_S)) { move_f -= 1.0f; manual_input = 1; }
+        if (sage_input_key_down(in, SAGE_KEY_A)) { move_s += 1.0f; manual_input = 1; }
+        if (sage_input_key_down(in, SAGE_KEY_D)) { move_s -= 1.0f; manual_input = 1; }
+        if (manual_input) st->cinematic_tour = 0;
+
+        if (st->walk_mode && st->character && phys && !st->cinematic_tour) {
+            float walk_spd = sprint ? 9.5f : 4.2f;
+            float wx = hfx * move_f + rx * move_s;
+            float wz = hfz * move_f + rz * move_s;
+            float len = std::sqrt(wx * wx + wz * wz);
+            float wish_xz[2] = { 0.0f, 0.0f };
+            if (len > 1e-4f) {
+                wish_xz[0] = (wx / len) * walk_spd;
+                wish_xz[1] = (wz / len) * walk_spd;
+            }
+            int jump = sage_input_key_down(in, SAGE_KEY_SPACE) ? 1 : 0;
+            sage_char_update(st->character, phys, wish_xz, jump, dt < 0.05f ? dt : 0.05f);
+            const SageCharacterState* cs = sage_char_state(st->character);
+            if (cs) {
+                st->cam_pos[0] = cs->position_m[0];
+                st->cam_pos[1] = cs->position_m[1] + kEyeHeightAboveCenter;
+                st->cam_pos[2] = cs->position_m[2];
+                /* Safety respawn on street if ever clipped below basement */
+                if (st->cam_pos[1] < -2.5f) apply_camera_preset(st, 0);
+            }
+        } else if (!st->cinematic_tour) {
+            float fly_spd = sprint ? 22.0f : 7.5f;
+            float step = fly_spd * dt;
+            st->cam_pos[0] += (fx * move_f + rx * move_s) * step;
+            st->cam_pos[1] += (fy * move_f) * step;
+            st->cam_pos[2] += (fz * move_f + rz * move_s) * step;
+            if (sage_input_key_down(in, SAGE_KEY_E)) { st->cam_pos[1] += step; }
+            if (sage_input_key_down(in, SAGE_KEY_Q)) { st->cam_pos[1] -= step; }
+        }
 
         const SageKey pkeys[4] = { SAGE_KEY_1, SAGE_KEY_2, SAGE_KEY_3, SAGE_KEY_4 };
         for (int i = 0; i < 4; ++i) {
@@ -506,8 +698,8 @@ extern "C" void bistro_frame(SageApp* app, float dt, void* ud) {
 
         int kr = sage_input_key_down(in, SAGE_KEY_R);
         if (kr && !st->prev_keys[6]) {
-            st->rain_enabled = !st->rain_enabled;
-            sage_sky_set_weather(st->sky, st->rain_enabled ? SAGE_WEATHER_RAIN : SAGE_WEATHER_CLEAR);
+            st->weather_mode = (st->weather_mode + 1) % 3;
+            apply_weather_mode(st);
         }
         st->prev_keys[6] = kr;
 
@@ -524,9 +716,39 @@ extern "C" void bistro_frame(SageApp* app, float dt, void* ud) {
         int kf1 = sage_input_key_down(in, SAGE_KEY_F1);
         if (kf1 && !st->prev_keys[9]) st->show_hud = !st->show_hud;
         st->prev_keys[9] = kf1;
+
+        int kf = sage_input_key_down(in, SAGE_KEY_F);
+        if (kf && !st->prev_keys[10]) {
+            if (st->character) {
+                st->walk_mode = !st->walk_mode;
+                if (st->walk_mode) sync_character_to_camera(st);
+            }
+        }
+        st->prev_keys[10] = kf;
     }
 
     sage_sky_update(st->sky, dt);
+
+    /* Step realistic falling rain streaks + cobblestone splashes around viewer when raining */
+    if (st->vfx && st->weather_mode >= 1) {
+        SageCamera3D cur_cam = {};
+        if (st->cinematic_tour) {
+            eval_cinematic_camera(st, st->tour_time, &cur_cam);
+        } else {
+            std::memcpy(cur_cam.position, st->cam_pos, sizeof(float) * 3u);
+        }
+        sage_vfx_update(st->vfx, cur_cam.position, st->sky, dt);
+        /* Spawn fine splash mist puffs hitting the wet cobblestone street around camera */
+        int splashes = (st->weather_mode == 2) ? 6 : 3;
+        for (int s = 0; s < splashes; ++s) {
+            float ox = (next_rand01(&st->rng_state) - 0.5f) * 18.0f;
+            float oz = (next_rand01(&st->rng_state) - 0.5f) * 18.0f;
+            float sp[3] = { cur_cam.position[0] + ox, 0.22f, cur_cam.position[2] + oz };
+            float sv[3] = { (next_rand01(&st->rng_state) - 0.5f) * 0.6f, 0.9f + next_rand01(&st->rng_state) * 0.7f, (next_rand01(&st->rng_state) - 0.5f) * 0.6f };
+            float sc[4] = { 0.72f, 0.80f, 0.88f, 0.55f };
+            sage_vfx_spawn_particle(st->vfx, SAGE_PARTICLE_SPLASH, sp, sv, sc, 0.045f, 0.22f);
+        }
+    }
 
     /* Refresh benchmark HUD 4 times per second */
     int32_t vw = 1280, vh = 720;
@@ -559,15 +781,12 @@ extern "C" void bistro_frame(SageApp* app, float dt, void* ud) {
                       mtris_drawn, mtris_total, stats.draw_calls, vram_mb, budg_mb);
         sage_ui_set_text(st->ui, st->ui_geo, line);
 
-        const char* cam_name = st->cinematic_tour
-                                   ? "CINEMATIC TOUR"
-                                   : ((uint32_t)st->active_preset < st->header.camera_count
-                                          ? st->header.cameras[st->active_preset].name
-                                          : "FREE FLY");
-        std::snprintf(line, sizeof(line), "CAM: %s | %s | %s | SHD:%s",
-                      cam_name, time_mode_name(st->time_mode),
+        const char* mode_str = st->cinematic_tour ? "TOUR" : (st->walk_mode ? "WALK:JOLT" : "FLY");
+        std::snprintf(line, sizeof(line), "%s | %s | %s | %s | SHD:%s",
+                      mode_str, time_mode_name(st->time_mode),
+                      weather_mode_name(st->weather_mode),
                       st->tonemap == SAGE_TONEMAP_ACES ? "ACES" : "AGX",
-                      st->shadows_enabled ? "ON" : "OFF");
+                      st->shadows_enabled ? "2CSM" : "OFF");
         sage_ui_set_text(st->ui, st->ui_scene, line);
     }
 
@@ -575,7 +794,7 @@ extern "C" void bistro_frame(SageApp* app, float dt, void* ud) {
     sage_ui_update(st->ui, in, vw, vh, dt);
 
     if (!sage_app_gpu(app) && st->r3d && st->ink_readback) {
-        submit_bistro_scene(st);
+        submit_bistro_scene(st, app);
         if (sage_r3d_render(st->r3d) == SAGE_OK &&
             sage_r3d_readback_rgba8(st->r3d, st->ink_readback, st->ink_w * 4) == SAGE_OK) {
             if (st->show_hud) {
@@ -593,6 +812,7 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
     st->show_hud = 1;
     st->tonemap = SAGE_TONEMAP_ACES;
     st->cinematic_tour = st->bench_mode ? 1 : 0;
+    st->rng_state = 0x5A6EB157u;
 
     SageVfs* vfs = sage_vfs_stdio_create(st->pack_dir, NULL);
     if (!vfs) return SAGE_ERR_NOT_FOUND;
@@ -606,9 +826,9 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
     }
 
     SageSkyConfig scfg = sage_sky_config_default();
-    scfg.initial_hour = 14.25f;
-    scfg.initial_preset = SAGE_WEATHER_CLEAR;
-    scfg.time_scale_hours_per_sec = 0.0f; /* Keep sun steady for reproducible benchmark lighting */
+    scfg.initial_hour = 14.50f;
+    scfg.initial_preset = SAGE_WEATHER_PARTLY_CLOUDY;
+    scfg.time_scale_hours_per_sec = 0.0f;
     st->sky = sage_sky_create(&scfg, NULL);
 
     static const char* kNames[12] = {
@@ -644,6 +864,7 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
     rcfg.shadow_map_size = 2048;
     rcfg.enable_shadows = 1;
     rcfg.enable_hdr_post = 1;
+    rcfg.enable_ssao = 0; /* TBDR-clean: keep HDR depth strictly TRANSIENT / STORE_OP_DONT_CARE */
 
     if (gpu) {
         int32_t w = 1280, h = 720;
@@ -678,11 +899,30 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
         sage_renderer_set_shader(sage_app_renderer(app), bistro_ink_blit, st);
     }
 
-    /* Load baked SAGEBST1 Bistro geometry & PBR textures via SageVfs */
-    SageResult lr = load_bistro_scene(st, vfs);
+    (void)sage_r3d_mesh_create_box(st->r3d, 1.0f, 1.0f, 1.0f, &st->m_unit_box);
+
+    /* Rain streak & splash VFX world (water basin disabled in Paris street) */
+    SageWaterConfig wcfg = sage_water_config_default();
+    wcfg.enabled = 0;
+    st->vfx = sage_vfx_create(&wcfg, NULL);
+
+    /* Load baked SAGEBST1 v2 Bistro geometry, BC5 normal maps, HDR IBL & Jolt colliders */
+    SageResult lr = load_bistro_scene(st, app, vfs);
     if (lr != SAGE_OK) return lr;
 
     apply_camera_preset(st, 0);
+
+    /* Create Jolt grounded character controller for Walk Mode (toggled with F) */
+    if (sage_app_physics(app) && st->collider_mesh_count > 0u) {
+        SageCharacterConfig ccfg = sage_char_config_default();
+        ccfg.radius_m = 0.32f;
+        ccfg.half_height_m = 0.55f;
+        ccfg.step_height_m = 0.42f;
+        ccfg.jump_speed_mps = 6.2f;
+        float start_pos[3] = { st->cam_pos[0], st->cam_pos[1] - kEyeHeightAboveCenter, st->cam_pos[2] };
+        st->character = sage_char_create(&ccfg, start_pos);
+        st->walk_mode = st->bench_mode ? 0 : 1;
+    }
 
     /* Build single-draw-call GPU benchmark HUD */
     st->ui = sage_ui_create(NULL);
@@ -696,16 +936,16 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
     SageGpuInfo gi = {};
     if (gpu) sage_gpu_device_info(gpu, &gi);
     char title_str[128];
-    std::snprintf(title_str, sizeof(title_str), "SAGE BISTRO v5.2 BENCHMARK  [%s]",
+    std::snprintf(title_str, sizeof(title_str), "SAGE BISTRO v5.2 PBR+IBL  [%s]",
                   gpu ? gi.device_name : "INK CPU");
 
-    st->ui_panel = sage_ui_add_panel(st->ui, { 14.0f, 14.0f, 590.0f, 96.0f }, bg, border);
+    st->ui_panel = sage_ui_add_panel(st->ui, { 14.0f, 14.0f, 595.0f, 96.0f }, bg, border);
     st->ui_title = sage_ui_add_label(st->ui, 26.0f, 24.0f, 1.20f, title_str, gold);
     st->ui_perf  = sage_ui_add_label(st->ui, 26.0f, 46.0f, 1.05f, "WARMING UP...", white);
     st->ui_geo   = sage_ui_add_label(st->ui, 26.0f, 66.0f, 1.00f, "", cyan);
     st->ui_scene = sage_ui_add_label(st->ui, 26.0f, 86.0f, 1.00f, "", dim);
-    st->ui_hint  = sage_ui_add_label(st->ui, 16.0f, 692.0f, 0.92f,
-                                     "WASD/QE:FLY  ARROWS:LOOK  1-4:CAM  C:TOUR  N:TIME  R:RAIN  H:SHADOWS  T:TONEMAP  F1:HUD",
+    st->ui_hint  = sage_ui_add_label(st->ui, 16.0f, 692.0f, 0.90f,
+                                     "WASD:MOVE  SPACE:JUMP  F:WALK/FLY  ARROWS:LOOK  1-4:CAM  C:TOUR  N:TIME  R:RAIN/STORM  H:SHD  T:TONEMAP  F1:HUD",
                                      dim);
     return SAGE_OK;
 }
@@ -732,24 +972,27 @@ extern "C" void bistro_shutdown(SageApp* app, void* ud) {
         double vram_mb = (double)last_stats.vram_used_bytes / (1024.0 * 1024.0);
 
         std::printf("\n=== SAGE Bistro v5.2 Benchmark Report ===\n");
-        std::printf("  Scene:          %s (%u meshes, %u PBR textures, %u scene tris)\n",
+        std::printf("  Scene:          %s (%u meshes, %u PBR+normal textures, %u scene tris)\n",
                     st->scene_file, st->mesh_count, st->texture_count, st->header.total_triangles);
         std::printf("  Backend:        %s (%s)\n",
                     gpu ? sage_gpu_backend_name(gi.backend) : "Ink",
                     gpu ? gi.device_name : "CPU Software");
-        std::printf("  Load Time:      %.1f ms (SageVfs + LZ4 + GPU upload)\n", st->load_ms);
+        std::printf("  Load Time:      %.1f ms (Jolt colliders: %u meshes in %.1f ms)\n",
+                    st->load_ms, st->collider_mesh_count, st->phys_ms);
         std::printf("  Frames:         %llu | Avg FPS: %.2f\n",
                     (unsigned long long)st->frames_rendered, avg_fps);
         std::printf("  Frame Time:     avg=%.2f ms | p50=%.2f ms | p95=%.2f ms | p99=%.2f ms\n",
                     avg_ms, p50, p95, p99);
         std::printf("  GPU Time:       avg=%.2f ms\n", avg_gpu);
-        std::printf("  Throughput:     %.2fM tris/frame (shadow+PBR) | %.1f Mtris/sec | %.1f draw calls/frame\n",
+        std::printf("  Throughput:     %.2fM tris/frame (2-CSM+PBR) | %.1f Mtris/sec | %.1f draw calls/frame\n",
                     avg_tris / 1e6, mtris_per_sec, avg_draws);
         std::printf("  VRAM Used:      %.1f MiB / %.0f MiB budget\n",
                     vram_mb, (double)last_stats.vram_budget_bytes / (1024.0 * 1024.0));
         std::printf("=========================================\n");
     }
 
+    sage_char_destroy(st->character);
+    sage_vfx_destroy(st->vfx);
     sage_ui_destroy(st->ui);
     sage_free(NULL, st->meshes);
     sage_free(NULL, st->textures);
@@ -776,9 +1019,10 @@ int main(int argc, char** argv) {
 
     app_cfg.width = 1280;
     app_cfg.height = 720;
-    app_cfg.enable_physics = 0;
+    app_cfg.enable_physics = 1;
     app_cfg.enable_audio = 0;
-    app_cfg.ecs.max_entities = 64u;
+    app_cfg.ecs.max_entities = 256u;
+    app_cfg.physics.gravity_mps2[1] = -9.81f;
     app_cfg.gpu_memory_budget_bytes = 1024ull * 1024ull * 1024ull; /* 1 GiB desktop benchmark budget */
 
     for (int i = 1; i < argc; ++i) {
@@ -829,7 +1073,7 @@ int main(int argc, char** argv) {
     char title_buf[128];
     for (int t = 0; t < try_count && !app; ++t) {
         SageGpuBackend cand = try_order[t];
-        std::snprintf(title_buf, sizeof(title_buf), "SAGE · %s · Amazon Lumberyard Bistro v5.2 Benchmark",
+        std::snprintf(title_buf, sizeof(title_buf), "SAGE · %s · Amazon Lumberyard Bistro v5.2 PBR+IBL",
                       sage_gpu_backend_name(cand));
         app_cfg.title = title_buf;
         SageSdl3Config sdl_cfg = sage_platform_sdl3_config_default();
@@ -864,7 +1108,7 @@ int main(int argc, char** argv) {
     if (!app) return 1;
 
     std::printf("Build: %s\n", sage_build_id_string());
-    std::printf("Controls: WASD/QE fly, Arrows look, 1-4 presets, C tour, N time, R rain, H shadows, T tonemap, F1 HUD, Esc quit\n");
+    std::printf("Controls: WASD move, Space jump, F walk/fly, Arrows look, 1-4 presets, C tour, N time, R rain/storm, H shadows, T tonemap, F1 HUD, Esc quit\n");
 
     BistroState state = {};
     state.pack_dir = pack_dir;

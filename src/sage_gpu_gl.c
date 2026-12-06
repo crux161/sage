@@ -51,6 +51,7 @@ enum {
     GL_UNSIGNED_SHORT = 0x1403,
     GL_UNSIGNED_INT = 0x1405,
     GL_FLOAT = 0x1406,
+    GL_HALF_FLOAT = 0x140B,
     GL_DEPTH_COMPONENT = 0x1902,
     GL_RGBA = 0x1908,
     GL_VENDOR = 0x1F00,
@@ -58,6 +59,7 @@ enum {
     GL_VERSION = 0x1F02,
     GL_NEAREST = 0x2600,
     GL_LINEAR = 0x2601,
+    GL_LINEAR_MIPMAP_LINEAR = 0x2703,
     GL_TEXTURE_MAG_FILTER = 0x2800,
     GL_TEXTURE_MIN_FILTER = 0x2801,
     GL_TEXTURE_WRAP_S = 0x2802,
@@ -67,6 +69,7 @@ enum {
     GL_CLAMP_TO_EDGE = 0x812F,
     GL_MIRRORED_REPEAT = 0x8370,
     GL_TEXTURE0 = 0x84C0,
+    GL_TEXTURE_MAX_ANISOTROPY_EXT = 0x84FE,
     GL_DEPTH_STENCIL = 0x84F9,
     GL_RGBA16F = 0x881A,
     GL_ARRAY_BUFFER = 0x8892,
@@ -122,6 +125,8 @@ typedef void (*PFN_glActiveTexture)(GLenum);
 typedef void (*PFN_glBindTexture)(GLenum, GLuint);
 typedef void (*PFN_glTexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*);
 typedef void (*PFN_glTexParameteri)(GLenum, GLenum, GLint);
+typedef void (*PFN_glTexParameterf)(GLenum, GLenum, GLfloat);
+typedef void (*PFN_glGenerateMipmap)(GLenum);
 typedef void (*PFN_glGenFramebuffers)(GLsizei, GLuint*);
 typedef void (*PFN_glDeleteFramebuffers)(GLsizei, const GLuint*);
 typedef void (*PFN_glBindFramebuffer)(GLenum, GLuint);
@@ -160,7 +165,7 @@ typedef void (*PFN_glDispatchCompute)(GLuint, GLuint, GLuint);
 typedef void (*PFN_glMemoryBarrier)(GLbitfield);
 
 #define GL_MAX_BUFFERS 1024u
-#define GL_MAX_TEXTURES 512u
+#define GL_MAX_TEXTURES 768u
 #define GL_MAX_SAMPLERS 32u
 #define GL_MAX_SHADERS 64u
 #define GL_MAX_PASSES 32u
@@ -182,6 +187,7 @@ typedef struct GlTexSlot {
     GLuint id;
     uint32_t width;
     uint32_t height;
+    uint32_t mip_levels;
     SageGpuFormat format;
     uint64_t bytes;
     int is_depth;
@@ -287,6 +293,8 @@ typedef struct GlBackend {
     PFN_glBindTexture fpBindTexture;
     PFN_glTexImage2D fpTexImage2D;
     PFN_glTexParameteri fpTexParameteri;
+    PFN_glTexParameterf fpTexParameterf;
+    PFN_glGenerateMipmap fpGenerateMipmap;
     PFN_glGenFramebuffers fpGenFramebuffers;
     PFN_glDeleteFramebuffers fpDeleteFramebuffers;
     PFN_glBindFramebuffer fpBindFramebuffer;
@@ -542,6 +550,7 @@ static SageResult gl_texture_create(void* impl, const SageGpuTextureDesc* desc, 
     gl->textures[slot].id = id;
     gl->textures[slot].width = desc->width;
     gl->textures[slot].height = desc->height;
+    gl->textures[slot].mip_levels = desc->mip_levels ? desc->mip_levels : 1u;
     gl->textures[slot].format = desc->format;
     gl->textures[slot].bytes = bytes;
     gl->textures[slot].is_depth = is_depth;
@@ -564,11 +573,27 @@ static void gl_texture_destroy(void* impl, SageGpuTexture handle) {
 static SageResult gl_texture_upload(void* impl, SageGpuTexture handle, const void* data, size_t size) {
     GlBackend* gl = (GlBackend*)impl;
     GlTexSlot* t = gl_get_tex(gl, handle);
-    if (!t || !data || size < (size_t)t->width * t->height * 4u || t->is_depth) return SAGE_ERR_ARGUMENT;
+    if (!t || !data || t->is_depth) return SAGE_ERR_ARGUMENT;
     gl->fpBindTexture(GL_TEXTURE_2D, t->id);
     gl->fpPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    gl->fpTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)t->width, (GLsizei)t->height,
-                     0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    if (t->format == SAGE_GPU_FORMAT_RGBA16_FLOAT) {
+        if (size < (size_t)t->width * t->height * 8u) {
+            gl->fpBindTexture(GL_TEXTURE_2D, 0u);
+            return SAGE_ERR_ARGUMENT;
+        }
+        gl->fpTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, (GLsizei)t->width, (GLsizei)t->height,
+                         0, GL_RGBA, GL_HALF_FLOAT, data);
+    } else {
+        if (size < (size_t)t->width * t->height * 4u) {
+            gl->fpBindTexture(GL_TEXTURE_2D, 0u);
+            return SAGE_ERR_ARGUMENT;
+        }
+        gl->fpTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)t->width, (GLsizei)t->height,
+                         0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+    }
+    if (t->mip_levels > 1u && gl->fpGenerateMipmap) {
+        gl->fpGenerateMipmap(GL_TEXTURE_2D);
+    }
     gl->fpBindTexture(GL_TEXTURE_2D, 0u);
     return SAGE_OK;
 }
@@ -1072,9 +1097,14 @@ static SageResult gl_cmd_bind_texture(void* impl, uint32_t binding, SageGpuTextu
     gl->fpActiveTexture(GL_TEXTURE0 + binding);
     gl->fpBindTexture(GL_TEXTURE_2D, t->id);
     gl->fpTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
-                        s->desc.min_filter == SAGE_GPU_FILTER_LINEAR ? GL_LINEAR : GL_NEAREST);
+                        s->desc.min_filter == SAGE_GPU_FILTER_LINEAR
+                            ? (t->mip_levels > 1u ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR)
+                            : GL_NEAREST);
     gl->fpTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
                         s->desc.mag_filter == SAGE_GPU_FILTER_LINEAR ? GL_LINEAR : GL_NEAREST);
+    if (t->mip_levels > 1u && s->desc.min_filter == SAGE_GPU_FILTER_LINEAR && gl->fpTexParameterf) {
+        gl->fpTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, 8.0f);
+    }
     gl->fpTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S,
                         s->desc.address_u == SAGE_GPU_ADDRESS_REPEAT
                             ? GL_REPEAT : (s->desc.address_u == SAGE_GPU_ADDRESS_MIRRORED_REPEAT
@@ -1279,6 +1309,8 @@ void* sage_gpu_gl_create(const SageGpuDeviceConfig* config, const SageGpuBackend
     LOAD_GL(fpBindTexture, glBindTexture);
     LOAD_GL(fpTexImage2D, glTexImage2D);
     LOAD_GL(fpTexParameteri, glTexParameteri);
+    LOAD_GL_OPT(fpTexParameterf, glTexParameterf);
+    LOAD_GL_OPT(fpGenerateMipmap, glGenerateMipmap);
     LOAD_GL(fpGenFramebuffers, glGenFramebuffers);
     LOAD_GL(fpDeleteFramebuffers, glDeleteFramebuffers);
     LOAD_GL(fpBindFramebuffer, glBindFramebuffer);

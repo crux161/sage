@@ -20,6 +20,7 @@ layout(set = 0, binding = 0) uniform SageUbo0 {
 
 layout(set = 0, binding = 1) uniform sampler2D u_tex1; /* 256x256 32^3 Perlin-Worley atlas */
 layout(set = 0, binding = 2) uniform sampler2D u_tex2; /* 128x128 CloudMapA/B */
+layout(set = 0, binding = 3) uniform sampler2D u_tex3; /* Optional equirectangular HDR sky dome */
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_sky;
@@ -78,10 +79,26 @@ float eval_cloud_density(vec3 world_p, float h_norm) {
     return d * height_grad * sky.sky_horizon_dens.w * 0.0022;
 }
 
+vec2 dir_to_equirect_uv(vec3 d) {
+    float u = atan(d.z, d.x) / (2.0 * PI) + 0.5;
+    float v = acos(clamp(d.y, -1.0, 1.0)) / PI;
+    return vec2(u, v);
+}
+
 vec3 eval_sky_background(vec3 rd) {
     float elev = clamp(rd.y, -0.3, 1.0);
-    float h_t = pow(clamp(elev, 0.0, 1.0), 0.52);
+    float h_t = pow(clamp(elev, 0.0, 1.0), 0.42);
     vec3 sky_col = mix(sky.sky_horizon_dens.rgb, sky.sky_zenith_cov.rgb, h_t);
+
+    /* Blend physical HDRI sky dome (e.g. san_giuseppe_bridge_4k.hdr) when provided */
+    if (sky.moon_col_pad.w > 0.001) {
+        vec3 env = textureLod(u_tex3, dir_to_equirect_uv(rd), 0.0).rgb;
+        float sun_el = smoothstep(-0.08, 0.28, sky.sun_dir_int.y);
+        float storm_dim = 1.0 - sky.atmos_params.z * 0.65;
+        vec3 hdr_sky = env * (sky.moon_col_pad.w * 0.62 * sun_el * storm_dim);
+        /* Keep vibrant daytime/sunset HDRI clouds & blue zenith while respecting night starfield */
+        sky_col = mix(sky_col, hdr_sky, 0.72 * sun_el * (1.0 - sky.atmos_params.z * 0.55));
+    }
 
     /* Below horizon blends into muted ground haze */
     if (rd.y < 0.0) {
@@ -93,7 +110,7 @@ vec3 eval_sky_background(vec3 rd) {
     float cos_s = dot(rd, sun_d);
     float mie = hg_phase(cos_s, sky.atmos_params.y) * sky.atmos_params.x;
     float sun_vis = smoothstep(-0.08, 0.08, sun_d.y);
-    sky_col += sky.sun_col_stars.rgb * (mie * 0.45 * sky.sun_dir_int.w * sun_vis);
+    sky_col += sky.sun_col_stars.rgb * (mie * 0.35 * sky.sun_dir_int.w * sun_vis);
     float sun_disc = smoothstep(0.9991, 0.9997, cos_s) * sun_vis * (1.0 - sky.atmos_params.z * 0.85);
     sky_col += sky.sun_col_stars.rgb * (sun_disc * 14.0 * max(sky.sun_dir_int.w, 0.4));
 
@@ -114,9 +131,9 @@ vec3 eval_sky_background(vec3 rd) {
         }
     }
 
-    /* Atmospheric horizon fog band */
-    float hor_fog = exp(-abs(rd.y) * mix(14.0, 4.5, clamp(sky.fog_col_dens.w * 80.0, 0.0, 1.0)));
-    sky_col = mix(sky_col, sky.fog_col_dens.rgb, hor_fog * 0.38);
+    /* Subtle horizon haze that preserves blue sky & clouds visible above street rooftops */
+    float hor_fog = exp(-abs(rd.y) * mix(18.0, 6.0, clamp(sky.fog_col_dens.w * 80.0, 0.0, 1.0)));
+    sky_col = mix(sky_col, sky.fog_col_dens.rgb, hor_fog * 0.18);
     return sky_col;
 }
 
@@ -161,7 +178,7 @@ void main() {
     vec3 cloud_light = vec3(0.0);
 
     /* Quarter-res volumetric raymarch across [cloud_base_m, cloud_top_m] slab */
-    if (rd.y > 0.025 && sky.sky_zenith_cov.w > 0.04) {
+    if (rd.y > 0.012 && sky.sky_zenith_cov.w > 0.04) {
         float base_h = sky.cloud_layer.x;
         float top_h = sky.cloud_layer.y;
         float inv_y = 1.0 / max(rd.y, 0.045);
@@ -222,7 +239,7 @@ void main() {
                 t += dt;
             }
             /* Horizon fade to prevent hard cutoff at grazing angles */
-            float horizon_fade = smoothstep(0.025, 0.14, rd.y);
+            float horizon_fade = smoothstep(0.012, 0.09, rd.y);
             cloud_light *= horizon_fade;
             trans = mix(1.0, trans, horizon_fade);
         }

@@ -875,7 +875,7 @@ if(SAGE_BUILD_SDL3_DEMO)
     sage_apply_cxx_portability(sage_bistro_demo)
     target_compile_definitions(sage_bistro_demo PRIVATE
         SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-    target_link_libraries(sage_bistro_demo PRIVATE sage_platform_sdl3 sage_render3d sage_ui sage_sky sage_asset)
+    target_link_libraries(sage_bistro_demo PRIVATE sage_platform_sdl3 sage_render3d sage_vfx sage_ui sage_sky sage_asset)
     if(TARGET sage_demo_pack)
         add_dependencies(sage_bistro_demo sage_demo_pack)
     endif()

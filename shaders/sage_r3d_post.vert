@@ -9,9 +9,9 @@ layout(push_constant) uniform SagePostPush {
     float vignette;
     float tonemap_mode;
     float flip_v;
-    float pad0;
-    float pad1;
-    float pad2;
+    float ssao_strength;
+    float near_plane;
+    float far_plane;
 } pc;
 
 layout(location = 0) out vec2 v_uv;

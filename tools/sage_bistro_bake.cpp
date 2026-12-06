@@ -110,6 +110,36 @@ static void downsample_2x(DecodedImage& img) {
     img.rgba.swap(dst);
 }
 
+static void decode_bc4_block(const uint8_t* blk, uint8_t out16[16]) {
+    uint8_t a0 = blk[0];
+    uint8_t a1 = blk[1];
+    uint8_t lut[8];
+    lut[0] = a0;
+    lut[1] = a1;
+    if (a0 > a1) {
+        lut[2] = static_cast<uint8_t>((6u * a0 + 1u * a1 + 3u) / 7u);
+        lut[3] = static_cast<uint8_t>((5u * a0 + 2u * a1 + 3u) / 7u);
+        lut[4] = static_cast<uint8_t>((4u * a0 + 3u * a1 + 3u) / 7u);
+        lut[5] = static_cast<uint8_t>((3u * a0 + 4u * a1 + 3u) / 7u);
+        lut[6] = static_cast<uint8_t>((2u * a0 + 5u * a1 + 3u) / 7u);
+        lut[7] = static_cast<uint8_t>((1u * a0 + 6u * a1 + 3u) / 7u);
+    } else {
+        lut[2] = static_cast<uint8_t>((4u * a0 + 1u * a1 + 2u) / 5u);
+        lut[3] = static_cast<uint8_t>((3u * a0 + 2u * a1 + 2u) / 5u);
+        lut[4] = static_cast<uint8_t>((2u * a0 + 3u * a1 + 2u) / 5u);
+        lut[5] = static_cast<uint8_t>((1u * a0 + 4u * a1 + 2u) / 5u);
+        lut[6] = 0u;
+        lut[7] = 255u;
+    }
+    uint64_t bits = 0;
+    for (int k = 0; k < 6; ++k) {
+        bits |= (static_cast<uint64_t>(blk[2 + k]) << (8 * k));
+    }
+    for (int p = 0; p < 16; ++p) {
+        out16[p] = lut[(bits >> (p * 3)) & 7u];
+    }
+}
+
 static bool decode_dds_file(const fs::path& path, uint32_t max_dim, DecodedImage& out) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return false;
@@ -129,7 +159,8 @@ static bool decode_dds_file(const fs::path& path, uint32_t max_dim, DecodedImage
 
     bool is_dxt1 = (std::strcmp(fourcc, "DXT1") == 0);
     bool is_dxt5 = (std::strcmp(fourcc, "DXT5") == 0);
-    if (!is_dxt1 && !is_dxt5) {
+    bool is_ati2 = (std::strcmp(fourcc, "ATI2") == 0 || std::strcmp(fourcc, "BC5U") == 0);
+    if (!is_dxt1 && !is_dxt5 && !is_ati2) {
         return false;
     }
     size_t block_bytes = is_dxt1 ? 8u : 16u;
@@ -160,33 +191,35 @@ static bool decode_dds_file(const fs::path& path, uint32_t max_dim, DecodedImage
     for (size_t by = 0; by < bh; ++by) {
         for (size_t bx = 0; bx < bw; ++bx) {
             const uint8_t* blk = src + (by * bw + bx) * block_bytes;
-            uint8_t a_lut[8];
-            uint64_t a_bits = 0;
-            const uint8_t* cblk = blk;
+            if (is_ati2) {
+                uint8_t rx[16], ry[16];
+                decode_bc4_block(blk + 0, rx);
+                decode_bc4_block(blk + 8, ry);
+                for (uint32_t py = 0; py < 4u; ++py) {
+                    uint32_t y = static_cast<uint32_t>(by * 4u + py);
+                    if (y >= mh) continue;
+                    for (uint32_t px = 0; px < 4u; ++px) {
+                        uint32_t x = static_cast<uint32_t>(bx * 4u + px);
+                        if (x >= mw) continue;
+                        uint32_t pidx = py * 4u + px;
+                        float fx = (static_cast<float>(rx[pidx]) / 255.0f) * 2.0f - 1.0f;
+                        float fy = (static_cast<float>(ry[pidx]) / 255.0f) * 2.0f - 1.0f;
+                        float fz = std::sqrt(std::max(0.0f, 1.0f - fx * fx - fy * fy));
+                        uint8_t nz = static_cast<uint8_t>(std::clamp(fz * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f + 0.5f);
+                        uint8_t* dst = &out.rgba[(static_cast<size_t>(y) * mw + x) * 4u];
+                        dst[0] = rx[pidx];
+                        dst[1] = ry[pidx];
+                        dst[2] = nz;
+                        dst[3] = 255u;
+                    }
+                }
+                continue;
+            }
 
+            uint8_t a_vals[16];
+            const uint8_t* cblk = blk;
             if (is_dxt5) {
-                uint8_t a0 = blk[0];
-                uint8_t a1 = blk[1];
-                a_lut[0] = a0;
-                a_lut[1] = a1;
-                if (a0 > a1) {
-                    a_lut[2] = static_cast<uint8_t>((6u * a0 + 1u * a1 + 3u) / 7u);
-                    a_lut[3] = static_cast<uint8_t>((5u * a0 + 2u * a1 + 3u) / 7u);
-                    a_lut[4] = static_cast<uint8_t>((4u * a0 + 3u * a1 + 3u) / 7u);
-                    a_lut[5] = static_cast<uint8_t>((3u * a0 + 4u * a1 + 3u) / 7u);
-                    a_lut[6] = static_cast<uint8_t>((2u * a0 + 5u * a1 + 3u) / 7u);
-                    a_lut[7] = static_cast<uint8_t>((1u * a0 + 6u * a1 + 3u) / 7u);
-                } else {
-                    a_lut[2] = static_cast<uint8_t>((4u * a0 + 1u * a1 + 2u) / 5u);
-                    a_lut[3] = static_cast<uint8_t>((3u * a0 + 2u * a1 + 2u) / 5u);
-                    a_lut[4] = static_cast<uint8_t>((2u * a0 + 3u * a1 + 2u) / 5u);
-                    a_lut[5] = static_cast<uint8_t>((1u * a0 + 4u * a1 + 2u) / 5u);
-                    a_lut[6] = 0u;
-                    a_lut[7] = 255u;
-                }
-                for (int k = 0; k < 6; ++k) {
-                    a_bits |= (static_cast<uint64_t>(blk[2 + k]) << (8 * k));
-                }
+                decode_bc4_block(blk, a_vals);
                 cblk = blk + 8;
             }
 
@@ -224,7 +257,7 @@ static bool decode_dds_file(const fs::path& path, uint32_t max_dim, DecodedImage
                     dst[0] = pal[ci][0];
                     dst[1] = pal[ci][1];
                     dst[2] = pal[ci][2];
-                    dst[3] = is_dxt5 ? a_lut[(a_bits >> (pidx * 3u)) & 7u] : pal[ci][3];
+                    dst[3] = is_dxt5 ? a_vals[pidx] : pal[ci][3];
                 }
             }
         }
@@ -505,6 +538,129 @@ static bool find_node_transform(const aiNode* node,
     return false;
 }
 
+static uint16_t float_to_f16(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x00800000u;
+        return static_cast<uint16_t>(sign | (mant >> (14 - exp)));
+    }
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+/* Minimal Radiance .hdr (RGBE + adaptive RLE) loader -> downsampled RGBA16F equirectangular map */
+static bool load_radiance_hdr_rgba16f(const fs::path& path,
+                                      uint32_t dst_w,
+                                      uint32_t dst_h,
+                                      std::vector<uint16_t>& out_rgba16f) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    std::string line;
+    int src_w = 0, src_h = 0;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) break;
+    }
+    if (!std::getline(f, line)) return false;
+    if (std::sscanf(line.c_str(), "-Y %d +X %d", &src_h, &src_w) != 2 || src_w <= 0 || src_h <= 0) {
+        return false;
+    }
+
+    std::vector<float> rgb(static_cast<size_t>(src_w) * src_h * 3u, 0.0f);
+    std::vector<uint8_t> scanline(static_cast<size_t>(src_w) * 4u);
+    for (int y = 0; y < src_h; ++y) {
+        uint8_t hdr4[4];
+        if (!f.read(reinterpret_cast<char*>(hdr4), 4)) return false;
+        if (hdr4[0] == 2 && hdr4[1] == 2 && ((hdr4[2] << 8) | hdr4[3]) == src_w) {
+            /* New-style RLE: 4 separate channels */
+            for (int ch = 0; ch < 4; ++ch) {
+                int x = 0;
+                while (x < src_w) {
+                    uint8_t code = 0;
+                    if (!f.read(reinterpret_cast<char*>(&code), 1)) return false;
+                    if (code > 128) {
+                        int count = code - 128;
+                        uint8_t val = 0;
+                        if (!f.read(reinterpret_cast<char*>(&val), 1)) return false;
+                        for (int k = 0; k < count && x < src_w; ++k, ++x) {
+                            scanline[static_cast<size_t>(x) * 4u + ch] = val;
+                        }
+                    } else {
+                        int count = code;
+                        for (int k = 0; k < count && x < src_w; ++k, ++x) {
+                            uint8_t val = 0;
+                            if (!f.read(reinterpret_cast<char*>(&val), 1)) return false;
+                            scanline[static_cast<size_t>(x) * 4u + ch] = val;
+                        }
+                    }
+                }
+            }
+        } else {
+            /* Uncompressed scanline */
+            std::memcpy(scanline.data(), hdr4, 4);
+            if (src_w > 1 && !f.read(reinterpret_cast<char*>(scanline.data() + 4), (src_w - 1) * 4)) {
+                return false;
+            }
+        }
+        float* row = &rgb[static_cast<size_t>(y) * src_w * 3u];
+        for (int x = 0; x < src_w; ++x) {
+            const uint8_t* p = &scanline[static_cast<size_t>(x) * 4u];
+            if (p[3] > 0) {
+                float e = std::ldexp(1.0f, static_cast<int>(p[3]) - (128 + 8));
+                row[x * 3 + 0] = std::min(p[0] * e, 24.0f);
+                row[x * 3 + 1] = std::min(p[1] * e, 24.0f);
+                row[x * 3 + 2] = std::min(p[2] * e, 24.0f);
+            }
+        }
+    }
+
+    /* Area-averaged downsample to dst_w x dst_h RGBA16F */
+    out_rgba16f.assign(static_cast<size_t>(dst_w) * dst_h * 4u, 0u);
+    uint16_t one_f16 = float_to_f16(1.0f);
+    for (uint32_t y = 0; y < dst_h; ++y) {
+        int y0 = static_cast<int>((static_cast<uint64_t>(y) * src_h) / dst_h);
+        int y1 = std::max(y0 + 1, static_cast<int>((static_cast<uint64_t>(y + 1u) * src_h) / dst_h));
+        y1 = std::min(y1, src_h);
+        for (uint32_t x = 0; x < dst_w; ++x) {
+            int x0 = static_cast<int>((static_cast<uint64_t>(x) * src_w) / dst_w);
+            int x1 = std::max(x0 + 1, static_cast<int>((static_cast<uint64_t>(x + 1u) * src_w) / dst_w));
+            x1 = std::min(x1, src_w);
+            double sr = 0.0, sg = 0.0, sb = 0.0;
+            int cnt = 0;
+            for (int sy = y0; sy < y1; ++sy) {
+                const float* row = &rgb[static_cast<size_t>(sy) * src_w * 3u];
+                for (int sx = x0; sx < x1; ++sx) {
+                    sr += row[sx * 3 + 0];
+                    sg += row[sx * 3 + 1];
+                    sb += row[sx * 3 + 2];
+                    cnt++;
+                }
+            }
+            float inv = cnt > 0 ? (1.0f / static_cast<float>(cnt)) : 0.0f;
+            uint16_t* dst = &out_rgba16f[(static_cast<size_t>(y) * dst_w + x) * 4u];
+            dst[0] = float_to_f16(static_cast<float>(sr) * inv);
+            dst[1] = float_to_f16(static_cast<float>(sg) * inv);
+            dst[2] = float_to_f16(static_cast<float>(sb) * inv);
+            dst[3] = one_f16;
+        }
+    }
+    return true;
+}
+
+static bool is_tiny_non_shadow_caster(const std::string& name) {
+    return contains_ci(name, "paris_flowers") ||
+           contains_ci(name, "liquorbottle") ||
+           contains_ci(name, "cutlery") ||
+           contains_ci(name, "ashtray") ||
+           contains_ci(name, "odometer") ||
+           (contains_ci(name, "glass") && !contains_ci(name, "stained"));
+}
+
 static std::vector<uint8_t> lz4_compress_buf(const void* data, size_t size) {
     int bound = LZ4_compressBound(static_cast<int>(size));
     std::vector<uint8_t> out(static_cast<size_t>(bound));
@@ -611,6 +767,7 @@ int main(int argc, char** argv) {
 
     uint32_t mapped_albedo_count = 0u;
     uint32_t mapped_orm_count = 0u;
+    uint32_t mapped_normal_count = 0u;
     uint32_t alpha_cutout_count = 0u;
 
     for (unsigned m = 0; m < scene->mNumMaterials; ++m) {
@@ -627,6 +784,7 @@ int main(int argc, char** argv) {
         std::string spec_hint = query_material_tex(mat, {aiTextureType_SPECULAR, aiTextureType_METALNESS,
                                                          aiTextureType_DIFFUSE_ROUGHNESS, aiTextureType_SHININESS,
                                                          aiTextureType_UNKNOWN});
+        std::string norm_hint = query_material_tex(mat, {aiTextureType_NORMALS, aiTextureType_HEIGHT});
         std::string emis_hint = query_material_tex(mat, {aiTextureType_EMISSIVE});
 
         fs::path base_path = texlib.find_dds(base_hint);
@@ -649,6 +807,18 @@ int main(int argc, char** argv) {
             orm_path = texlib.find_dds(b.name + "_Specular.dds");
         }
 
+        fs::path norm_path = texlib.find_dds(norm_hint);
+        if (norm_path.empty() && !base_path.empty()) {
+            std::string stem = base_path.filename().string();
+            size_t pos = to_lower(stem).rfind("_basecolor.dds");
+            if (pos != std::string::npos) {
+                norm_path = texlib.find_dds(stem.substr(0, pos) + "_Normal.dds");
+            }
+        }
+        if (norm_path.empty()) {
+            norm_path = texlib.find_dds(b.name + "_Normal.dds");
+        }
+
         fs::path emis_path = texlib.find_dds(emis_hint);
         if (emis_path.empty() && !base_path.empty()) {
             std::string stem = base_path.filename().string();
@@ -660,8 +830,10 @@ int main(int argc, char** argv) {
 
         int32_t albedo_idx = texlib.load_texture(base_path, 0u);
         int32_t orm_idx = texlib.load_texture(orm_path, SAGE_BISTRO_TEX_FLAG_ORM);
+        int32_t norm_idx = texlib.load_texture(norm_path, SAGE_BISTRO_TEX_FLAG_NORMAL);
         if (albedo_idx >= 0) mapped_albedo_count++;
         if (orm_idx >= 0) mapped_orm_count++;
+        if (norm_idx >= 0) mapped_normal_count++;
 
         /* Optimize vertex cache + vertex fetch via meshoptimizer for max GPU throughput! */
         std::vector<uint32_t> opt_idx(b.indices.size());
@@ -678,6 +850,7 @@ int main(int argc, char** argv) {
         me.index_count = static_cast<uint32_t>(opt_idx.size());
         me.albedo_tex_index = albedo_idx;
         me.orm_tex_index = orm_idx;
+        me.normal_tex_index = norm_idx;
 
         aiColor4D diff(1.0f, 1.0f, 1.0f, 1.0f);
         if (albedo_idx < 0) {
@@ -746,7 +919,7 @@ int main(int argc, char** argv) {
         } else {
             me.alpha_cutoff = 0.0f;
         }
-        me.cast_shadow = 1;
+        me.cast_shadow = is_tiny_non_shadow_caster(b.name) ? 0 : 1;
 
         for (int k = 0; k < 3; ++k) {
             me.aabb_min[k] = b.aabb_min[k];
@@ -898,10 +1071,38 @@ int main(int argc, char** argv) {
     hdr.texture_count = static_cast<uint32_t>(tex_entries.size());
     hdr.mesh_count = static_cast<uint32_t>(mesh_entries.size());
 
+    /* Bake bundled HDR environment map (san_giuseppe_bridge_4k.hdr -> 512x256 RGBA16F LZ4) if present. */
+    std::vector<uint8_t> env_blob;
+    {
+        fs::path hdr_path = input_path.parent_path() / "san_giuseppe_bridge_4k.hdr";
+        if (!fs::exists(hdr_path)) {
+            for (const auto& e : fs::directory_iterator(input_path.parent_path())) {
+                if (e.is_regular_file() && to_lower(e.path().extension().string()) == ".hdr") {
+                    hdr_path = e.path();
+                    break;
+                }
+            }
+        }
+        std::vector<uint16_t> env_f16;
+        if (fs::exists(hdr_path) && load_radiance_hdr_rgba16f(hdr_path, 512u, 256u, env_f16)) {
+            hdr.env_width = 512u;
+            hdr.env_height = 256u;
+            hdr.env_uncompressed_size = static_cast<uint32_t>(env_f16.size() * sizeof(uint16_t));
+            env_blob = lz4_compress_buf(env_f16.data(), hdr.env_uncompressed_size);
+            hdr.env_compressed_size = static_cast<uint32_t>(env_blob.size());
+            std::printf("[sage_bistro_bake] Baked HDR IBL '%s' -> 512x256 RGBA16F (%.1f KiB LZ4)\n",
+                        hdr_path.filename().c_str(), static_cast<double>(env_blob.size()) / 1024.0);
+        }
+    }
+
     /* Compute data offsets and serialize binary SAGEBST1 file. */
     uint64_t cursor = sizeof(SageBistroHeader) +
                       static_cast<uint64_t>(tex_entries.size()) * sizeof(SageBistroTextureEntry) +
                       static_cast<uint64_t>(mesh_entries.size()) * sizeof(SageBistroMeshEntry);
+    if (!env_blob.empty()) {
+        hdr.env_data_offset = cursor;
+        cursor += env_blob.size();
+    }
     for (size_t i = 0; i < tex_entries.size(); ++i) {
         tex_entries[i].data_offset = cursor;
         cursor += tex_blobs[i].size();
@@ -931,6 +1132,9 @@ int main(int argc, char** argv) {
         out.write(reinterpret_cast<const char*>(mesh_entries.data()),
                   static_cast<std::streamsize>(mesh_entries.size() * sizeof(SageBistroMeshEntry)));
     }
+    if (!env_blob.empty()) {
+        out.write(reinterpret_cast<const char*>(env_blob.data()), static_cast<std::streamsize>(env_blob.size()));
+    }
     for (const auto& tb : tex_blobs) {
         out.write(reinterpret_cast<const char*>(tb.data()), static_cast<std::streamsize>(tb.size()));
     }
@@ -948,9 +1152,9 @@ int main(int argc, char** argv) {
                 hdr.mesh_count, hdr.total_vertices, hdr.total_triangles,
                 static_cast<double>(total_geo_raw) / (1024.0 * 1024.0),
                 static_cast<double>(total_geo_comp) / (1024.0 * 1024.0));
-    std::printf("  Textures:  %u unique RGBA8 (<= %ux%u) | mapped albedo=%u orm=%u cutout=%u (%.1f MiB raw -> %.1f MiB LZ4)\n",
+    std::printf("  Textures:  %u unique RGBA8 (<= %ux%u) | albedo=%u orm=%u normal=%u cutout=%u (%.1f MiB raw -> %.1f MiB LZ4)\n",
                 hdr.texture_count, max_tex_dim, max_tex_dim,
-                mapped_albedo_count, mapped_orm_count, alpha_cutout_count,
+                mapped_albedo_count, mapped_orm_count, mapped_normal_count, alpha_cutout_count,
                 static_cast<double>(total_tex_raw) / (1024.0 * 1024.0),
                 static_cast<double>(total_tex_comp) / (1024.0 * 1024.0));
     std::printf("  Lights:    %u extracted streetlamp point lights | %u cameras\n",

@@ -29,7 +29,7 @@ extern "C" {
 #define SAGE_R3D_INVALID_MESH ((uint32_t)0u)
 #define SAGE_R3D_INVALID_TEXTURE ((uint32_t)0u)
 #define SAGE_R3D_MAX_MESHES 256u
-#define SAGE_R3D_MAX_TEXTURES 512u
+#define SAGE_R3D_MAX_TEXTURES 768u
 #define SAGE_R3D_MAX_POINT_LIGHTS 16u
 #define SAGE_R3D_MAX_INSTANCES_PER_BATCH 128u
 #define SAGE_R3D_MAX_DEBUG_LINES 4096u
@@ -101,6 +101,7 @@ typedef struct SageMaterial3D {
     float ao;            /* [0, 1], default 1.0 */
     SageTexture3D albedo_tex; /* Optional sRGB BaseColor + Alpha texture (0 = white) */
     SageTexture3D orm_tex;    /* Optional linear ORM (R=AO, G=Rough, B=Metal) texture (0 = white) */
+    SageTexture3D normal_tex; /* Optional tangent-space DirectX normal map (0 = flat +Z) */
     float alpha_cutoff;       /* > 0 enables alpha-cutout discard when base_color_tex.a < cutoff */
 } SageMaterial3D;
 
@@ -136,6 +137,7 @@ typedef struct SageRender3DConfig {
     int32_t use_swapchain;   /* 1 = present to swapchain; 0 = offscreen RGBA8 */
     int32_t enable_shadows;
     int32_t enable_hdr_post;
+    int32_t enable_ssao;     /* 1 = store HDR depth + run screen-space GTAO in post pass */
 } SageRender3DConfig;
 
 typedef struct SageRender3DStats {
@@ -242,6 +244,12 @@ SageResult sage_r3d_set_cloud_map_rgba8(SageRender3D* r3d,
                                         const uint8_t* rgba,
                                         uint32_t width,
                                         uint32_t height);
+/* Uploads an equirectangular RGBA16F HDR environment map (mipped for diffuse/specular IBL + sky dome). */
+SageResult sage_r3d_set_env_map_rgba16f(SageRender3D* r3d,
+                                        const uint16_t* rgba16f_pixels,
+                                        uint32_t width,
+                                        uint32_t height,
+                                        float intensity);
 
 SageResult sage_r3d_add_point_light(SageRender3D* r3d, const SagePointLight3D* light);
 

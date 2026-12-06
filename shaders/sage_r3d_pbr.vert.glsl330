@@ -22,6 +22,8 @@ layout(std140) uniform SageUbo0 {
     vec4 cloud_shadow_params;
     vec4 lightning_pos_flash;
     vec4 lightning_col_storm;
+    mat4 light_vp_near;
+    vec4 env_params;
 } frame;
 
 struct InstanceData {

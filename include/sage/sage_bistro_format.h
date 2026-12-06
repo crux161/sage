@@ -15,12 +15,13 @@ extern "C" {
 #endif
 
 #define SAGE_BISTRO_MAGIC "SAGEBST1"
-#define SAGE_BISTRO_VERSION 1u
+#define SAGE_BISTRO_VERSION 2u
 #define SAGE_BISTRO_MAX_CAMERAS 4u
 #define SAGE_BISTRO_MAX_LIGHTS 16u
 
 #define SAGE_BISTRO_TEX_FLAG_ALPHA_CUTOUT (1u << 0)
 #define SAGE_BISTRO_TEX_FLAG_ORM          (1u << 1)
+#define SAGE_BISTRO_TEX_FLAG_NORMAL       (1u << 2)
 
 typedef struct SageBistroCameraDesc {
     char name[32];
@@ -48,6 +49,12 @@ typedef struct SageBistroHeader {
     uint32_t total_triangles;
     float aabb_min[3];
     float aabb_max[3];
+    /* Optional equirectangular RGBA16F HDR environment map (IBL + sky dome) */
+    uint32_t env_width;
+    uint32_t env_height;
+    uint64_t env_data_offset;
+    uint32_t env_compressed_size;
+    uint32_t env_uncompressed_size;
     SageBistroCameraDesc cameras[SAGE_BISTRO_MAX_CAMERAS];
     SageBistroLightDesc lights[SAGE_BISTRO_MAX_LIGHTS];
 } SageBistroHeader;
@@ -68,6 +75,7 @@ typedef struct SageBistroMeshEntry {
     uint32_t index_count;
     int32_t albedo_tex_index;
     int32_t orm_tex_index;
+    int32_t normal_tex_index;
     float base_color[4];
     float metallic;
     float roughness;
