@@ -1,4 +1,5 @@
 #version 310 es
+layout(early_fragment_tests) in;
 precision highp float;
 precision highp int;
 struct PointLight {
@@ -192,13 +193,12 @@ vec2 dir_to_equirect_uv(vec3 d) {
 
 void main() {
     vec4 base_s = texture(u_tex3, v_uv);
-    if (v_metal_emis_ao.w > 0.01 && base_s.a < v_metal_emis_ao.w) discard;
     vec3 orm_s = texture(u_tex4, v_uv).rgb;
     vec3 nmap_s = texture(u_tex5, v_uv).rgb;
 
     vec3 geom_N = normalize(v_world_normal);
     vec3 V = normalize(frame.camera_pos.xyz - v_world_pos);
-    if (v_metal_emis_ao.w > 0.01 && dot(geom_N, V) < 0.0) geom_N = -geom_N;
+    if (dot(geom_N, V) < 0.0) geom_N = -geom_N;
 
     vec3 N = perturb_normal_dx(geom_N, v_world_pos, v_uv, nmap_s);
 
@@ -236,16 +236,17 @@ void main() {
                        frame.lightning_col_storm.rgb * (frame.lightning_pos_flash.w * 4.5));
     }
 
-    int lcount = int(frame.sky_zenith.w + 0.5);
-    for (int i = 0; i < 16; ++i) {
-        if (i >= lcount) break;
+    int lcount = min(int(frame.sky_zenith.w + 0.5), 16);
+    for (int i = 0; i < lcount; ++i) {
         vec3 delta = frame.lights[i].pos_radius.xyz - v_world_pos;
-        float dist = length(delta);
         float radius = max(frame.lights[i].pos_radius.w, 0.01);
-        if (dist >= radius) continue;
-        float att = clamp(1.0 - (dist * dist) / (radius * radius), 0.0, 1.0);
-        att = (att * att) / max(dist * dist + 0.25, 0.25);
-        Lo += eval_pbr(N, V, delta / max(dist, 1e-4), albedo, metallic, rough,
+        float dist2 = dot(delta, delta);
+        float r2 = radius * radius;
+        if (dist2 >= r2) continue;
+        float inv_d = inversesqrt(max(dist2, 1e-6));
+        float att = clamp(1.0 - dist2 / r2, 0.0, 1.0);
+        att = (att * att) / max(dist2 + 0.25, 0.25);
+        Lo += eval_pbr(N, V, delta * inv_d, albedo, metallic, rough,
                        frame.lights[i].color_int.rgb * frame.lights[i].color_int.w * att);
     }
 
@@ -286,5 +287,6 @@ void main() {
         float fog_f = 1.0 - exp(-cam_dist * frame.fog_color_density.w);
         color = mix(color, frame.fog_color_density.rgb, clamp(fog_f, 0.0, 0.92));
     }
-    out_hdr = vec4(color, 1.0);
+    float out_a = (v_metal_emis_ao.w > 0.01) ? clamp(v_metal_emis_ao.w, 0.05, 1.0) : 1.0;
+    out_hdr = vec4(color, out_a);
 }

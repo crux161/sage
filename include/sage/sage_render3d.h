@@ -137,7 +137,8 @@ typedef struct SageRender3DConfig {
     int32_t use_swapchain;   /* 1 = present to swapchain; 0 = offscreen RGBA8 */
     int32_t enable_shadows;
     int32_t enable_hdr_post;
-    int32_t enable_ssao;     /* 1 = store HDR depth + run screen-space GTAO in post pass */
+    int32_t enable_ssao;          /* 1 = store HDR depth + run screen-space GTAO in post pass */
+    int32_t enable_depth_prepass; /* -1 = auto (0 on TBDR HSR/FPK GPUs, 1 on IMR), 0 = off, 1 = on */
 } SageRender3DConfig;
 
 typedef struct SageRender3DStats {
@@ -170,6 +171,9 @@ typedef struct SageRender3DShaders {
     SageShaderAssetView sky_vol_fs;
     SageShaderAssetView sky_comp_vs;
     SageShaderAssetView sky_comp_fs;
+    /* Optional Early-Z depth-only pre-pass VS and alpha-cutout PBR FS (zero = automatic fallback). */
+    SageShaderAssetView depth_vs;
+    SageShaderAssetView pbr_cutout_fs;
 } SageRender3DShaders;
 
 /* =========================================================================
@@ -190,6 +194,7 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
 void sage_r3d_destroy(SageRender3D* r3d);
 
 SageResult sage_r3d_resize(SageRender3D* r3d, int32_t width, int32_t height);
+void sage_r3d_set_depth_prepass(SageRender3D* r3d, int32_t enabled);
 
 /* Mesh creation from SAGEMSH2 asset view or built-in procedural generators. */
 SageResult sage_r3d_mesh_create_from_view(SageRender3D* r3d,

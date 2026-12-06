@@ -10,7 +10,7 @@
 
 #define SAGE_R3D_PI 3.14159265358979323846f
 #define SAGE_R3D_MAX_SUBMITTED 2048u
-#define SAGE_R3D_MAX_BATCH_UBOS 512u
+#define SAGE_R3D_MAX_BATCH_UBOS 768u
 
 /* =========================================================================
  * Pure-C99 3D Math & 6-Plane Frustum Culling
@@ -273,6 +273,8 @@ typedef struct SubmittedItem {
     int32_t visible_camera;
     int32_t visible_shadow_far;
     int32_t visible_shadow_near;
+    int32_t render_bucket; /* 0 = opaque, 1 = alpha-cutout, 2 = translucent/glass */
+    float cam_dist2;
     SageR3DInstanceGpu gpu;
 } SubmittedItem;
 
@@ -286,7 +288,8 @@ struct SageRender3D {
 
     /* GPU shaders, passes, pipelines, targets & buffers */
     SageGpuShader sh_shadow_vs, sh_shadow_fs;
-    SageGpuShader sh_pbr_vs, sh_pbr_fs;
+    SageGpuShader sh_depth_vs;
+    SageGpuShader sh_pbr_vs, sh_pbr_fs, sh_pbr_cutout_fs;
     SageGpuShader sh_debug_vs, sh_debug_fs;
     SageGpuShader sh_post_vs, sh_post_fs;
     SageGpuShader sh_sky_vol_vs, sh_sky_vol_fs;
@@ -300,7 +303,11 @@ struct SageRender3D {
     SageGpuPipeline pipe_sky_vol;
     SageGpuPipeline pipe_sky_comp;
     SageGpuPipeline pipe_shadow;
+    SageGpuPipeline pipe_depth_prepass;
     SageGpuPipeline pipe_pbr;
+    SageGpuPipeline pipe_pbr_prepass;
+    SageGpuPipeline pipe_pbr_cutout;
+    SageGpuPipeline pipe_pbr_translucent;
     SageGpuPipeline pipe_debug;
     SageGpuPipeline pipe_post;
 
@@ -379,6 +386,7 @@ SageRender3DConfig sage_r3d_config_default(void) {
     c.use_swapchain = 1;
     c.enable_shadows = 1;
     c.enable_hdr_post = 1;
+    c.enable_depth_prepass = -1; /* Auto: TBDR HSR/FPK single-pass on Apple/Mali, depth pre-pass on IMR */
     return c;
 }
 
@@ -553,6 +561,32 @@ static void ink_fallback_sky_fragment(float out_rgba[4],
     out_rgba[3] = 1.0f;
 }
 
+static int r3d_str_contains_ci(const char* hay, const char* needle) {
+    size_t i, j, nlen;
+    if (!hay || !needle) return 0;
+    nlen = strlen(needle);
+    if (nlen == 0u) return 1;
+    for (i = 0u; hay[i] != '\0'; ++i) {
+        for (j = 0u; j < nlen && hay[i + j] != '\0'; ++j) {
+            char a = hay[i + j];
+            char b = needle[j];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+        }
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static int r3d_is_tbdr_hsr_gpu(const char* name) {
+    return r3d_str_contains_ci(name, "apple") ||
+           r3d_str_contains_ci(name, "mali") ||
+           r3d_str_contains_ci(name, "immortalis") ||
+           r3d_str_contains_ci(name, "powervr") ||
+           r3d_str_contains_ci(name, "adreno");
+}
+
 SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
                               const SageRender3DConfig* config,
                               const SageRender3DShaders* shaders,
@@ -575,6 +609,11 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
     sage_gpu_device_info(gpu, &r3d->gpu_info);
     r3d->is_vulkan = (r3d->gpu_info.backend == SAGE_GPU_BACKEND_VULKAN);
     r3d->is_ink = (r3d->gpu_info.backend == SAGE_GPU_BACKEND_INK);
+    if (r3d->cfg.enable_depth_prepass < 0) {
+        /* TBDR GPUs (Apple HSR / Mali FPK) reject occluded opaque pixels in silicon in 1 pass once
+         * discard is removed from opaque shaders; IMR desktop GPUs benefit from explicit pre-pass. */
+        r3d->cfg.enable_depth_prepass = r3d_is_tbdr_hsr_gpu(r3d->gpu_info.device_name) ? 0 : 1;
+    }
 
     /* Bright muted daylight sky defaults (great contrast!) */
     r3d->sky_zenith[0]  = 0.44f; r3d->sky_zenith[1]  = 0.62f; r3d->sky_zenith[2]  = 0.80f;
@@ -735,6 +774,16 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
             sage_r3d_destroy(r3d);
             return NULL;
         }
+        if (shaders->depth_vs.spirv_word_count > 0u || shaders->depth_vs.glsl330_source) {
+            if (sage_asset_fill_gpu_shader_desc(&shaders->depth_vs, NULL, NULL, &d) == SAGE_OK) {
+                (void)sage_gpu_shader_create(gpu, &d, &r3d->sh_depth_vs);
+            }
+        }
+        if (shaders->pbr_cutout_fs.spirv_word_count > 0u || shaders->pbr_cutout_fs.glsl330_source) {
+            if (sage_asset_fill_gpu_shader_desc(&shaders->pbr_cutout_fs, NULL, NULL, &d) == SAGE_OK) {
+                (void)sage_gpu_shader_create(gpu, &d, &r3d->sh_pbr_cutout_fs);
+            }
+        }
     }
 
     /* Render Pass 1: Depth-only Sun Shadow Map (STORE -> DEPTH_STENCIL_READ_ONLY) */
@@ -800,13 +849,61 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
         return NULL;
     }
 
-    /* Pipeline 2: Forward+ PBR (2 UBOs: frame+batch; 6 textures: shadow_far, albedo, ORM, normal, env_ibl, shadow_near) */
+    /* Pipeline 1b: On-Tile Depth-Only Pre-Pass (VK_COLOR_COMPONENT_FLAG_BITS_NONE / glColorMask FALSE) */
+    pd.vertex_shader = (r3d->sh_depth_vs != SAGE_GPU_INVALID_HANDLE) ? r3d->sh_depth_vs : r3d->sh_pbr_vs;
+    pd.fragment_shader = r3d->sh_shadow_fs;
+    pd.render_pass = r3d->rp_hdr;
+    pd.cull_mode = SAGE_GPU_CULL_NONE;
+    pd.depth_test = 1;
+    pd.depth_write = 1;
+    pd.depth_compare = SAGE_GPU_COMPARE_LESS;
+    pd.color_write_disable = 1;
+    pd.sampled_texture_count = 0u;
+    if (sage_gpu_graphics_pipeline_create(gpu, &pd, &r3d->pipe_depth_prepass) != SAGE_OK) {
+        sage_r3d_destroy(r3d);
+        return NULL;
+    }
+
+    /* Pipeline 2: Forward+ Opaque PBR (NO discard -> hardware Early-Z / Metal HSR / Mali FPK!) */
     pd.vertex_shader = r3d->sh_pbr_vs;
     pd.fragment_shader = r3d->sh_pbr_fs;
     pd.render_pass = r3d->rp_hdr;
     pd.cull_mode = SAGE_GPU_CULL_NONE;
+    pd.depth_test = 1;
+    pd.depth_write = 1;
+    pd.depth_compare = SAGE_GPU_COMPARE_LESS_OR_EQUAL;
+    pd.color_write_disable = 0;
+    pd.blend_enable = 0;
     pd.sampled_texture_count = 6u;
     if (sage_gpu_graphics_pipeline_create(gpu, &pd, &r3d->pipe_pbr) != SAGE_OK) {
+        sage_r3d_destroy(r3d);
+        return NULL;
+    }
+
+    /* Pipeline 2b: Forward+ Opaque PBR after Depth Pre-Pass (depth_write=0, LEQUAL -> 100% Early-Z reject) */
+    pd.depth_write = 0;
+    pd.depth_compare = SAGE_GPU_COMPARE_LESS_OR_EQUAL;
+    if (sage_gpu_graphics_pipeline_create(gpu, &pd, &r3d->pipe_pbr_prepass) != SAGE_OK) {
+        sage_r3d_destroy(r3d);
+        return NULL;
+    }
+
+    /* Pipeline 2c: Alpha-Cutout PBR (foliage/lace with discard, drawn AFTER opaque so walls Early-Z reject it) */
+    pd.fragment_shader = (r3d->sh_pbr_cutout_fs != SAGE_GPU_INVALID_HANDLE) ? r3d->sh_pbr_cutout_fs : r3d->sh_pbr_fs;
+    pd.depth_write = 1;
+    pd.depth_compare = SAGE_GPU_COMPARE_LESS_OR_EQUAL;
+    pd.blend_enable = 0;
+    if (sage_gpu_graphics_pipeline_create(gpu, &pd, &r3d->pipe_pbr_cutout) != SAGE_OK) {
+        sage_r3d_destroy(r3d);
+        return NULL;
+    }
+
+    /* Pipeline 2d: Translucent / Glass PBR (alpha-blended, depth_write=0, sorted back-to-front after sky) */
+    pd.fragment_shader = r3d->sh_pbr_fs;
+    pd.depth_write = 0;
+    pd.depth_compare = SAGE_GPU_COMPARE_LESS_OR_EQUAL;
+    pd.blend_enable = 1;
+    if (sage_gpu_graphics_pipeline_create(gpu, &pd, &r3d->pipe_pbr_translucent) != SAGE_OK) {
         sage_r3d_destroy(r3d);
         return NULL;
     }
@@ -905,8 +1002,9 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
         pd.render_pass = r3d->rp_hdr;
         pd.topology = SAGE_GPU_TOPOLOGY_TRIANGLE_LIST;
         pd.cull_mode = SAGE_GPU_CULL_NONE;
-        pd.depth_test = 0;
+        pd.depth_test = 1;
         pd.depth_write = 0;
+        pd.depth_compare = SAGE_GPU_COMPARE_LESS_OR_EQUAL;
         pd.push_constant_size = 16u;
         pd.sampled_texture_count = 1u;
         if (sage_gpu_graphics_pipeline_create(gpu, &pd, &r3d->pipe_sky_comp) != SAGE_OK) {
@@ -1002,7 +1100,11 @@ void sage_r3d_destroy(SageRender3D* r3d) {
         sage_gpu_pipeline_destroy(r3d->gpu, r3d->pipe_sky_vol);
         sage_gpu_pipeline_destroy(r3d->gpu, r3d->pipe_sky_comp);
         sage_gpu_pipeline_destroy(r3d->gpu, r3d->pipe_shadow);
+        sage_gpu_pipeline_destroy(r3d->gpu, r3d->pipe_depth_prepass);
         sage_gpu_pipeline_destroy(r3d->gpu, r3d->pipe_pbr);
+        sage_gpu_pipeline_destroy(r3d->gpu, r3d->pipe_pbr_prepass);
+        sage_gpu_pipeline_destroy(r3d->gpu, r3d->pipe_pbr_cutout);
+        sage_gpu_pipeline_destroy(r3d->gpu, r3d->pipe_pbr_translucent);
         sage_gpu_pipeline_destroy(r3d->gpu, r3d->pipe_debug);
         sage_gpu_pipeline_destroy(r3d->gpu, r3d->pipe_post);
         sage_gpu_render_pass_destroy(r3d->gpu, r3d->rp_sky_vol);
@@ -1015,8 +1117,10 @@ void sage_r3d_destroy(SageRender3D* r3d) {
         sage_gpu_shader_destroy(r3d->gpu, r3d->sh_sky_comp_fs);
         sage_gpu_shader_destroy(r3d->gpu, r3d->sh_shadow_vs);
         sage_gpu_shader_destroy(r3d->gpu, r3d->sh_shadow_fs);
+        sage_gpu_shader_destroy(r3d->gpu, r3d->sh_depth_vs);
         sage_gpu_shader_destroy(r3d->gpu, r3d->sh_pbr_vs);
         sage_gpu_shader_destroy(r3d->gpu, r3d->sh_pbr_fs);
+        sage_gpu_shader_destroy(r3d->gpu, r3d->sh_pbr_cutout_fs);
         sage_gpu_shader_destroy(r3d->gpu, r3d->sh_debug_vs);
         sage_gpu_shader_destroy(r3d->gpu, r3d->sh_debug_fs);
         sage_gpu_shader_destroy(r3d->gpu, r3d->sh_post_vs);
@@ -1033,6 +1137,11 @@ SageResult sage_r3d_resize(SageRender3D* r3d, int32_t width, int32_t height) {
     if (width == r3d->cfg.width && height == r3d->cfg.height) return SAGE_OK;
     sage_gpu_device_wait_idle(r3d->gpu);
     return create_size_targets(r3d, width, height);
+}
+
+void sage_r3d_set_depth_prepass(SageRender3D* r3d, int32_t enabled) {
+    if (!r3d) return;
+    r3d->cfg.enable_depth_prepass = enabled ? 1 : 0;
 }
 
 /* =========================================================================
@@ -1536,7 +1645,22 @@ SageResult sage_r3d_submit_mesh(SageRender3D* r3d,
     it->gpu.metal_emis_ao[0] = mat.metallic;
     it->gpu.metal_emis_ao[1] = mat.emissive;
     it->gpu.metal_emis_ao[2] = mat.ao > 0.0f ? mat.ao : 1.0f;
-    it->gpu.metal_emis_ao[3] = mat.alpha_cutoff;
+    {
+        float cx = transform->position_m[0] + rc[0] - r3d->camera.position[0];
+        float cy = transform->position_m[1] + rc[1] - r3d->camera.position[1];
+        float cz = transform->position_m[2] + rc[2] - r3d->camera.position[2];
+        it->cam_dist2 = cx * cx + cy * cy + cz * cz;
+    }
+    if (mat.alpha_cutoff > 0.01f) {
+        it->render_bucket = 1; /* Alpha-cutout */
+        it->gpu.metal_emis_ao[3] = mat.alpha_cutoff;
+    } else if (mat.base_color[3] > 0.01f && mat.base_color[3] < 0.99f) {
+        it->render_bucket = 2; /* Translucent / glass */
+        it->gpu.metal_emis_ao[3] = mat.base_color[3];
+    } else {
+        it->render_bucket = 0; /* Pure opaque (Early-Z / HSR) */
+        it->gpu.metal_emis_ao[3] = 1.0f;
+    }
     return SAGE_OK;
 }
 
@@ -1706,11 +1830,52 @@ static SageResult flush_mesh_batch(SageRender3D* r3d,
     return SAGE_OK;
 }
 
-/* pass_mode: 0 = PBR camera pass, 1 = Far shadow cascade, 2 = Near shadow cascade */
-static SageResult draw_batched_meshes(SageRender3D* r3d, int pass_mode) {
-    int shadow_pass = (pass_mode != 0);
+/*
+ * pass_mode:
+ *   0 = Camera PBR pass (filtered by bucket: 0=opaque, 1=cutout, 2=translucent)
+ *   1 = Far shadow cascade (all shadow casters)
+ *   2 = Near shadow cascade (all shadow casters)
+ *   3 = Depth-only pre-pass (bucket 0 opaque only, no texture binds)
+ */
+static SageResult draw_batched_meshes(SageRender3D* r3d, int pass_mode, int bucket_filter) {
+    int depth_only = (pass_mode != 0);
     SageR3DBatchUbo batch;
     uint32_t m_idx;
+
+    /* Translucent / glass bucket: sort back-to-front by camera distance */
+    if (pass_mode == 0 && bucket_filter == 2) {
+        uint32_t sorted[256];
+        uint32_t scount = 0u;
+        uint32_t i, j;
+        for (i = 0u; i < r3d->item_count && scount < 256u; ++i) {
+            const SubmittedItem* it = &r3d->items[i];
+            if (it->visible_camera && it->render_bucket == 2) {
+                sorted[scount++] = i;
+            }
+        }
+        /* Insertion sort descending by cam_dist2 (farthest first) */
+        for (i = 1u; i < scount; ++i) {
+            uint32_t key = sorted[i];
+            float kd = r3d->items[key].cam_dist2;
+            j = i;
+            while (j > 0u && r3d->items[sorted[j - 1u]].cam_dist2 < kd) {
+                sorted[j] = sorted[j - 1u];
+                j--;
+            }
+            sorted[j] = key;
+        }
+        for (i = 0u; i < scount; ++i) {
+            const SubmittedItem* it = &r3d->items[sorted[i]];
+            const MeshSlot* ms = &r3d->meshes[it->mesh - 1u];
+            if (!ms->occupied) continue;
+            batch.inst[0] = it->gpu;
+            if (flush_mesh_batch(r3d, ms, &batch, 1u, 0,
+                                 it->albedo_tex, it->orm_tex, it->normal_tex) != SAGE_OK) {
+                return SAGE_ERR_RENDER;
+            }
+        }
+        return SAGE_OK;
+    }
 
     for (m_idx = 0u; m_idx < SAGE_R3D_MAX_MESHES; ++m_idx) {
         const MeshSlot* ms = &r3d->meshes[m_idx];
@@ -1726,11 +1891,12 @@ static SageResult draw_batched_meshes(SageRender3D* r3d, int pass_mode) {
             if (it->mesh != (m_idx + 1u)) continue;
             if (pass_mode == 1 && !it->visible_shadow_far) continue;
             if (pass_mode == 2 && !it->visible_shadow_near) continue;
-            if (pass_mode == 0 && !it->visible_camera) continue;
+            if ((pass_mode == 0 || pass_mode == 3) && !it->visible_camera) continue;
+            if (bucket_filter >= 0 && it->render_bucket != bucket_filter) continue;
 
-            if (bcount > 0u && !shadow_pass &&
+            if (bcount > 0u && !depth_only &&
                 (it->albedo_tex != cur_albedo || it->orm_tex != cur_orm || it->normal_tex != cur_normal)) {
-                if (flush_mesh_batch(r3d, ms, &batch, bcount, shadow_pass, cur_albedo, cur_orm, cur_normal) != SAGE_OK) {
+                if (flush_mesh_batch(r3d, ms, &batch, bcount, depth_only, cur_albedo, cur_orm, cur_normal) != SAGE_OK) {
                     return SAGE_ERR_RENDER;
                 }
                 bcount = 0u;
@@ -1742,14 +1908,14 @@ static SageResult draw_batched_meshes(SageRender3D* r3d, int pass_mode) {
             }
             batch.inst[bcount++] = it->gpu;
             if (bcount == SAGE_R3D_MAX_INSTANCES_PER_BATCH) {
-                if (flush_mesh_batch(r3d, ms, &batch, bcount, shadow_pass, cur_albedo, cur_orm, cur_normal) != SAGE_OK) {
+                if (flush_mesh_batch(r3d, ms, &batch, bcount, depth_only, cur_albedo, cur_orm, cur_normal) != SAGE_OK) {
                     return SAGE_ERR_RENDER;
                 }
                 bcount = 0u;
             }
         }
         if (bcount > 0u) {
-            if (flush_mesh_batch(r3d, ms, &batch, bcount, shadow_pass, cur_albedo, cur_orm, cur_normal) != SAGE_OK) {
+            if (flush_mesh_batch(r3d, ms, &batch, bcount, depth_only, cur_albedo, cur_orm, cur_normal) != SAGE_OK) {
                 return SAGE_ERR_RENDER;
             }
         }
@@ -2004,7 +2170,7 @@ SageResult sage_r3d_render(SageRender3D* r3d) {
         if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
             sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_shadow) != SAGE_OK ||
             sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame) != SAGE_OK ||
-            draw_batched_meshes(r3d, 1) != SAGE_OK ||
+            draw_batched_meshes(r3d, 1, -1) != SAGE_OK ||
             sage_gpu_cmd_end_render_pass(r3d->gpu) != SAGE_OK) {
             (void)sage_gpu_frame_end(r3d->gpu);
             return SAGE_ERR_RENDER;
@@ -2015,14 +2181,14 @@ SageResult sage_r3d_render(SageRender3D* r3d) {
         if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
             sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_shadow) != SAGE_OK ||
             sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame_near) != SAGE_OK ||
-            draw_batched_meshes(r3d, 2) != SAGE_OK ||
+            draw_batched_meshes(r3d, 2, -1) != SAGE_OK ||
             sage_gpu_cmd_end_render_pass(r3d->gpu) != SAGE_OK) {
             (void)sage_gpu_frame_end(r3d->gpu);
             return SAGE_ERR_RENDER;
         }
     }
 
-    /* Pass 2: Tile-Friendly HDR PBR + 3D Debug Lines */
+    /* Pass 2: Single TBDR Render Pass — Depth Pre-Pass -> Opaque PBR (Early-Z) -> Cutout -> Sky -> Glass */
     memset(&rpb, 0, sizeof(rpb));
     rpb.render_pass = r3d->rp_hdr;
     rpb.color_texture_count = 1u;
@@ -2041,37 +2207,90 @@ SageResult sage_r3d_render(SageRender3D* r3d) {
         return SAGE_ERR_RENDER;
     }
 
-    /* M5 Bilateral Upsample of Quarter-Res Volumetric Sky & Clouds into HDR backdrop */
-    if (r3d->sky && r3d->has_sky_pipelines) {
-        float comp_pc[4];
-        int32_t qw = r3d->cfg.width > 1 ? r3d->cfg.width / 2 : 1;
-        int32_t qh = r3d->cfg.height > 1 ? r3d->cfg.height / 2 : 1;
-        comp_pc[0] = 1.0f / (float)qw;
-        comp_pc[1] = 1.0f / (float)qh;
-        comp_pc[2] = 0.0f;
-        comp_pc[3] = 0.0f;
-        if (sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_sky_comp) != SAGE_OK ||
-            sage_gpu_cmd_bind_texture(r3d->gpu, 0u, r3d->tex_sky_quarter, r3d->samp_linear) != SAGE_OK ||
-            sage_gpu_cmd_push_constants(r3d->gpu, comp_pc, sizeof(comp_pc)) != SAGE_OK ||
-            sage_gpu_cmd_draw(r3d->gpu, 3u, 1u, 0u, 0u) != SAGE_OK) {
+    /* 2A: On-Tile Depth-Only Pre-Pass (VK_COLOR_COMPONENT_FLAG_BITS_NONE) for Opaque Geometry */
+    if (r3d->cfg.enable_depth_prepass && r3d->pipe_depth_prepass != SAGE_GPU_INVALID_HANDLE) {
+        if (sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_depth_prepass) != SAGE_OK ||
+            sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame) != SAGE_OK ||
+            draw_batched_meshes(r3d, 3, 0) != SAGE_OK) {
             (void)sage_gpu_cmd_end_render_pass(r3d->gpu);
             (void)sage_gpu_frame_end(r3d->gpu);
             return SAGE_ERR_RENDER;
         }
-        r3d->stats.draw_calls++;
     }
 
-    if (sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_pbr) != SAGE_OK ||
-        sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame) != SAGE_OK ||
-        sage_gpu_cmd_bind_texture(r3d->gpu, 2u, r3d->tex_shadow, r3d->samp_shadow) != SAGE_OK ||
-        sage_gpu_cmd_bind_texture(r3d->gpu, 6u,
-                                  r3d->tex_env_hdr != SAGE_GPU_INVALID_HANDLE ? r3d->tex_env_hdr : r3d->tex_env_fallback,
-                                  r3d->samp_linear) != SAGE_OK ||
-        sage_gpu_cmd_bind_texture(r3d->gpu, 7u, r3d->tex_shadow_near, r3d->samp_shadow) != SAGE_OK ||
-        draw_batched_meshes(r3d, 0) != SAGE_OK) {
-        (void)sage_gpu_cmd_end_render_pass(r3d->gpu);
-        (void)sage_gpu_frame_end(r3d->gpu);
-        return SAGE_ERR_RENDER;
+    /* 2B: Opaque PBR Pass (NO discard + layout(early_fragment_tests) -> 100% Early-Z rejection!) */
+    {
+        SageGpuPipeline opaque_pipe = (r3d->cfg.enable_depth_prepass && r3d->pipe_pbr_prepass != SAGE_GPU_INVALID_HANDLE)
+                                          ? r3d->pipe_pbr_prepass
+                                          : r3d->pipe_pbr;
+        SageGpuTexture env_tex = (r3d->tex_env_hdr != SAGE_GPU_INVALID_HANDLE) ? r3d->tex_env_hdr : r3d->tex_env_fallback;
+        if (sage_gpu_cmd_bind_pipeline(r3d->gpu, opaque_pipe) != SAGE_OK ||
+            sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame) != SAGE_OK ||
+            sage_gpu_cmd_bind_texture(r3d->gpu, 2u, r3d->tex_shadow, r3d->samp_shadow) != SAGE_OK ||
+            sage_gpu_cmd_bind_texture(r3d->gpu, 6u, env_tex, r3d->samp_linear) != SAGE_OK ||
+            sage_gpu_cmd_bind_texture(r3d->gpu, 7u, r3d->tex_shadow_near, r3d->samp_shadow) != SAGE_OK ||
+            draw_batched_meshes(r3d, 0, 0) != SAGE_OK) {
+            (void)sage_gpu_cmd_end_render_pass(r3d->gpu);
+            (void)sage_gpu_frame_end(r3d->gpu);
+            return SAGE_ERR_RENDER;
+        }
+
+        /* 2C: Alpha-Cutout PBR Pass (foliage/lace; Early-Z culled behind all opaque surfaces) */
+        {
+            int has_cutout = 0;
+            int has_translucent = 0;
+            for (i = 0u; i < r3d->item_count; ++i) {
+                if (!r3d->items[i].visible_camera) continue;
+                if (r3d->items[i].render_bucket == 1) has_cutout = 1;
+                else if (r3d->items[i].render_bucket == 2) has_translucent = 1;
+            }
+            if (has_cutout) {
+                if (sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_pbr_cutout) != SAGE_OK ||
+                    sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame) != SAGE_OK ||
+                    sage_gpu_cmd_bind_texture(r3d->gpu, 2u, r3d->tex_shadow, r3d->samp_shadow) != SAGE_OK ||
+                    sage_gpu_cmd_bind_texture(r3d->gpu, 6u, env_tex, r3d->samp_linear) != SAGE_OK ||
+                    sage_gpu_cmd_bind_texture(r3d->gpu, 7u, r3d->tex_shadow_near, r3d->samp_shadow) != SAGE_OK ||
+                    draw_batched_meshes(r3d, 0, 1) != SAGE_OK) {
+                    (void)sage_gpu_cmd_end_render_pass(r3d->gpu);
+                    (void)sage_gpu_frame_end(r3d->gpu);
+                    return SAGE_ERR_RENDER;
+                }
+            }
+
+            /* 2D: Depth-Tested Sky Backdrop (z=1.0 LEQUAL -> Early-Z skips 100% of covered interior pixels!) */
+            if (r3d->sky && r3d->has_sky_pipelines) {
+                float comp_pc[4];
+                int32_t qw = r3d->cfg.width > 1 ? r3d->cfg.width / 2 : 1;
+                int32_t qh = r3d->cfg.height > 1 ? r3d->cfg.height / 2 : 1;
+                comp_pc[0] = 1.0f / (float)qw;
+                comp_pc[1] = 1.0f / (float)qh;
+                comp_pc[2] = 0.0f;
+                comp_pc[3] = 0.0f;
+                if (sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_sky_comp) != SAGE_OK ||
+                    sage_gpu_cmd_bind_texture(r3d->gpu, 0u, r3d->tex_sky_quarter, r3d->samp_linear) != SAGE_OK ||
+                    sage_gpu_cmd_push_constants(r3d->gpu, comp_pc, sizeof(comp_pc)) != SAGE_OK ||
+                    sage_gpu_cmd_draw(r3d->gpu, 3u, 1u, 0u, 0u) != SAGE_OK) {
+                    (void)sage_gpu_cmd_end_render_pass(r3d->gpu);
+                    (void)sage_gpu_frame_end(r3d->gpu);
+                    return SAGE_ERR_RENDER;
+                }
+                r3d->stats.draw_calls++;
+            }
+
+            /* 2E: Translucent / Glass PBR Pass (alpha-blended, depth_write=0, sorted back-to-front) */
+            if (has_translucent) {
+                if (sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_pbr_translucent) != SAGE_OK ||
+                    sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame) != SAGE_OK ||
+                    sage_gpu_cmd_bind_texture(r3d->gpu, 2u, r3d->tex_shadow, r3d->samp_shadow) != SAGE_OK ||
+                    sage_gpu_cmd_bind_texture(r3d->gpu, 6u, env_tex, r3d->samp_linear) != SAGE_OK ||
+                    sage_gpu_cmd_bind_texture(r3d->gpu, 7u, r3d->tex_shadow_near, r3d->samp_shadow) != SAGE_OK ||
+                    draw_batched_meshes(r3d, 0, 2) != SAGE_OK) {
+                    (void)sage_gpu_cmd_end_render_pass(r3d->gpu);
+                    (void)sage_gpu_frame_end(r3d->gpu);
+                    return SAGE_ERR_RENDER;
+                }
+            }
+        }
     }
 
     if (r3d->debug_vert_count > 0u) {

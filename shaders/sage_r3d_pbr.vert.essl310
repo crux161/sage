@@ -52,6 +52,8 @@ vec3 quat_rot(vec4 q, vec3 v) {
     return v + q.w * t + cross(q.xyz, t);
 }
 
+invariant gl_Position;
+
 void main() {
     InstanceData d = batch.inst[gl_InstanceID];
     vec3 s = max(abs(d.scale_pad.xyz), vec3(1e-4));

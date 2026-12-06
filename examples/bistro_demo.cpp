@@ -53,6 +53,7 @@ struct BistroMeshRuntime {
     SageMesh3D mesh;
     SageMaterial3D mat;
     int32_t cast_shadow;
+    int32_t is_glass;
     uint32_t tri_count;
 };
 
@@ -63,6 +64,9 @@ struct BistroState {
     const char* phys_asset_path;
     int bench_mode;
     int32_t shadows_enabled;
+    int32_t prepass_enabled;
+    int32_t lights_enabled;
+    int32_t glass_enabled;
 
     SagePlatform* platform;
     SageAssetManager* assets;
@@ -156,6 +160,11 @@ static int name_contains_ci(const char* hay, const char* needle) {
         if (j == nlen) return 1;
     }
     return 0;
+}
+
+static int is_clear_glass_mesh(const char* name) {
+    return (name_contains_ci(name, "glass") && !name_contains_ci(name, "stained")) ||
+           name_contains_ci(name, "liquorbottle");
 }
 
 static int is_non_solid_collider_mesh(const char* name) {
@@ -472,6 +481,12 @@ static SageResult load_bistro_scene(BistroState* st, SageApp* app, SageVfs* vfs)
                 rt.mat.normal_tex = st->textures[me.normal_tex_index];
             }
             rt.cast_shadow = me.cast_shadow;
+            rt.is_glass = (is_clear_glass_mesh(me.name) && me.emissive < 0.05f && me.alpha_cutoff <= 0.01f) ? 1 : 0;
+            if (rt.is_glass) {
+                /* Route glass/bottles to the back-to-front sorted translucent pass after opaque+sky */
+                rt.mat.base_color[3] = 0.36f;
+                if (rt.mat.roughness > 0.14f) rt.mat.roughness = 0.10f;
+            }
             rt.tri_count = me.index_count / 3u;
 
             /* Fallback only if offline-baked SAGEPAK2 collider pack is absent */
@@ -573,14 +588,16 @@ static void submit_bistro_scene(BistroState* st, SageApp* app) {
     sage_r3d_begin_scene(st->r3d, &cam, &sun, &post);
 
     /* Add Parisian streetlamp & bistro terrace warm point lights (brighter at golden hour, night & storm!) */
-    float lamp_boost = (st->time_mode == 2) ? 2.5f : ((st->time_mode == 1 || st->weather_mode >= 1) ? 1.6f : 0.85f);
-    for (uint32_t i = 0u; i < st->header.light_count && i < SAGE_R3D_MAX_POINT_LIGHTS; ++i) {
-        SagePointLight3D pl;
-        std::memcpy(pl.position, st->header.lights[i].position, sizeof(float) * 3u);
-        pl.radius = st->header.lights[i].radius;
-        std::memcpy(pl.color, st->header.lights[i].color, sizeof(float) * 3u);
-        pl.intensity = st->header.lights[i].intensity * lamp_boost;
-        (void)sage_r3d_add_point_light(st->r3d, &pl);
+    if (st->lights_enabled) {
+        float lamp_boost = (st->time_mode == 2) ? 2.5f : ((st->time_mode == 1 || st->weather_mode >= 1) ? 1.6f : 0.85f);
+        for (uint32_t i = 0u; i < st->header.light_count && i < SAGE_R3D_MAX_POINT_LIGHTS; ++i) {
+            SagePointLight3D pl;
+            std::memcpy(pl.position, st->header.lights[i].position, sizeof(float) * 3u);
+            pl.radius = st->header.lights[i].radius;
+            std::memcpy(pl.color, st->header.lights[i].color, sizeof(float) * 3u);
+            pl.intensity = st->header.lights[i].intensity * lamp_boost;
+            (void)sage_r3d_add_point_light(st->r3d, &pl);
+        }
     }
 
     SageTransform id;
@@ -589,6 +606,7 @@ static void submit_bistro_scene(BistroState* st, SageApp* app) {
     for (uint32_t i = 0u; i < st->mesh_count; ++i) {
         const BistroMeshRuntime& rt = st->meshes[i];
         if (rt.mesh == SAGE_R3D_INVALID_MESH) continue;
+        if (rt.is_glass && !st->glass_enabled) continue;
         SageMaterial3D m = rt.mat;
         m.emissive *= emis_boost;
         (void)sage_r3d_submit_mesh(st->r3d, rt.mesh, &id, &m,
@@ -877,21 +895,23 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
     scfg.time_scale_hours_per_sec = 0.0f;
     st->sky = sage_sky_create(&scfg, NULL);
 
-    static const char* kNames[12] = {
+    static const char* kNames[14] = {
         "shaders/r3d_shadow.vert", "shaders/r3d_shadow.frag",
         "shaders/r3d_pbr.vert",    "shaders/r3d_pbr.frag",
         "shaders/r3d_debug.vert",  "shaders/r3d_debug.frag",
         "shaders/r3d_post.vert",   "shaders/r3d_post.frag",
         "shaders/sky_vol.vert",    "shaders/sky_vol.frag",
-        "shaders/sky_comp.vert",   "shaders/sky_comp.frag"
+        "shaders/sky_comp.vert",   "shaders/sky_comp.frag",
+        "shaders/r3d_depth.vert",  "shaders/r3d_pbr_cutout.frag"
     };
     SageRender3DShaders sh = {};
-    SageShaderAssetView* dst[12] = {
+    SageShaderAssetView* dst[14] = {
         &sh.shadow_vs,  &sh.shadow_fs,  &sh.pbr_vs,      &sh.pbr_fs,
         &sh.debug_vs,   &sh.debug_fs,   &sh.post_vs,     &sh.post_fs,
-        &sh.sky_vol_vs, &sh.sky_vol_fs, &sh.sky_comp_vs, &sh.sky_comp_fs
+        &sh.sky_vol_vs, &sh.sky_vol_fs, &sh.sky_comp_vs, &sh.sky_comp_fs,
+        &sh.depth_vs,   &sh.pbr_cutout_fs
     };
-    for (int i = 0; i < 12; ++i) {
+    for (int i = 0; i < 14; ++i) {
         SageAssetHandle h = 0u;
         if (sage_asset_load(st->assets, kNames[i], SAGE_ASSET_SHADER, &h) != SAGE_OK ||
             sage_asset_get_shader(st->assets, h, dst[i]) != SAGE_OK) {
@@ -911,6 +931,7 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
     rcfg.enable_shadows = 1;
     rcfg.enable_hdr_post = 1;
     rcfg.enable_ssao = 0; /* TBDR-clean: keep HDR depth strictly TRANSIENT / STORE_OP_DONT_CARE */
+    rcfg.enable_depth_prepass = st->prepass_enabled;
 
     if (gpu) {
         int32_t w = 1280, h = 720;
@@ -1064,6 +1085,9 @@ int main(int argc, char** argv) {
     const char* phys_pack_file = "bistro_exterior_phys.sagepack";
     const char* phys_asset_path = "colliders/bistro_exterior";
     int32_t shadows_enabled = 1;
+    int32_t prepass_enabled = -1; /* -1 = auto (TBDR HSR single-pass on Apple/Mali, pre-pass on IMR) */
+    int32_t lights_enabled = 1;
+    int32_t glass_enabled = 1;
     int vsync_explicit = 0;
 
     app_cfg.width = 1280;
@@ -1097,6 +1121,14 @@ int main(int argc, char** argv) {
             app_cfg.height = std::atoi(argv[i] + 9);
         } else if (std::strncmp(argv[i], "--shadows=", 10) == 0) {
             shadows_enabled = std::atoi(argv[i] + 10) ? 1 : 0;
+        } else if (std::strcmp(argv[i], "--prepass") == 0) {
+            prepass_enabled = 1;
+        } else if (std::strcmp(argv[i], "--no-prepass") == 0) {
+            prepass_enabled = 0;
+        } else if (std::strcmp(argv[i], "--no-lights") == 0) {
+            lights_enabled = 0;
+        } else if (std::strcmp(argv[i], "--no-glass") == 0) {
+            glass_enabled = 0;
         } else if (std::strncmp(argv[i], "--bench-seconds=", 16) == 0) {
             app_cfg.bench_seconds = std::atof(argv[i] + 16);
         } else if (std::strncmp(argv[i], "--backend=", 10) == 0) {
@@ -1170,6 +1202,9 @@ int main(int argc, char** argv) {
     state.phys_asset_path = phys_asset_path;
     state.bench_mode = (app_cfg.bench_seconds > 0.0) ? 1 : 0;
     state.shadows_enabled = shadows_enabled;
+    state.prepass_enabled = prepass_enabled;
+    state.lights_enabled = lights_enabled;
+    state.glass_enabled = glass_enabled;
 
     const SageResult r = sage_app_run(app, bistro_init, bistro_frame, bistro_shutdown, &state);
     sage_app_destroy(app);

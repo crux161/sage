@@ -105,6 +105,7 @@ typedef void (*PFN_glDisable)(GLenum);
 typedef void (*PFN_glCullFace)(GLenum);
 typedef void (*PFN_glDepthFunc)(GLenum);
 typedef void (*PFN_glDepthMask)(GLboolean);
+typedef void (*PFN_glColorMask)(GLboolean, GLboolean, GLboolean, GLboolean);
 typedef void (*PFN_glBlendFunc)(GLenum, GLenum);
 typedef void (*PFN_glClearColor)(GLfloat, GLfloat, GLfloat, GLfloat);
 typedef void (*PFN_glClearDepthf)(GLfloat);
@@ -164,7 +165,7 @@ typedef void (*PFN_glDrawElements)(GLenum, GLsizei, GLenum, const void*);
 typedef void (*PFN_glDispatchCompute)(GLuint, GLuint, GLuint);
 typedef void (*PFN_glMemoryBarrier)(GLbitfield);
 
-#define GL_MAX_BUFFERS 1024u
+#define GL_MAX_BUFFERS 1536u
 #define GL_MAX_TEXTURES 768u
 #define GL_MAX_SAMPLERS 32u
 #define GL_MAX_SHADERS 64u
@@ -223,6 +224,7 @@ typedef struct GlPipeSlot {
     int depth_write;
     SageGpuCompareOp depth_compare;
     int blend_enable;
+    int color_write_disable;
     uint32_t push_constant_size;
     uint32_t vertex_stride;
     uint32_t vertex_attr_count;
@@ -273,6 +275,7 @@ typedef struct GlBackend {
     PFN_glCullFace fpCullFace;
     PFN_glDepthFunc fpDepthFunc;
     PFN_glDepthMask fpDepthMask;
+    PFN_glColorMask fpColorMask;
     PFN_glBlendFunc fpBlendFunc;
     PFN_glClearColor fpClearColor;
     PFN_glClearDepthf fpClearDepthf;
@@ -818,6 +821,7 @@ static SageResult gl_graphics_pipeline_create(void* impl, const SageGpuGraphicsP
     gl->pipelines[slot].depth_write = desc->depth_write;
     gl->pipelines[slot].depth_compare = desc->depth_compare;
     gl->pipelines[slot].blend_enable = desc->blend_enable;
+    gl->pipelines[slot].color_write_disable = desc->color_write_disable;
     gl->pipelines[slot].push_constant_size = desc->push_constant_size;
     gl->pipelines[slot].vertex_stride = desc->vertex_stride_bytes;
     gl->pipelines[slot].vertex_attr_count = desc->vertex_attribute_count;
@@ -951,6 +955,7 @@ static SageResult gl_cmd_begin_render_pass(void* impl, const SageGpuRenderPassBe
 
     if (rp->desc.color_attachment_count > 0u &&
         rp->desc.color_attachments[0].load_op == SAGE_GPU_LOAD_OP_CLEAR) {
+        if (gl->fpColorMask) gl->fpColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         gl->fpClearColor(info->color_clears[0].color[0],
                          info->color_clears[0].color[1],
                          info->color_clears[0].color[2],
@@ -959,6 +964,7 @@ static SageResult gl_cmd_begin_render_pass(void* impl, const SageGpuRenderPassBe
     }
     if (rp->desc.has_depth_attachment &&
         rp->desc.depth_attachment.load_op == SAGE_GPU_LOAD_OP_CLEAR) {
+        gl->fpDepthMask(GL_TRUE);
         if (gl->fpClearDepthf) gl->fpClearDepthf(info->depth_clear.depth);
         clear_mask |= GL_DEPTH_BUFFER_BIT;
     }
@@ -1024,6 +1030,10 @@ static SageResult gl_cmd_bind_pipeline(void* impl, SageGpuPipeline h) {
             gl->fpDisable(GL_DEPTH_TEST);
         }
         gl->fpDepthMask(p->depth_write ? GL_TRUE : GL_FALSE);
+        if (gl->fpColorMask) {
+            GLboolean cm = p->color_write_disable ? GL_FALSE : GL_TRUE;
+            gl->fpColorMask(cm, cm, cm, cm);
+        }
         if (p->blend_enable) {
             gl->fpEnable(GL_BLEND);
             gl->fpBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -1289,6 +1299,7 @@ void* sage_gpu_gl_create(const SageGpuDeviceConfig* config, const SageGpuBackend
     LOAD_GL(fpCullFace, glCullFace);
     LOAD_GL(fpDepthFunc, glDepthFunc);
     LOAD_GL(fpDepthMask, glDepthMask);
+    LOAD_GL_OPT(fpColorMask, glColorMask);
     LOAD_GL(fpBlendFunc, glBlendFunc);
     LOAD_GL(fpClearColor, glClearColor);
     LOAD_GL_OPT(fpClearDepthf, glClearDepthf);

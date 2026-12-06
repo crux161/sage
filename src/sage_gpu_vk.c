@@ -974,7 +974,7 @@ typedef VkResult (*PFN_vkQueuePresentKHR)(VkQueue, const VkPresentInfoKHR*);
 /* =========================================================================
  * Resource slot tables (bounded, generational handles)
  * =========================================================================*/
-#define VK_MAX_BUFFERS 1024u
+#define VK_MAX_BUFFERS 1536u
 #define VK_MAX_TEXTURES 768u
 #define VK_MAX_SAMPLERS 32u
 #define VK_MAX_SHADERS 64u
@@ -2519,7 +2519,7 @@ static SageResult vk_graphics_pipeline_create(void* impl,
         cb_atts[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         cb_atts[i].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         cb_atts[i].alphaBlendOp = VK_BLEND_OP_ADD;
-        cb_atts[i].colorWriteMask = VK_COLOR_COMPONENT_RGBA;
+        cb_atts[i].colorWriteMask = desc->color_write_disable ? 0u : VK_COLOR_COMPONENT_RGBA;
     }
     memset(&cb, 0, sizeof(cb));
     cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;

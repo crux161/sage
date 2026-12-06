@@ -314,6 +314,7 @@ typedef struct SageGpuGraphicsPipelineDesc {
     int32_t depth_write;
     SageGpuCompareOp depth_compare;
     int32_t blend_enable;
+    int32_t color_write_disable; /* 1 = VK_COLOR_COMPONENT_FLAG_BITS_NONE / glColorMask(FALSE) for depth pre-pass */
     uint32_t push_constant_size; /* 0..SAGE_GPU_MAX_PUSH_CONSTANT_BYTES. */
     uint32_t vertex_stride_bytes;
     uint32_t vertex_attribute_count;

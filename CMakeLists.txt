@@ -579,6 +579,14 @@ if(NOT CMAKE_CROSSCOMPILING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag.glsl330"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag.essl310"
+            --shader shaders/r3d_pbr_cutout.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr_cutout.frag"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr_cutout.frag.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr_cutout.frag.essl310"
+            --shader shaders/r3d_depth.vert vert
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_depth.vert"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_depth.vert.glsl330"
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_depth.vert.essl310"
             --shader shaders/r3d_debug.vert vert
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.vert"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.vert.glsl330"
@@ -688,6 +696,8 @@ if(NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_shadow.frag"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.vert"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr_cutout.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_depth.vert"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.vert"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.frag"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.vert"
