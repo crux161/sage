@@ -127,12 +127,16 @@ static bool pack_shader(const char* stage_str,
                         std::vector<uint8_t>& out_virt) {
     uint32_t stage = SAGE_GPU_STAGE_FRAGMENT;
     const char* glslc_stage = "frag";
+    const char* target_env = "--target-env=vulkan1.1";
     if (std::strcmp(stage_str, "vert") == 0) {
         stage = SAGE_GPU_STAGE_VERTEX; glslc_stage = "vert";
     } else if (std::strcmp(stage_str, "frag") == 0) {
         stage = SAGE_GPU_STAGE_FRAGMENT; glslc_stage = "frag";
     } else if (std::strcmp(stage_str, "comp") == 0) {
         stage = SAGE_GPU_STAGE_COMPUTE; glslc_stage = "comp";
+    } else if (std::strcmp(stage_str, "comp_rq") == 0) {
+        stage = SAGE_GPU_STAGE_COMPUTE; glslc_stage = "comp";
+        target_env = "--target-env=vulkan1.2 --target-spv=spv1.4";
     } else {
         std::fprintf(stderr, "sage_pack: unknown shader stage '%s'\n", stage_str);
         return false;
@@ -140,7 +144,7 @@ static bool pack_shader(const char* stage_str,
 
     std::string spv_tmp = "/tmp/sage_pack_shader_" +
                           std::to_string((unsigned long long)pack_xxh64_str(glsl450_path)) + ".spv";
-    std::string cmd = "glslc --target-env=vulkan1.1 -O -DSAGE_FP16=1 -fshader-stage=" +
+    std::string cmd = std::string("glslc ") + target_env + " -O -DSAGE_FP16=1 -fshader-stage=" +
                       std::string(glslc_stage) + " \"" + glsl450_path + "\" -o \"" + spv_tmp + "\"";
     if (std::system(cmd.c_str()) != 0) {
         std::fprintf(stderr, "sage_pack: glslc failed for %s\n", glsl450_path.c_str());

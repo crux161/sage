@@ -1100,6 +1100,7 @@ typedef struct VkBackend {
     uint64_t memory_used_bytes;
     int has_compute;
     int has_astc;
+    int has_ray_query;
     double last_gpu_time_ms;
 
     /* Resource tables. */
@@ -1589,6 +1590,7 @@ static void vk_get_info(const void* impl, SageGpuInfo* out_info) {
     out_info->has_compute = vk->has_compute;
     out_info->has_astc = vk->has_astc;
     out_info->has_fp16 = 1;
+    out_info->has_ray_query = vk->has_ray_query;
     out_info->last_gpu_time_ms = vk->last_gpu_time_ms;
 }
 
@@ -3228,10 +3230,13 @@ void* sage_gpu_vk_create(const SageGpuDeviceConfig* config, const SageGpuBackend
     VkPhysicalDeviceFeaturesRaw feats;
     VkExtensionProperties dev_exts[256];
     uint32_t dev_ext_count = 256u;
-    const char* enabled_dev_exts[4];
+    const char* enabled_dev_exts[8];
     uint32_t enabled_dev_ext_count = 0u;
     int has_portability_subset = 0;
     int has_swapchain_ext = 0;
+    int has_accel_struct_ext = 0;
+    int has_ray_query_ext = 0;
+    int has_deferred_host_ext = 0;
     float qprio = 1.0f;
     VkDeviceQueueCreateInfo dqci;
     VkDeviceCreateInfo dci;
@@ -3405,9 +3410,16 @@ void* sage_gpu_vk_create(const SageGpuDeviceConfig* config, const SageGpuBackend
                     has_portability_subset = 1;
                 if (strcmp(dev_exts[i].extensionName, "VK_KHR_swapchain") == 0)
                     has_swapchain_ext = 1;
+                if (strcmp(dev_exts[i].extensionName, "VK_KHR_acceleration_structure") == 0)
+                    has_accel_struct_ext = 1;
+                if (strcmp(dev_exts[i].extensionName, "VK_KHR_ray_query") == 0)
+                    has_ray_query_ext = 1;
+                if (strcmp(dev_exts[i].extensionName, "VK_KHR_deferred_host_operations") == 0)
+                    has_deferred_host_ext = 1;
             }
         }
     }
+    vk->has_ray_query = (has_accel_struct_ext && has_ray_query_ext && has_deferred_host_ext) ? 1 : 0;
     if (has_portability_subset) enabled_dev_exts[enabled_dev_ext_count++] = "VK_KHR_portability_subset";
     if (vk->surface != VK_NULL_HANDLE && has_swapchain_ext) {
         enabled_dev_exts[enabled_dev_ext_count++] = "VK_KHR_swapchain";

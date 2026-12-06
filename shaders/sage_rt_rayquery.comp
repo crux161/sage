@@ -1,0 +1,127 @@
+#version 460
+#extension GL_EXT_ray_query : require
+/*
+ * SAGE M13 Arm Immortalis-G720 & Desktop Vulkan Hardware RT Compute Shader.
+ *
+ * Uses VK_KHR_ray_query inline ray tracing directly inside an 8x8 compute
+ * workgroup (optimal for Arm TBDR hardware RTUs without SBT overhead):
+ *   - Traces primary, shadow, and specular/GI rays against hardware TLAS/BLAS
+ *   - Outputs identical SageRtFrameBuffers (noisy radiance, G-Buffer, motion
+ *     vectors, SSR miss mask) to M8.5 sage_rt_trace.comp & sage_rt_cpu.
+ */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct TriMeta {
+    vec4 normal_prim;    /* xyz = normal, w = primitive_index */
+    vec4 albedo_rough;   /* rgb = albedo, w = roughness */
+    vec4 emissive_meta;  /* rgb = emissive, w = metallic */
+};
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
+layout(std430, set = 0, binding = 1) readonly buffer TriMetaBuf { TriMeta meta[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ParamsBuf {
+    vec4 cam_pos;
+    vec4 cam_fwd;
+    vec4 cam_right;
+    vec4 cam_up;
+    vec4 sun_dir_fov;
+    vec4 sun_color_aspect;
+    vec4 sky_zenith;
+    vec4 sky_horizon;
+    mat4 prev_vp;
+    uvec4 dims; /* x=w, y=h, z=frame_idx, w=flags */
+} P;
+
+layout(std430, set = 0, binding = 3) writeonly buffer OutRad    { vec4 out_radiance[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer OutNorm   { vec4 out_normal_rough[]; };
+layout(std430, set = 0, binding = 5) writeonly buffer OutAlbedo { vec4 out_albedo_depth[]; };
+layout(std430, set = 0, binding = 6) writeonly buffer OutMotion { vec4 out_motion_miss[]; };
+
+vec3 eval_sky(vec3 d) {
+    float t = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 col = mix(P.sky_horizon.rgb, P.sky_zenith.rgb, t);
+    float sd = max(0.0, dot(d, P.sun_dir_fov.xyz));
+    return col + P.sun_color_aspect.rgb * (pow(sd, 64.0) * 2.5);
+}
+
+bool trace_hw(vec3 ro, vec3 rd, float tmin, float tmax, out float out_t, out uint out_tri) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, u_tlas, gl_RayFlagsOpaqueEXT, 0xFFu, ro, tmin, rd, tmax);
+    while (rayQueryProceedEXT(rq)) { }
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        out_t = rayQueryGetIntersectionTEXT(rq, true);
+        out_tri = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+        return true;
+    }
+    out_t = tmax;
+    out_tri = 0u;
+    return false;
+}
+
+bool trace_shadow_hw(vec3 ro, vec3 rd, float tmin, float tmax) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, u_tlas,
+                          gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+                          0xFFu, ro, tmin, rd, tmax);
+    while (rayQueryProceedEXT(rq)) { }
+    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+void main() {
+    uint px = gl_GlobalInvocationID.x;
+    uint py = gl_GlobalInvocationID.y;
+    if (px >= P.dims.x || py >= P.dims.y) return;
+    uint idx = py * P.dims.x + px;
+
+    float u = ((float(px) + 0.5) / float(P.dims.x)) * 2.0 - 1.0;
+    float v = 1.0 - ((float(py) + 0.5) / float(P.dims.y)) * 2.0;
+    float half_h = tan(P.sun_dir_fov.w * 0.5);
+    float half_w = half_h * P.sun_color_aspect.w;
+    vec3 rd = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (u * half_w) + P.cam_up.xyz * (v * half_h));
+
+    float t;
+    uint tri;
+    if (!trace_hw(P.cam_pos.xyz, rd, 0.002, 500.0, t, tri)) {
+        out_radiance[idx] = vec4(eval_sky(rd), 1.0);
+        out_normal_rough[idx] = vec4(0.0, 1.0, 0.0, 1.0);
+        out_albedo_depth[idx] = vec4(0.0, 0.0, 0.0, 0.0);
+        out_motion_miss[idx] = vec4(0.0);
+        return;
+    }
+
+    TriMeta m = meta[tri];
+    vec3 pos = P.cam_pos.xyz + rd * t;
+    vec3 nrm = normalize(m.normal_prim.xyz);
+    if (dot(nrm, rd) > 0.0) nrm = -nrm;
+
+    float ndl = max(0.0, dot(nrm, P.sun_dir_fov.xyz));
+    float vis = (ndl > 0.001 && trace_shadow_hw(pos + nrm * 0.015, P.sun_dir_fov.xyz, 0.005, 250.0)) ? 0.0 : 1.0;
+    vec3 direct = m.emissive_meta.rgb + m.albedo_rough.rgb * (P.sun_color_aspect.rgb * ndl * vis + P.sky_horizon.rgb * 0.14);
+
+    /* Specular hardware reflection ray via inline ray_query */
+    vec3 refl_d = reflect(rd, nrm);
+    float rt;
+    uint rtri;
+    vec3 refl_rad = eval_sky(refl_d);
+    if (trace_hw(pos + nrm * 0.015, refl_d, 0.005, 180.0, rt, rtri)) {
+        TriMeta rm = meta[rtri];
+        vec3 rn = normalize(rm.normal_prim.xyz);
+        float rndl = max(0.0, dot(rn, P.sun_dir_fov.xyz));
+        refl_rad = rm.emissive_meta.rgb + rm.albedo_rough.rgb * (P.sun_color_aspect.rgb * rndl + P.sky_horizon.rgb * 0.22);
+    }
+
+    float fres = clamp(mix(0.04, 0.92, m.emissive_meta.w) + (1.0 - max(0.0, dot(nrm, -rd))) * 0.35 * (1.0 - m.albedo_rough.w), 0.0, 0.95);
+    vec3 rad = mix(direct, direct * (1.0 - fres) + refl_rad * fres, clamp(1.0 - m.albedo_rough.w * 0.75, 0.05, 1.0));
+
+    vec4 prev_clip = P.prev_vp * vec4(pos, 1.0);
+    vec2 mv = vec2(0.0);
+    if (abs(prev_clip.w) > 1e-5) {
+        vec2 prev_ndc = prev_clip.xy / prev_clip.w;
+        mv = vec2(u, v) - prev_ndc;
+    }
+
+    out_radiance[idx] = vec4(rad, 1.0);
+    out_normal_rough[idx] = vec4(nrm, m.albedo_rough.w);
+    out_albedo_depth[idx] = vec4(m.albedo_rough.rgb, t);
+    out_motion_miss[idx] = vec4(mv, 1.0, 0.0);
+}

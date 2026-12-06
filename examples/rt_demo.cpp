@@ -20,6 +20,7 @@
 #include "sage/sage_platform.h"
 #include "sage/sage_platform_sdl3.h"
 #include "sage/sage_rt.h"
+#include "sage/sage_rt_hw.h"
 
 #include <cmath>
 #include <cstdio>
@@ -31,25 +32,32 @@ namespace {
 struct RtDemoState {
     const char* pack_dir;
     SageRtBackendKind requested_rt;
+    SageDenoiserBackendKind requested_dn;
     SageAssetManager* assets;
     SageGpuDevice* vk_gpu;
     SageRtScene* scene;
+    SageRayTracer* rt_active;
     SageRayTracer* rt_vk;
     SageRayTracer* rt_cpu;
+    SageRayTracer* rt_metal;
+    SageRayTracer* rt_cuda;
+    SageDenoiser* dn_active;
     SageDenoiser* dn_vk;
     SageDenoiser* dn_cpu;
+    SageDenoiser* dn_npu;
     SageRtFrameBuffers bufs;
     float* denoised_rgba;
     uint8_t* display_rgba8;
     uint32_t rt_w, rt_h;
 
-    int use_vk;
+    int rt_mode; /* 0=metal, 1=vk_compute, 2=cuda_gt, 3=cpu_ref */
+    int use_npu;
     int enable_denoise;
     int sparse_quarter;
     int enable_sdf_gi;
     float sim_time;
     uint32_t frame_idx;
-    int prev_keys[4];
+    int prev_keys[6];
     float last_in_var;
     float last_out_var;
 };
@@ -102,11 +110,23 @@ extern "C" void rt_frame(SageApp* app, float dt, void* ud) {
         st->prev_keys[2] = kf;
 
         int kc = sage_input_key_down(in, SAGE_KEY_C);
-        if (kc && !st->prev_keys[3] && st->rt_vk) {
-            st->use_vk = !st->use_vk;
-            sage_denoise_reset_history(st->use_vk ? st->dn_vk : st->dn_cpu);
+        if (kc && !st->prev_keys[3]) {
+            st->rt_mode = (st->rt_mode + 1) % 4;
+            if (st->rt_mode == 0 && st->rt_metal) st->rt_active = st->rt_metal;
+            else if (st->rt_mode == 1 && st->rt_vk) st->rt_active = st->rt_vk;
+            else if (st->rt_mode == 2 && st->rt_cuda) st->rt_active = st->rt_cuda;
+            else st->rt_active = st->rt_cpu;
+            if (st->dn_active) sage_denoise_reset_history(st->dn_active);
         }
         st->prev_keys[3] = kc;
+
+        int kn = sage_input_key_down(in, SAGE_KEY_N);
+        if (kn && !st->prev_keys[4] && st->dn_npu) {
+            st->use_npu = !st->use_npu;
+            st->dn_active = st->use_npu ? st->dn_npu : (st->dn_vk ? st->dn_vk : st->dn_cpu);
+            sage_denoise_reset_history(st->dn_active);
+        }
+        st->prev_keys[4] = kn;
     }
 
     /* Smooth orbiting camera */
@@ -139,8 +159,8 @@ extern "C" void rt_frame(SageApp* app, float dt, void* ud) {
     fp.enable_sdf_gi = st->enable_sdf_gi;
     fp.sparse_quarter = st->sparse_quarter;
 
-    SageRayTracer* active_rt = (st->use_vk && st->rt_vk) ? st->rt_vk : st->rt_cpu;
-    SageDenoiser* active_dn = (st->use_vk && st->dn_vk) ? st->dn_vk : st->dn_cpu;
+    SageRayTracer* active_rt = st->rt_active ? st->rt_active : st->rt_cpu;
+    SageDenoiser* active_dn = st->dn_active ? st->dn_active : st->dn_cpu;
 
     if (sage_rt_trace_frame(active_rt, st->scene, &fp, &st->bufs) == SAGE_OK) {
         const float* hdr = st->bufs.noisy_radiance_rgba;
@@ -208,7 +228,10 @@ extern "C" SageResult rt_init(SageApp* app, void* ud) {
     st->denoised_rgba = static_cast<float*>(sage_calloc(NULL, (size_t)st->rt_w * st->rt_h * 4u, sizeof(float)));
     st->display_rgba8 = static_cast<uint8_t*>(sage_calloc(NULL, (size_t)st->rt_w * st->rt_h * 4u, 1u));
 
-    /* CPU Reference Oracle + SVGF_CPU (always available) */
+    sage_rt_hw_register_all();
+    (void)sage_rt_metal_register();
+
+    /* CPU Reference Oracle + SVGF_CPU + RK3588 NPU INT8 Denoiser */
     SageRtConfig ccfg = sage_rt_config_default();
     ccfg.preferred_backend = SAGE_RT_BACKEND_CPU_REF;
     ccfg.width = st->rt_w; ccfg.height = st->rt_h; ccfg.job_pool = sage_app_jobs(app);
@@ -219,8 +242,27 @@ extern "C" SageResult rt_init(SageApp* app, void* ud) {
     cdcfg.width = st->rt_w; cdcfg.height = st->rt_h; cdcfg.job_pool = sage_app_jobs(app);
     st->dn_cpu = sage_denoise_create(&cdcfg, NULL);
 
-    /* Optional Vulkan Compute SW-RT + SVGF_VK_COMP (offscreen compute device) */
-    if (st->requested_rt != SAGE_RT_BACKEND_CPU_REF) {
+    SageDenoiserConfig npucfg = sage_denoise_config_default();
+    npucfg.preferred_backend = SAGE_DENOISER_NPU_RK3588;
+    npucfg.width = st->rt_w; npucfg.height = st->rt_h; npucfg.job_pool = sage_app_jobs(app);
+    st->dn_npu = sage_denoise_create(&npucfg, NULL);
+
+    /* Tier 3: Native Apple Silicon Metal 3 Hardware RT */
+    SageRtConfig mcfg = sage_rt_config_default();
+    mcfg.preferred_backend = SAGE_RT_BACKEND_METAL;
+    mcfg.width = st->rt_w; mcfg.height = st->rt_h;
+    st->rt_metal = sage_rt_create(&mcfg, NULL);
+    if (st->rt_metal) (void)sage_rt_upload_scene(st->rt_metal, st->scene);
+
+    /* Tier 4: CUDA / OptiX Unbiased Multi-SPP Ground Truth */
+    sage_rt_cuda_set_spp(4u);
+    SageRtConfig gcfg_gt = sage_rt_config_default();
+    gcfg_gt.preferred_backend = SAGE_RT_BACKEND_CUDA;
+    gcfg_gt.width = st->rt_w; gcfg_gt.height = st->rt_h; gcfg_gt.job_pool = sage_app_jobs(app);
+    st->rt_cuda = sage_rt_create(&gcfg_gt, NULL);
+
+    /* Tier 1: Vulkan Compute SW-RT + SVGF_VK_COMP */
+    if (st->requested_rt == SAGE_RT_BACKEND_AUTO || st->requested_rt == SAGE_RT_BACKEND_VK_COMPUTE) {
         SageGpuDeviceConfig gcfg = sage_gpu_device_config_default();
         gcfg.preferred_backend = SAGE_GPU_BACKEND_VULKAN;
         gcfg.present_mode = SAGE_GPU_PRESENT_OFFSCREEN;
@@ -244,8 +286,20 @@ extern "C" SageResult rt_init(SageApp* app, void* ud) {
             vdcfg.width = st->rt_w; vdcfg.height = st->rt_h;
             vdcfg.gpu = st->vk_gpu; vdcfg.compute_shader = &v_sv;
             st->dn_vk = sage_denoise_create(&vdcfg, NULL);
-            if (st->rt_vk && st->dn_vk) st->use_vk = 1;
         }
+    }
+
+    if (st->requested_rt == SAGE_RT_BACKEND_METAL && st->rt_metal) st->rt_active = st->rt_metal;
+    else if (st->requested_rt == SAGE_RT_BACKEND_VK_COMPUTE && st->rt_vk) st->rt_active = st->rt_vk;
+    else if (st->requested_rt == SAGE_RT_BACKEND_CUDA && st->rt_cuda) st->rt_active = st->rt_cuda;
+    else if (st->requested_rt == SAGE_RT_BACKEND_CPU_REF) st->rt_active = st->rt_cpu;
+    else st->rt_active = st->rt_metal ? st->rt_metal : (st->rt_vk ? st->rt_vk : st->rt_cpu);
+
+    if (st->requested_dn == SAGE_DENOISER_NPU_RK3588 && st->dn_npu) {
+        st->use_npu = 1;
+        st->dn_active = st->dn_npu;
+    } else {
+        st->dn_active = st->dn_vk ? st->dn_vk : st->dn_cpu;
     }
 
     (void)sage_renderer_set_shader(sage_app_renderer(app), rt_ink_blit, st);
@@ -254,15 +308,15 @@ extern "C" SageResult rt_init(SageApp* app, void* ud) {
 
 extern "C" void rt_shutdown(SageApp*, void* ud) {
     RtDemoState* st = static_cast<RtDemoState*>(ud);
-    SageRayTracer* active_rt = (st->use_vk && st->rt_vk) ? st->rt_vk : st->rt_cpu;
-    SageDenoiser* active_dn = (st->use_vk && st->dn_vk) ? st->dn_vk : st->dn_cpu;
+    SageRayTracer* active_rt = st->rt_active ? st->rt_active : st->rt_cpu;
+    SageDenoiser* active_dn = st->dn_active ? st->dn_active : st->dn_cpu;
     if (active_rt && active_dn) {
         SageRtStats rs;
         SageDenoiserStats ds;
         sage_rt_get_stats(active_rt, &rs);
         sage_denoise_get_stats(active_dn, &ds);
-        std::printf("M8.5 RT Summary: frames=%u, rt=%s, denoiser=%s, res=%ux%u, "
-                    "var=%.4f->%.4f, RT=%.2f ms, SVGF=%.2f ms, GPU=%.2f MiB\n",
+        std::printf("M13 RT Summary: frames=%u, rt=%s, denoiser=%s, res=%ux%u, "
+                    "var=%.4f->%.4f, RT=%.2f ms, Denoise=%.2f ms, GPU=%.2f MiB\n",
                     st->frame_idx,
                     sage_rt_backend_name(rs.active_backend),
                     sage_denoise_backend_name(ds.active_backend),
@@ -271,8 +325,11 @@ extern "C" void rt_shutdown(SageApp*, void* ud) {
                     rs.trace_time_ms, ds.denoise_time_ms,
                     (double)(rs.gpu_bytes_used + ds.gpu_bytes_used) / (1024.0 * 1024.0));
     }
+    sage_denoise_destroy(st->dn_npu);
     sage_denoise_destroy(st->dn_vk);
     sage_denoise_destroy(st->dn_cpu);
+    sage_rt_destroy(st->rt_metal);
+    sage_rt_destroy(st->rt_cuda);
     sage_rt_destroy(st->rt_vk);
     sage_rt_destroy(st->rt_cpu);
     sage_rt_buffers_free(&st->bufs, NULL);
@@ -288,6 +345,7 @@ extern "C" void rt_shutdown(SageApp*, void* ud) {
 int main(int argc, char** argv) {
     SageAppConfig app_cfg = sage_app_config_default();
     SageRtBackendKind req_rt = SAGE_RT_BACKEND_AUTO;
+    SageDenoiserBackendKind req_dn = SAGE_DENOISER_AUTO;
 #ifdef SAGE_DEFAULT_PACK_DIR
     const char* pack_dir = SAGE_DEFAULT_PACK_DIR;
 #else
@@ -298,13 +356,19 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--no-vsync") == 0) app_cfg.vsync = SAGE_VSYNC_OFF;
         else if (std::strncmp(argv[i], "--backend=", 10) == 0) {
             const char* v = argv[i] + 10;
-            if (std::strcmp(v, "vulkan") == 0 || std::strcmp(v, "vk") == 0) req_rt = SAGE_RT_BACKEND_VK_COMPUTE;
+            if (std::strcmp(v, "metal") == 0) req_rt = SAGE_RT_BACKEND_METAL;
+            else if (std::strcmp(v, "vulkan") == 0 || std::strcmp(v, "vk") == 0) req_rt = SAGE_RT_BACKEND_VK_COMPUTE;
+            else if (std::strcmp(v, "cuda") == 0 || std::strcmp(v, "gt") == 0) req_rt = SAGE_RT_BACKEND_CUDA;
             else if (std::strcmp(v, "ink") == 0 || std::strcmp(v, "cpu") == 0) req_rt = SAGE_RT_BACKEND_CPU_REF;
+        } else if (std::strncmp(argv[i], "--denoiser=", 11) == 0) {
+            const char* v = argv[i] + 11;
+            if (std::strcmp(v, "npu") == 0) req_dn = SAGE_DENOISER_NPU_RK3588;
+            else if (std::strcmp(v, "svgf") == 0) req_dn = SAGE_DENOISER_SVGF_VK_COMP;
         } else if (std::strncmp(argv[i], "--pack-dir=", 11) == 0) pack_dir = argv[i] + 11;
         else if (std::strncmp(argv[i], "--bench-seconds=", 16) == 0) app_cfg.bench_seconds = std::atof(argv[i] + 16);
     }
 
-    app_cfg.title = "SAGE M8.5 · Hybrid SW-RT (Mali-G610 8x8 Compute) & SVGF";
+    app_cfg.title = "SAGE M13 · Hybrid HW/SW Ray Tracing (Metal 3 / Vulkan / CUDA GT / NPU)";
     app_cfg.enable_gpu = 0;
     SageSdl3Config sdl_cfg = sage_platform_sdl3_config_default();
     sdl_cfg.title = app_cfg.title;
@@ -319,11 +383,12 @@ int main(int argc, char** argv) {
     if (!app) { sage_platform_destroy(plat); return 1; }
 
     std::printf("Build: %s\n", sage_build_id_string());
-    std::printf("Controls: D denoiser, Q sparse quarter-res, F SAGESDF1 AO, C Vulkan/CPU toggle\n");
+    std::printf("Controls: D denoiser, N NPU/SVGF toggle, Q quarter-res, F SAGESDF1 AO, C cycle RT backend\n");
 
     RtDemoState state = {};
     state.pack_dir = pack_dir;
     state.requested_rt = req_rt;
+    state.requested_dn = req_dn;
     const SageResult r = sage_app_run(app, rt_init, rt_frame, rt_shutdown, &state);
     sage_app_destroy(app);
     return (r == SAGE_OK) ? 0 : 1;

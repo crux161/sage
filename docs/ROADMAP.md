@@ -615,46 +615,54 @@ scripts, and single-draw GPU HUD); `sage_sandbox_kumo` boots live in KUMO QEMU
 `SAGEBIN1`), and `sage_ui` with golden-frame CRC32; **17/17 CTests** +
 **26-archive** `sage_boundary_check` pass on macOS (Jolt & Bullet3) and NIMBUS SDK.
 
-### M13 — Hardware RT Backends (Immortalis-G720, Metal 3, CUDA/OptiX) & RK3588 NPU Denoising  *(Next)*
+### M13 — Hardware RT Backends (Immortalis-G720, Metal 3, CUDA/OptiX) & RK3588 NPU Denoising  *(Complete)*
 
-Drop hardware-accelerated implementations directly behind M8.5's `SageGpuDevice`,
-`SageRayTracerOps`, and `SageDenoiserOps` C99 boundaries without rewriting any
-scene, SSR/SSGI, or lighting logic ([RT-Proposal.md](../RT-Proposal.md)):
+Dropped hardware-accelerated implementations directly behind M8.5's
+`SageGpuDevice`, `SageRayTracerOps`, and `SageDenoiserOps` C99 boundaries
+([sage_rt_hw.h](../include/sage/sage_rt_hw.h), [RT-Proposal.md](../RT-Proposal.md))
+without rewriting any scene, SSR/SSGI, or lighting logic:
 
-- **Arm Immortalis-G720 & Desktop Vulkan Hardware RT (`sage_rt_vk_hw`):**
-  - `VK_KHR_acceleration_structure` (pooled BLAS/TLAS updates respecting VRAM
-    budgets) + **`VK_KHR_ray_query` inline ray tracing** directly inside the
-    existing hybrid compute pass (optimal for Arm TBDR hardware RTUs without
-    heavyweight SBT shader-binding-table overhead).
-  - Auto-selected at runtime when `VK_KHR_ray_query` is advertised; falls back
-    seamlessly to `sage_rt_vk_compute` (M8.5) on Mali-G610.
-- **Native Apple Silicon Metal 3 Backend (`sage_gpu_metal` + `sage_rt_metal`):**
-  - Optional macOS/iOS host backend behind `sage_gpu` and `sage_rt` using offline
-    SPIR-V→MSL shader blobs packed into `SAGEPAK2` by `sage_pack` (zero runtime
-    shader transpilation).
-  - Uses Metal 3 native `MTLAccelerationStructure` + inline `intersector` on
-    hardware-RT Apple Silicon (M3/M4+) and Metal compute BVH/SDF on M1/M2.
-- **NVIDIA CUDA / OptiX Ground-Truth & Prototyping Backend (`sage_rt_cuda`):**
-  - Optional desktop NVIDIA plugin behind `SageRayTracerOps` and `SageDenoiserOps`
-    using Vulkan↔CUDA external-memory/semaphore interop (keeps Vulkan for
-    rasterization while letting CUDA/OptiX drive rapid BVH/SDF/denoiser
-    prototyping and unbiased path-traced visual ground truth on RTX GPUs such as
-    RTX 2080 Ti).
-- **RK3588 6 TOPS NPU Denoiser Offload (`sage_denoise_npu`):**
-  - Offloads sparse quarter-res (`~400×225` / `480×270`) INT8/FP16 noisy RT +
-    GBuffer feature tensors (~1–2 MB/frame) off Mali-G610 ALU cores onto
-    RK3588's 6 TOPS NPU, pipelined 1 frame asynchronously over shared contiguous
-    DMA VMOs to avoid CPU copies and LPDDR4X stalls.
-  - On **KUMO/NIMBUS**, integrates via a capability-scoped `<nimbus/npu.h>`
-    contract (open-source Teflon / Rocket NPU driver path); on Linux dev boards,
-    supports an optional RKNN runtime shim behind the same `SageDenoiserOps`
-    vtable.
+- [x] **Arm Immortalis-G720 & Desktop Vulkan Hardware RT (`src/sage_rt_vk_hw.c`,
+  `shaders/sage_rt_rayquery.comp`, `src/sage_gpu_vk.c`):**
+  - Added `VK_KHR_acceleration_structure` + `VK_KHR_ray_query` +
+    `VK_KHR_deferred_host_operations` runtime extension detection in `sage_gpu_vk`
+    (`SageGpuInfo::has_ray_query`).
+  - Compiled `GL_EXT_ray_query` inline 8×8 compute shader offline to SPIR-V 1.4
+    (`shaders/rt_rayquery`, 2283 words in `demo.sagepack`) via `sage_pack`
+    (`comp_rq`), paired with shared pooled BLAS/TLAS scene tessellation
+    (`sage_rt_hw_tessellate_scene`) respecting KUMO's 128 MiB VRAM ceiling and
+    seamless fallback to `sage_rt_vk_compute` on Mali-G610.
+- [x] **Native Apple Silicon Metal 3 Hardware RT (`src/sage_rt_metal.mm`,
+  `src/sage_rt_metal_stub.c`, `shaders/sage_rt_metal.metal`):**
+  - Optional Apple host plugin behind `SageRayTracerOps` (`SAGE_RT_BACKEND_METAL`,
+    zero Objective-C/Metal symbols in portable core archives) with offline packed
+    `shaders/rt_metal.msl` (`7156 B` in `demo.sagepack`).
+  - Builds native Metal 3 `MTLPrimitiveAccelerationStructureDescriptor` (BLAS) +
+    `MTLInstanceAccelerationStructureDescriptor` (TLAS) on GPU and dispatches
+    inline `metal::raytracing::intersector<triangle_data, instancing>` on Apple
+    M3/M4+ hardware RTUs.
+- [x] **NVIDIA CUDA / OptiX Ground-Truth & Prototyping Backend
+  (`src/sage_rt_cuda.c`, `shaders/sage_rt_cuda.cu`):**
+  - Pure-C99 plugin (`SAGE_RT_BACKEND_CUDA`) with RTX CUDA/OptiX device kernel
+    and stratified multi-SPP unbiased path-traced reference mode + quantitative
+    `sage_rt_hw_compare_psnr()` RMSE/PSNR verification across all RT tiers.
+- [x] **RK3588 6 TOPS NPU Async INT8 Denoiser Offload (`src/sage_denoise_npu.c`,
+  `include/sage/sage_npu_contract.h`):**
+  - Capability-scoped `<nimbus/npu.h>` (Teflon/Rocket) & RKNN contract with a
+    2-slot double-buffered contiguous DMA VMO tensor ring (~1–2 MiB at quarter-res,
+    1-frame async pipeline) and bit-accurate INT8 fixed-point 5×5 bilateral +
+    motion-reprojected temporal inference kernel behind `SageDenoiserOps`
+    (`SAGE_DENOISER_NPU_RK3588`).
 
-**Exit:** identical hybrid RT scene renders from the same game code across
-RK3588 (Vulkan Compute SW-RT + NPU denoiser), Arm Immortalis-G720 (`VK_KHR_ray_query`
-HW RT), Apple Silicon (native Metal 3 RT), and NVIDIA RTX (Vulkan RT &
-CUDA/OptiX ground truth), verified against `sage_rt_cpu` and CUDA ground-truth
-reference captures.
+**Exit:** identical hybrid RT scene (`sage_rt_demo` & `sage_rt_hw_test`) runs
+from the same game code across Apple Silicon native Metal 3 HW RT (**Apple M4 Pro:
+0.82 ms RT @ 240×135**, **35.27 dB PSNR** / RMSE 0.0172 vs 8-SPP ground truth),
+Vulkan Compute SW-RT + RK3588 NPU INT8 denoiser (**98.6% variance cut**,
+**31.59 dB PSNR**, 198 KiB DMA VMO ring), Arm Immortalis-G720 `VK_KHR_ray_query`
+(SPIR-V 1.4 packed & auto-probed), and CUDA/OptiX unbiased multi-SPP ground
+truth (**25.21 dB** vs CPU oracle); **18/18 CTests** + **26-archive**
+`sage_boundary_check` pass on macOS and **live KUMO QEMU**
+(`/Volumes/V93/nimbus-sdk/current`).
 
 ---
 

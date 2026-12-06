@@ -359,11 +359,32 @@ target_compile_features(sage_radio PUBLIC c_std_99)
 set_target_properties(sage_radio PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_radio PUBLIC sage_audio sage_sky sage_asset sage_platform PRIVATE miniaudio)
 
-add_library(sage_rt STATIC src/sage_rt.c src/sage_denoise.c)
+add_library(sage_rt STATIC
+    src/sage_rt.c
+    src/sage_denoise.c
+    src/sage_rt_vk_hw.c
+    src/sage_rt_cuda.c
+    src/sage_denoise_npu.c
+)
 target_include_directories(sage_rt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(sage_rt PUBLIC c_std_99)
 set_target_properties(sage_rt PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_rt PUBLIC sage_render3d sage_asset sage_gpu sage_jobs sage_platform sage_ecs)
+
+# Optional Apple Silicon Metal 3 Hardware RT host plugin (stubbed on non-Apple/KUMO)
+if(APPLE AND NOT CMAKE_CROSSCOMPILING)
+    enable_language(OBJCXX)
+    add_library(sage_rt_metal STATIC src/sage_rt_metal.mm)
+    target_include_directories(sage_rt_metal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_options(sage_rt_metal PRIVATE -fobjc-arc -fno-exceptions -fno-rtti)
+    target_link_libraries(sage_rt_metal PUBLIC sage_rt "-framework Metal" "-framework Foundation")
+else()
+    add_library(sage_rt_metal STATIC src/sage_rt_metal_stub.c)
+    target_include_directories(sage_rt_metal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(sage_rt_metal PUBLIC c_std_99)
+    set_target_properties(sage_rt_metal PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(sage_rt_metal PUBLIC sage_rt)
+endif()
 
 add_library(sage_stream STATIC src/sage_stream.c src/sage_terrain.c)
 target_include_directories(sage_stream PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -590,6 +611,11 @@ if(NOT CMAKE_CROSSCOMPILING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_vfx_particles.comp"
                 "-"
                 "-"
+            --shader shaders/rt_rayquery comp_rq
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_rt_rayquery.comp"
+                "-"
+                "-"
+            --blob shaders/rt_metal.msl "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_rt_metal.metal"
             --texture textures/cloud_map "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cloud_map.png"
             --texture textures/terrain_splat "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/terrain_splat.png"
             --subpack subpacks/sprites.sagepack "${SAGE_SPRITES_SUBPACK_FILE}"
@@ -658,6 +684,8 @@ if(NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.frag.glsl330"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_ui.frag.essl310"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_vfx_particles.comp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_rt_rayquery.comp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_rt_metal.metal"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cloud_map.png"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/impact.wav"
@@ -779,7 +807,7 @@ if(SAGE_BUILD_SDL3_DEMO)
     sage_apply_cxx_portability(sage_rt_demo)
     target_compile_definitions(sage_rt_demo PRIVATE
         SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-    target_link_libraries(sage_rt_demo PRIVATE sage_platform_sdl3 sage_rt sage_asset)
+    target_link_libraries(sage_rt_demo PRIVATE sage_platform_sdl3 sage_rt_metal sage_rt sage_asset)
     if(TARGET sage_demo_pack)
         add_dependencies(sage_rt_demo sage_demo_pack)
     endif()
@@ -964,6 +992,17 @@ if(SAGE_BUILD_TESTS)
     target_link_libraries(sage_vfx_test PRIVATE sage_vfx sage_sky sage_phys sage_gpu sage_platform sage_ecs)
     add_test(NAME sage_vfx_test COMMAND sage_vfx_test)
     add_test(NAME sage_sandbox_kumo_test COMMAND sage_sandbox_kumo)
+
+    add_executable(sage_rt_hw_test tests/sage_rt_hw_test.c)
+    target_compile_features(sage_rt_hw_test PRIVATE c_std_99)
+    target_link_libraries(sage_rt_hw_test PRIVATE sage_rt_metal sage_rt sage_asset sage_gpu sage_jobs sage_ecs)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_rt_hw_test sage_demo_pack)
+        add_test(NAME sage_rt_hw_test
+                 COMMAND sage_rt_hw_test "${CMAKE_CURRENT_BINARY_DIR}" "demo.sagepack")
+    else()
+        add_test(NAME sage_rt_hw_test COMMAND sage_rt_hw_test)
+    endif()
 
     set(SAGE_CORE_ARCHIVE_FILES
         "$<TARGET_FILE:sage_ecs>"

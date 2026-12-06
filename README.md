@@ -149,6 +149,15 @@ buoyant multi-wave water with Archimedes buoyancy/drag, pre-fractured
 rigid-body destruction, and `sage_platform_kumo_ink_create()` golden-frame
 CRC32 bring-up on `relibc`/KUMO.
 
+`sage_rt_hw` ([sage_rt_hw.h](include/sage/sage_rt_hw.h),
+[sage_npu_contract.h](include/sage/sage_npu_contract.h)) completes M13
+Hardware RT Backends & RK3588 NPU Denoising behind M8.5's `SageRayTracerOps` /
+`SageDenoiserOps` vtables: Arm Immortalis-G720 / Desktop Vulkan
+`VK_KHR_ray_query` (SPIR-V 1.4 packed offline in `demo.sagepack`), native Apple
+Silicon Metal 3 HW RT (`MTLAccelerationStructure` + inline `intersector`,
+`sage_rt_metal`), NVIDIA CUDA/OptiX multi-SPP unbiased ground truth + PSNR
+verification, and RK3588 6 TOPS NPU 1-frame async DMA VMO INT8 denoiser offload.
+
 Build the subsystems and SDL3 demos (`sage_sdl3_demo`, `sage_arena3d_demo`,
 `sage_sky_demo`, `sage_vehicle_demo`, `sage_ragdoll_demo`, `sage_audio_demo`,
 `sage_rt_demo`, `sage_openworld_demo`, `sage_city_demo`, `sage_mission_demo`,
