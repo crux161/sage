@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE M13 Hardware Ray Tracing & RK3588 NPU Denoiser Plugins (sage_rt_hw.h).
  *
@@ -71,9 +72,10 @@ typedef struct SageRtHwTriVertex {
 } SageRtHwTriVertex;
 
 typedef struct SageRtHwTriMeta {
-    float normal[4];        /* xyz = geometric/smooth normal, w = primitive_index */
+    float normal[4];        /* xyz = geometric normal, w = 1-based material_index (0 = legacy inline) */
     float albedo_rough[4];  /* rgb = albedo, w = roughness */
     float emissive_meta[4]; /* rgb = emissive, w = metallic */
+    float sphere_geo[4];    /* xyz = sphere center, w = sphere radius (>0 => analytic smooth normal) */
 } SageRtHwTriMeta;
 
 typedef struct SageRtHwMeshBlob {

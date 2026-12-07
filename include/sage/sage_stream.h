@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE M9 Open-World Streaming, LOD/HLOD, MLO Interiors & Terrain (sage_stream).
  *

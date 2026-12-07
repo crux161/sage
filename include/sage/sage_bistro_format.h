@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE Bistro Binary Scene Container (SAGEBST1).
  *
@@ -8,6 +9,7 @@
 #ifndef SAGE_BISTRO_FORMAT_H
 #define SAGE_BISTRO_FORMAT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -15,7 +17,8 @@ extern "C" {
 #endif
 
 #define SAGE_BISTRO_MAGIC "SAGEBST1"
-#define SAGE_BISTRO_VERSION 2u
+#define SAGE_BISTRO_VERSION_V2 2u
+#define SAGE_BISTRO_VERSION 3u
 #define SAGE_BISTRO_MAX_CAMERAS 4u
 #define SAGE_BISTRO_MAX_LIGHTS 16u
 
@@ -57,7 +60,15 @@ typedef struct SageBistroHeader {
     uint32_t env_uncompressed_size;
     SageBistroCameraDesc cameras[SAGE_BISTRO_MAX_CAMERAS];
     SageBistroLightDesc lights[SAGE_BISTRO_MAX_LIGHTS];
+    /* M15 (v3+): Optional LZ4-compressed SAGEMTL1 physically tagged material table */
+    uint64_t mat_data_offset;
+    uint32_t mat_compressed_size;
+    uint32_t mat_uncompressed_size;
+    uint32_t mat_count;
 } SageBistroHeader;
+
+/* Exact byte size of v2 SageBistroHeader before v3 SAGEMTL1 fields were appended. */
+#define SAGE_BISTRO_HEADER_V2_SIZE ((size_t)offsetof(SageBistroHeader, mat_data_offset))
 
 typedef struct SageBistroTextureEntry {
     uint32_t width;

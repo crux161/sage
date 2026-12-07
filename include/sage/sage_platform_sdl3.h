@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Desktop SDL3 implementation of SAGE's C99 SagePlatformOps HAL. */
 #ifndef SAGE_PLATFORM_SDL3_H
 #define SAGE_PLATFORM_SDL3_H
@@ -23,11 +24,33 @@ typedef struct SageSdl3Config {
     SageVsyncMode vsync;
     SageSdl3VideoMode video_mode;
     int32_t hidden; /* Nonzero creates a hidden window (for headless GL golden tests). */
+    /* Optional external window embedding (caller owns SDL_Window* & event loop). */
+    void* external_window;
+    void* external_gl_context;
+    int32_t external_event_loop;
 } SageSdl3Config;
 
 SageSdl3Config sage_platform_sdl3_config_default(void);
 SagePlatform* sage_platform_sdl3_create(const SageSdl3Config* config,
                                         const SageAllocator* allocator);
+
+/*
+ * Convenience wrapper attaching a SagePlatform (and its SageGpuHostHooks) to
+ * an already-created caller-owned SDL_Window* passed opaquely. Does not create
+ * or destroy the window, nor quit SDL_INIT_VIDEO on destroy.
+ */
+SagePlatform* sage_platform_sdl3_attach_window(void* sdl_window,
+                                               SageSdl3VideoMode video_mode,
+                                               const SageAllocator* allocator);
+
+/*
+ * Populates a SageGpuHostHooks struct bound directly to a caller-owned
+ * SDL_Window* (for creating a SageGpuDevice or secondary SageGpuSwapchain
+ * without spinning up a full SagePlatform).
+ */
+SageResult sage_platform_sdl3_fill_gpu_hooks(void* sdl_window,
+                                             SageSdl3VideoMode video_mode,
+                                             SageGpuHostHooks* out_hooks);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE M7 Skeletal Animation, IK & Active Ragdoll (sage_anim, pure C99).
  *

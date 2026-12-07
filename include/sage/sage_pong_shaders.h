@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * Shared three-tier shader bundle for the SAGE reference scene:
  *   - Grade 3 · Brush: Vulkan 1.1/1.2 SPIR-V (kumo_pong_spv.h)

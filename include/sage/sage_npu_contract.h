@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE M13 RK3588 6 TOPS NPU Denoiser Contract (sage_npu_contract.h).
  *

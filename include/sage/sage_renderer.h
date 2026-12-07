@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Eshi-backed renderer boundary for SAGE scenes. */
 #ifndef SAGE_RENDERER_H
 #define SAGE_RENDERER_H

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE M11 Retained HUD, Menu & Debug Inspector Layer (sage_ui).
  *

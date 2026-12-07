@@ -1,11 +1,13 @@
 #version 450
 /*
- * SAGE M8.5 Unified SVGF Spatio-Temporal Denoiser (Vulkan Compute, Mali-G610).
+ * SAGE M8.5/M18 Unified SVGF Spatio-Temporal Denoiser (Vulkan Compute, Mali-G610).
  *
  * Tuned to Arm Mali-G610 Odin oTRM (Valhall v10):
  *   - 8x8 = 64-thread workgroups (4 Valhall warps, optimal 2D cache locality)
  *   - Pass mode 0/2: temporal reprojection using 2D motion vectors + disocclusion check
  *   - Pass mode 1  : 5x5 à-trous edge-avoiding wavelet filter (step sizes 1, 2, 4)
+ *     with M18 lobe_id_mask boundary stopping so glass/transmission & clearcoat
+ *     edges never smear across opaque diffuse borders.
  */
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -21,6 +23,7 @@ layout(std430, set = 0, binding = 3) readonly  buffer GbufNr    { vec4 gbuf_nr[]
 layout(std430, set = 0, binding = 4) readonly  buffer GbufAd    { vec4 gbuf_ad[]; };
 layout(std430, set = 0, binding = 5)           buffer PrevNdBuf { vec4 prev_nd[]; };
 layout(std430, set = 0, binding = 6) readonly  buffer MotionBuf { vec2 motion_xy[]; };
+layout(std430, set = 0, binding = 7) readonly  buffer LobeBuf   { uint lobe_ids[]; };
 
 float luma3(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -36,7 +39,6 @@ void main() {
 
     uint mode = PC.dims.w;
     if (mode == 0u || mode == 2u) {
-        /* Temporal accumulation pass */
         vec4 cur = src_col[idx];
         float depth = gbuf_ad[idx].w;
         vec3 nrm = gbuf_nr[idx].xyz;
@@ -60,7 +62,6 @@ void main() {
         return;
     }
 
-    /* À-trous edge-avoiding wavelet pass */
     float depth0 = gbuf_ad[idx].w;
     if (depth0 <= 0.0) {
         dst_col[idx] = src_col[idx];
@@ -69,8 +70,13 @@ void main() {
     vec3 n0 = gbuf_nr[idx].xyz;
     vec3 c0 = src_col[idx].rgb;
     float l0 = luma3(c0);
+    uint lobe0 = lobe_ids[idx];
     int step_sz = int(PC.dims.z);
     const float kW[3] = float[3](1.0, 2.0 / 3.0, 1.0 / 6.0);
+
+    /* Preserve sharp glass/transmission & clearcoat highlights on wide wavelet passes */
+    float luma_scale = (lobe0 == 4u || lobe0 == 3u) ? 0.35 : 1.0;
+    float phi_n = (lobe0 == 4u || lobe0 == 3u) ? (PC.weights.y * 2.0) : PC.weights.y;
 
     vec3 acc = vec3(0.0);
     float wsum = 0.0;
@@ -84,12 +90,14 @@ void main() {
             uint nidx = uint(ny) * w + uint(nx);
             float depth1 = gbuf_ad[nidx].w;
             if (depth1 <= 0.0) continue;
+            if (lobe_ids[nidx] != lobe0) continue;
+
             vec3 n1 = gbuf_nr[nidx].xyz;
             vec3 c1 = src_col[nidx].rgb;
-            float wn = pow(max(0.0, dot(n0, n1)), PC.weights.y);
+            float wn = pow(max(0.0, dot(n0, n1)), phi_n);
             float dz = abs(depth0 - depth1) / (max(depth0, 0.25) * 0.12);
             float wd = exp(-dz * PC.weights.z);
-            float wl = exp(-abs(l0 - luma3(c1)) / max(PC.weights.w * 0.35 + 0.08, 0.08));
+            float wl = exp(-abs(l0 - luma3(c1)) / max(PC.weights.w * 0.35 * luma_scale + 0.04, 0.04));
             float wt = kW[abs(dx)] * ky * wn * wd * wl;
             acc += c1 * wt;
             wsum += wt;

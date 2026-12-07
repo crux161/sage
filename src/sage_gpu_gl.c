@@ -28,6 +28,7 @@ typedef unsigned char GLubyte;
 enum {
     GL_FALSE = 0,
     GL_TRUE = 1,
+    GL_ONE = 1,
     GL_LINES = 0x0001,
     GL_TRIANGLES = 0x0004,
     GL_TRIANGLE_STRIP = 0x0005,
@@ -231,6 +232,18 @@ typedef struct GlPipeSlot {
     SageGpuVertexAttribute vertex_attrs[SAGE_GPU_MAX_VERTEX_ATTRIBUTES];
 } GlPipeSlot;
 
+#define GL_MAX_SWAPCHAINS 8u
+
+typedef struct GlSwapchainSlot {
+    int occupied;
+    uint32_t gen;
+    SageGpuHostHooks host;
+    int32_t width;
+    int32_t height;
+    int32_t vsync;
+    int used_this_frame;
+} GlSwapchainSlot;
+
 typedef struct GlBackend {
     SageGpuHostHooks host;
     SageGpuPresentMode present_mode;
@@ -240,9 +253,12 @@ typedef struct GlBackend {
     int has_compute;
     char device_name[128];
     char api_version[64];
+    SageGpuBudgetProfile budget_profile;
     uint64_t memory_budget_bytes;
+    uint64_t warning_budget_bytes;
     uint64_t memory_used_bytes;
     double last_gpu_time_ms;
+    GlSwapchainSlot swapchains[GL_MAX_SWAPCHAINS];
 
     GLuint vao;
     GLuint fbo;
@@ -403,6 +419,10 @@ static void gl_get_info(const void* impl, SageGpuInfo* out_info) {
     out_info->has_astc = gl->is_gles ? 1 : 0;
     out_info->has_fp16 = 1;
     out_info->last_gpu_time_ms = gl->last_gpu_time_ms;
+    out_info->budget_profile = gl->budget_profile;
+    out_info->warning_budget_bytes = gl->warning_budget_bytes;
+    out_info->warning_budget_exceeded =
+        (gl->warning_budget_bytes > 0u && gl->memory_used_bytes > gl->warning_budget_bytes) ? 1 : 0;
 }
 
 static SageResult gl_wait_idle(void* impl) {
@@ -428,8 +448,9 @@ static SageResult gl_buffer_create(void* impl, const SageGpuBufferDesc* desc, Sa
     uint8_t* shadow = NULL;
 
     if (!desc || desc->size_bytes == 0u || !out_buf) return SAGE_ERR_ARGUMENT;
-    if (desc->size_bytes > gl->memory_budget_bytes ||
-        gl->memory_used_bytes > gl->memory_budget_bytes - desc->size_bytes) return SAGE_ERR_LIMIT;
+    if (gl->memory_budget_bytes != SAGE_GPU_MEMORY_BUDGET_UNLIMITED &&
+        (desc->size_bytes > gl->memory_budget_bytes ||
+         gl->memory_used_bytes > gl->memory_budget_bytes - desc->size_bytes)) return SAGE_ERR_LIMIT;
 
     for (i = 0u; i < GL_MAX_BUFFERS; ++i) {
         if (!gl->buffers[i].occupied) { slot = i; break; }
@@ -515,8 +536,9 @@ static SageResult gl_texture_create(void* impl, const SageGpuTextureDesc* desc, 
     bytes = sage_gpu_estimate_texture_bytes(desc->format, desc->width, desc->height,
                                             desc->mip_levels ? desc->mip_levels : 1u);
     if (bytes == 0u) return SAGE_ERR_ARGUMENT;
-    if (bytes > gl->memory_budget_bytes ||
-        gl->memory_used_bytes > gl->memory_budget_bytes - bytes) return SAGE_ERR_LIMIT;
+    if (gl->memory_budget_bytes != SAGE_GPU_MEMORY_BUDGET_UNLIMITED &&
+        (bytes > gl->memory_budget_bytes ||
+         gl->memory_used_bytes > gl->memory_budget_bytes - bytes)) return SAGE_ERR_LIMIT;
 
     for (i = 0u; i < GL_MAX_TEXTURES; ++i) {
         if (!gl->textures[i].occupied) { slot = i; break; }
@@ -596,6 +618,42 @@ static SageResult gl_texture_upload(void* impl, SageGpuTexture handle, const voi
     }
     if (t->mip_levels > 1u && gl->fpGenerateMipmap) {
         gl->fpGenerateMipmap(GL_TEXTURE_2D);
+    }
+    gl->fpBindTexture(GL_TEXTURE_2D, 0u);
+    return SAGE_OK;
+}
+
+static SageResult gl_texture_upload_mip(void* impl,
+                                        SageGpuTexture handle,
+                                        uint32_t mip_level,
+                                        const void* data,
+                                        size_t size) {
+    GlBackend* gl = (GlBackend*)impl;
+    GlTexSlot* t = gl_get_tex(gl, handle);
+    uint32_t mw, mh, m;
+    if (!t || !data || t->is_depth || mip_level >= t->mip_levels) return SAGE_ERR_ARGUMENT;
+    mw = t->width;
+    mh = t->height;
+    for (m = 0u; m < mip_level; ++m) {
+        mw = mw > 1u ? mw / 2u : 1u;
+        mh = mh > 1u ? mh / 2u : 1u;
+    }
+    gl->fpBindTexture(GL_TEXTURE_2D, t->id);
+    gl->fpPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    if (t->format == SAGE_GPU_FORMAT_RGBA16_FLOAT) {
+        if (size < (size_t)mw * (size_t)mh * 8u) {
+            gl->fpBindTexture(GL_TEXTURE_2D, 0u);
+            return SAGE_ERR_ARGUMENT;
+        }
+        gl->fpTexImage2D(GL_TEXTURE_2D, (GLint)mip_level, GL_RGBA16F, (GLsizei)mw, (GLsizei)mh,
+                         0, GL_RGBA, GL_HALF_FLOAT, data);
+    } else {
+        if (size < (size_t)mw * (size_t)mh * 4u) {
+            gl->fpBindTexture(GL_TEXTURE_2D, 0u);
+            return SAGE_ERR_ARGUMENT;
+        }
+        gl->fpTexImage2D(GL_TEXTURE_2D, (GLint)mip_level, GL_RGBA8, (GLsizei)mw, (GLsizei)mh,
+                         0, GL_RGBA, GL_UNSIGNED_BYTE, data);
     }
     gl->fpBindTexture(GL_TEXTURE_2D, 0u);
     return SAGE_OK;
@@ -891,6 +949,10 @@ static SageResult gl_frame_begin(void* impl) {
     gl->in_render_pass = 0;
     gl->cur_pass_uses_swapchain = 0;
     gl->bound_pipe = NULL;
+    {
+        uint32_t si;
+        for (si = 0u; si < GL_MAX_SWAPCHAINS; ++si) gl->swapchains[si].used_this_frame = 0;
+    }
     return SAGE_OK;
 }
 
@@ -906,10 +968,27 @@ static SageResult gl_cmd_begin_render_pass(void* impl, const SageGpuRenderPassBe
     if (!rp) return SAGE_ERR_ARGUMENT;
 
     if (info->use_swapchain) {
-        gl->fpBindFramebuffer(GL_FRAMEBUFFER, 0u);
-        w = gl->width;
-        h = gl->height;
-        gl->cur_pass_uses_swapchain = 1;
+        if (info->swapchain != SAGE_GPU_INVALID_HANDLE) {
+            uint32_t idx = gl_handle_idx(info->swapchain);
+            if (idx >= GL_MAX_SWAPCHAINS || !gl->swapchains[idx].occupied ||
+                gl->swapchains[idx].gen != gl_handle_gen(info->swapchain)) {
+                return SAGE_ERR_ARGUMENT;
+            }
+            if (gl->swapchains[idx].host.gl_make_current) {
+                if (gl->swapchains[idx].host.gl_make_current(gl->swapchains[idx].host.user_data) != SAGE_OK)
+                    return SAGE_ERR_RENDER;
+            }
+            gl->fpBindFramebuffer(GL_FRAMEBUFFER, 0u);
+            w = gl->swapchains[idx].width;
+            h = gl->swapchains[idx].height;
+            gl->swapchains[idx].used_this_frame = 1;
+        } else {
+            if (gl->host.gl_make_current) (void)gl->host.gl_make_current(gl->host.user_data);
+            gl->fpBindFramebuffer(GL_FRAMEBUFFER, 0u);
+            w = gl->width;
+            h = gl->height;
+            gl->cur_pass_uses_swapchain = 1;
+        }
     } else {
         GlTexSlot* ct = NULL;
         GlTexSlot* dt = NULL;
@@ -1034,7 +1113,10 @@ static SageResult gl_cmd_bind_pipeline(void* impl, SageGpuPipeline h) {
             GLboolean cm = p->color_write_disable ? GL_FALSE : GL_TRUE;
             gl->fpColorMask(cm, cm, cm, cm);
         }
-        if (p->blend_enable) {
+        if (p->blend_enable == 2) {
+            gl->fpEnable(GL_BLEND);
+            gl->fpBlendFunc(GL_ONE, GL_ONE);
+        } else if (p->blend_enable) {
             gl->fpEnable(GL_BLEND);
             gl->fpBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         } else {
@@ -1194,6 +1276,17 @@ static SageResult gl_frame_end(void* impl) {
     } else if (gl->fpFinish) {
         gl->fpFinish();
     }
+    {
+        uint32_t si;
+        for (si = 0u; si < GL_MAX_SWAPCHAINS; ++si) {
+            if (gl->swapchains[si].occupied && gl->swapchains[si].used_this_frame) {
+                if (gl->swapchains[si].host.gl_swap_buffers) {
+                    (void)gl->swapchains[si].host.gl_swap_buffers(gl->swapchains[si].host.user_data);
+                }
+                gl->swapchains[si].used_this_frame = 0;
+            }
+        }
+    }
     t1 = gl_now_ns();
     if (t1 >= t0) gl->last_gpu_time_ms = (double)(t1 - t0) / 1000000.0;
     gl->in_frame = 0;
@@ -1220,6 +1313,57 @@ static void gl_destroy(void* impl) {
     free(gl);
 }
 
+static SageResult gl_swapchain_create(void* impl, const SageGpuSwapchainDesc* desc, SageGpuSwapchain* out_sc) {
+    GlBackend* gl = (GlBackend*)impl;
+    uint32_t i;
+    if (!desc || !out_sc || desc->width <= 0 || desc->height <= 0) return SAGE_ERR_ARGUMENT;
+    for (i = 0u; i < GL_MAX_SWAPCHAINS; ++i) {
+        if (!gl->swapchains[i].occupied) {
+            gl->swapchains[i].occupied = 1;
+            gl->swapchains[i].gen++;
+            if (gl->swapchains[i].gen == 0u) gl->swapchains[i].gen = 1u;
+            gl->swapchains[i].host = desc->host;
+            gl->swapchains[i].width = desc->width;
+            gl->swapchains[i].height = desc->height;
+            gl->swapchains[i].vsync = desc->vsync ? 1 : 0;
+            gl->swapchains[i].used_this_frame = 0;
+            *out_sc = gl_make_handle(i, gl->swapchains[i].gen);
+            return SAGE_OK;
+        }
+    }
+    return SAGE_ERR_LIMIT;
+}
+
+static SageResult gl_swapchain_resize_handle(void* impl, SageGpuSwapchain sc, int32_t w, int32_t h, int32_t vsync) {
+    GlBackend* gl = (GlBackend*)impl;
+    uint32_t idx = gl_handle_idx(sc);
+    if (idx >= GL_MAX_SWAPCHAINS || !gl->swapchains[idx].occupied ||
+        gl->swapchains[idx].gen != gl_handle_gen(sc) || w <= 0 || h <= 0) return SAGE_ERR_ARGUMENT;
+    gl->swapchains[idx].width = w;
+    gl->swapchains[idx].height = h;
+    gl->swapchains[idx].vsync = vsync ? 1 : 0;
+    return SAGE_OK;
+}
+
+static void gl_swapchain_destroy_handle(void* impl, SageGpuSwapchain sc) {
+    GlBackend* gl = (GlBackend*)impl;
+    uint32_t idx = gl_handle_idx(sc);
+    if (idx < GL_MAX_SWAPCHAINS && gl->swapchains[idx].occupied &&
+        gl->swapchains[idx].gen == gl_handle_gen(sc)) {
+        gl->swapchains[idx].occupied = 0;
+    }
+}
+
+static SageResult gl_swapchain_get_size(const void* impl, SageGpuSwapchain sc, int32_t* out_w, int32_t* out_h) {
+    const GlBackend* gl = (const GlBackend*)impl;
+    uint32_t idx = gl_handle_idx(sc);
+    if (idx >= GL_MAX_SWAPCHAINS || !gl->swapchains[idx].occupied ||
+        gl->swapchains[idx].gen != gl_handle_gen(sc)) return SAGE_ERR_ARGUMENT;
+    if (out_w) *out_w = gl->swapchains[idx].width;
+    if (out_h) *out_h = gl->swapchains[idx].height;
+    return SAGE_OK;
+}
+
 static const SageGpuBackendOps kGlOps = {
     gl_destroy,
     gl_get_info,
@@ -1232,6 +1376,7 @@ static const SageGpuBackendOps kGlOps = {
     gl_texture_create,
     gl_texture_destroy,
     gl_texture_upload,
+    gl_texture_upload_mip,
     gl_texture_readback_rgba8,
     gl_sampler_create,
     gl_sampler_destroy,
@@ -1261,6 +1406,15 @@ static const SageGpuBackendOps kGlOps = {
     gl_cmd_memory_barrier,
     gl_frame_end,
     NULL,
+    NULL,
+    gl_swapchain_create,
+    gl_swapchain_resize_handle,
+    gl_swapchain_destroy_handle,
+    gl_swapchain_get_size,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
     NULL
 };
 
@@ -1287,6 +1441,8 @@ void* sage_gpu_gl_create(const SageGpuDeviceConfig* config, const SageGpuBackend
     gl->present_mode = config->present_mode;
     gl->width = config->surface_width > 0 ? config->surface_width : 960;
     gl->height = config->surface_height > 0 ? config->surface_height : 540;
+    gl->budget_profile = config->budget_profile;
+    gl->warning_budget_bytes = config->warning_budget_bytes;
     gl->memory_budget_bytes = config->memory_budget_bytes
                                   ? config->memory_budget_bytes
                                   : SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES;
