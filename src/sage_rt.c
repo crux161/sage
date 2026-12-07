@@ -781,7 +781,7 @@ static int intersect_aabb(const float ro[3], const float inv_d[3],
 static int intersect_prim(const SageRtPrimitive* p,
                           const float ro[3], const float rd[3],
                           float t_min, float t_max,
-                          float* out_t, float out_n[3]) {
+                          float* out_t, float out_n[3], int* out_front) {
     SageRtPrimType type;
     float met;
     rt_unpack_meta(p->emissive_meta[3], &type, &met);
@@ -800,6 +800,7 @@ static int intersect_prim(const SageRtPrimitive* p,
         out_n[0] = (ro[0] + rd[0] * t - p->v0[0]) / r;
         out_n[1] = (ro[1] + rd[1] * t - p->v0[1]) / r;
         out_n[2] = (ro[2] + rd[2] * t - p->v0[2]) / r;
+        *out_front = rt_dot3(out_n, rd) < 0.0f;
         return 1;
     } else if (type == SAGE_RT_PRIM_BOX) {
         float inv_d[3] = {
@@ -840,6 +841,7 @@ static int intersect_prim(const SageRtPrimitive* p,
         *out_t = hit_t;
         out_n[0] = out_n[1] = out_n[2] = 0.0f;
         out_n[hit_axis] = hit_sign;
+        *out_front = rt_dot3(out_n, rd) < 0.0f;
         return 1;
     } else {
         /* Moller-Trumbore triangle intersection. */
@@ -862,7 +864,10 @@ static int intersect_prim(const SageRtPrimitive* p,
         *out_t = t;
         rt_cross3(e1, e2, out_n);
         rt_norm3(out_n);
-        if (rt_dot3(out_n, rd) > 0.0f) {
+        /* Front = counter-clockwise (outward-wound) side; the returned normal stays
+         * face-forward for legacy shading of single-sided geometry. */
+        *out_front = rt_dot3(out_n, rd) < 0.0f;
+        if (!*out_front) {
             out_n[0] = -out_n[0]; out_n[1] = -out_n[1]; out_n[2] = -out_n[2];
         }
         return 1;
@@ -895,6 +900,7 @@ int32_t sage_rt_scene_trace_ray(const SageRtScene* scene,
     stack[sp++] = 0u;
     float best_t = t_max;
     float best_n[3] = { 0.0f, 1.0f, 0.0f };
+    int best_front = 1;
     uint32_t best_prim = UINT32_MAX;
 
     while (sp > 0) {
@@ -903,8 +909,10 @@ int32_t sage_rt_scene_trace_ray(const SageRtScene* scene,
             for (uint32_t i = 0u; i < n->count; ++i) {
                 uint32_t pidx = n->left_or_first + i;
                 float t = 0.0f, nrm[3];
-                if (intersect_prim(&scene->prims[pidx], origin, dir, t_min, best_t, &t, nrm)) {
+                int front = 1;
+                if (intersect_prim(&scene->prims[pidx], origin, dir, t_min, best_t, &t, nrm, &front)) {
                     best_t = t;
+                    best_front = front;
                     memcpy(best_n, nrm, sizeof(best_n));
                     best_prim = pidx;
                 }
@@ -948,7 +956,20 @@ int32_t sage_rt_scene_trace_ray(const SageRtScene* scene,
     memcpy(out_hit->emissive, pr->emissive_meta, sizeof(float) * 3u);
     out_hit->primitive_index = best_prim;
     out_hit->material_index = (uint32_t)(pr->v2[3] + 0.5f);
+    out_hit->front_face = best_front;
     return 1;
+}
+
+void sage_rt_hit_outward_normal(const SageRtHit* hit, const float dir[3], float out_n[3]) {
+    float s;
+    if (!hit || !dir || !out_n) return;
+    /* Face-forward first (spheres/boxes report outward, triangles face-forward), then
+     * flip back outward when the ray struck the inside. */
+    s = (rt_dot3(hit->normal, dir) > 0.0f) ? -1.0f : 1.0f;
+    if (!hit->front_face) s = -s;
+    out_n[0] = hit->normal[0] * s;
+    out_n[1] = hit->normal[1] * s;
+    out_n[2] = hit->normal[2] * s;
 }
 
 /* =========================================================================
@@ -1295,10 +1316,14 @@ static void rt_trace_refract_channel(const SageRtScene* scene,
         entry_pos[2] - entry_nrm[2] * 0.012f
     };
     float ior_stack[4] = { 1.0f, rt_maxf(ior_c, 1.0f), 1.0f, 1.0f };
+    /* Per-medium Beer-Lambert parameters, pushed/popped alongside ior_stack so that
+     * leaving a nested medium (liquid in glass) restores the enclosing absorption. */
+    float atten_col_stack[4][3] = { { 1.0f, 1.0f, 1.0f },
+                                    { atten_col[0], atten_col[1], atten_col[2] },
+                                    { 1.0f, 1.0f, 1.0f }, { 1.0f, 1.0f, 1.0f } };
+    float atten_dist_stack[4] = { 0.0f, atten_dist, 0.0f, 0.0f };
     int sp = 1;
     float throughput[3] = { 1.0f, 1.0f, 1.0f };
-    float cur_atten_col[3] = { atten_col[0], atten_col[1], atten_col[2] };
-    float cur_atten_dist = atten_dist;
 
     for (int step = 0; step < max_steps; ++step) {
         SageRtHit h;
@@ -1310,9 +1335,9 @@ static void rt_trace_refract_channel(const SageRtScene* scene,
         }
 
         /* Apply Beer-Lambert attenuation if traveling inside a medium (sp > 0) */
-        if (sp > 0 && cur_atten_dist > 1e-4f) {
+        if (sp > 0 && atten_dist_stack[sp] > 1e-4f) {
             float bl[3];
-            sage_bsdf_beer_lambert(cur_atten_col, cur_atten_dist, h.t, bl);
+            sage_bsdf_beer_lambert(atten_col_stack[sp], atten_dist_stack[sp], h.t, bl);
             for (int k = 0; k < 3; ++k) throughput[k] *= bl[k];
         }
 
@@ -1338,12 +1363,13 @@ static void rt_trace_refract_channel(const SageRtScene* scene,
         }
 
         /* Determine entering vs exiting medium via outward geometric normal */
-        float dot_nd = rt_dot3(h.normal, cur_dir);
-        int exiting = (dot_nd > 0.0f && sp > 0);
+        float out_n[3];
+        sage_rt_hit_outward_normal(&h, cur_dir, out_n);
+        int exiting = (!h.front_face && sp > 0);
         float face_n[3] = {
-            exiting ? -h.normal[0] : h.normal[0],
-            exiting ? -h.normal[1] : h.normal[1],
-            exiting ? -h.normal[2] : h.normal[2]
+            exiting ? -out_n[0] : out_n[0],
+            exiting ? -out_n[1] : out_n[1],
+            exiting ? -out_n[2] : out_n[2]
         };
         float eta_i = ior_stack[sp];
         float eta_t = exiting ? ior_stack[sp - 1] : hit_ior;
@@ -1351,12 +1377,10 @@ static void rt_trace_refract_channel(const SageRtScene* scene,
         if (rt_refract_vec(cur_dir, face_n, eta_i / rt_maxf(eta_t, 1.0f), next_dir)) {
             if (exiting) {
                 if (sp > 0) sp--;
-            } else {
-                if (sp < 3) ior_stack[++sp] = hit_ior;
-                if (hm) {
-                    memcpy(cur_atten_col, hm->atten_col_dist, sizeof(float) * 3u);
-                    cur_atten_dist = hm->atten_col_dist[3];
-                }
+            } else if (sp < 3) {
+                ior_stack[++sp] = hit_ior;
+                memcpy(atten_col_stack[sp], hm->atten_col_dist, sizeof(float) * 3u);
+                atten_dist_stack[sp] = hm->atten_col_dist[3];
             }
             memcpy(cur_dir, next_dir, sizeof(float) * 3u);
             for (int k = 0; k < 3; ++k) cur_pos[k] = h.position[k] - face_n[k] * 0.012f;
@@ -1527,16 +1551,13 @@ static void rt_random_walk_bssrdf(const SageRtScene* scene,
                                   float out_rgb[3]) {
     out_rgb[0] = out_rgb[1] = out_rgb[2] = 0.0f;
     float sigma_t[3], alpha_s[3];
-    float avg_st = 0.0f;
     for (int k = 0; k < 3; ++k) {
         float mfp = rt_maxf(mat->subsurface_radius_m[k] * mat->subsurface_scale_m, 0.002f);
         sigma_t[k] = 1.0f / mfp;
         float A = rt_clampf(mat->subsurface_color[k], 0.01f, 0.99f);
         /* Burley single-scatter albedo mapping from surface diffuse albedo A */
         alpha_s[k] = rt_clampf(1.0f - expf(-5.09406f * A + 2.61188f * A * A - 4.31805f * A * A * A), 0.05f, 0.995f);
-        avg_st += sigma_t[k];
     }
-    avg_st *= (1.0f / 3.0f);
 
     /* Sample initial inward cosine-weighted direction inside closed mesh */
     float neg_n[3] = { -entry_nrm[0], -entry_nrm[1], -entry_nrm[2] };
@@ -1559,8 +1580,14 @@ static void rt_random_walk_bssrdf(const SageRtScene* scene,
     float L[3] = { p->sun_dir[0], p->sun_dir[1], p->sun_dir[2] };
     rt_norm3(L);
 
-    for (int step = 0; step < 16; ++step) {
-        float t_free = sage_volume_sample_distance(avg_st, rt_clampf(rt_rng_next(rng), 1e-4f, 0.9999f));
+    /* Generous cap: Russian roulette ends walks; the cap only guards pathological media. */
+    for (int step = 0; step < 64; ++step) {
+        /* Spectral MIS: sample the free-flight distance with one channel's extinction,
+         * then weight every channel by its transmittance over the 3-channel mixture pdf
+         * (balance heuristic). Weights stay <= 3, so no clamping bias is needed. */
+        uint32_t ch = (uint32_t)(rt_rng_next(rng) * 3.0f);
+        if (ch > 2u) ch = 2u;
+        float t_free = sage_volume_sample_distance(sigma_t[ch], rt_clampf(rt_rng_next(rng), 1e-4f, 0.9999f));
         SageRtHit h;
         if (sage_rt_scene_trace_ray(scene, pos, dir, 0.002f, t_free, &h)) {
             /* Exited volume at boundary h.position! Apply exact per-channel transmittance. */
@@ -1573,18 +1600,26 @@ static void rt_random_walk_bssrdf(const SageRtScene* scene,
                 SageRtHit sh;
                 if (sage_rt_scene_trace_ray(scene, so, L, 0.006f, 100.0f, &sh)) vis = 0.0f;
             }
+            float tr_exit[3], mix_exit = 0.0f;
             for (int k = 0; k < 3; ++k) {
-                float tr_k = expf(-(sigma_t[k] - avg_st) * h.t);
+                tr_exit[k] = expf(-sigma_t[k] * h.t);
+                mix_exit += tr_exit[k] * (1.0f / 3.0f);
+            }
+            for (int k = 0; k < 3; ++k) {
                 float exit_lit = p->sun_color[k] * ndl * vis + 0.22f * p->sky_horizon[k] + 0.10f * p->sky_zenith[k];
-                out_rgb[k] = rt_clampf(thr[k] * tr_k, 0.0f, 4.0f) * exit_lit;
+                out_rgb[k] = thr[k] * (tr_exit[k] / rt_maxf(mix_exit, 1e-20f)) * exit_lit;
             }
             return;
         }
         /* Internal Henyey-Greenstein volume scatter event */
+        float pdf_scatter[3], mix_scatter = 0.0f;
         for (int k = 0; k < 3; ++k) {
             pos[k] += dir[k] * t_free;
-            float tr_k = expf(-(sigma_t[k] - avg_st) * t_free);
-            thr[k] = rt_clampf(thr[k] * alpha_s[k] * tr_k * (sigma_t[k] / rt_maxf(avg_st, 1e-4f)), 0.0f, 4.0f);
+            pdf_scatter[k] = sigma_t[k] * expf(-sigma_t[k] * t_free);
+            mix_scatter += pdf_scatter[k] * (1.0f / 3.0f);
+        }
+        for (int k = 0; k < 3; ++k) {
+            thr[k] *= alpha_s[k] * pdf_scatter[k] / rt_maxf(mix_scatter, 1e-20f);
         }
         float next_d[3];
         (void)sage_phase_hg_sample(dir, mat->subsurface_anisotropy, rt_rng_next(rng), rt_rng_next(rng), next_d);
@@ -1592,7 +1627,7 @@ static void rt_random_walk_bssrdf(const SageRtScene* scene,
         rt_norm3(dir);
 
         if (step >= 4) {
-            float surv = rt_clampf(rt_maxf(thr[0], rt_maxf(thr[1], thr[2])), 0.05f, 0.92f);
+            float surv = rt_clampf(rt_maxf(thr[0], rt_maxf(thr[1], thr[2])), 0.05f, 0.98f);
             if (rt_rng_next(rng) > surv) break;
             for (int k = 0; k < 3; ++k) thr[k] /= surv;
         }
@@ -1625,10 +1660,9 @@ static void rt_pathtrace_pixel_cpu(const SageRtScene* scene,
         float ro[3] = { cam_pos[0], cam_pos[1], cam_pos[2] };
         float rd[3] = { primary_rd[0], primary_rd[1], primary_rd[2] };
         float thr[3] = { 1.0f, 1.0f, 1.0f };
-        float ior_stack[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        float atten_col_stack[4][3] = { { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1 } };
+        float atten_dist_stack[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         int ior_sp = 0;
-        float cur_atten_col[3] = { 1.0f, 1.0f, 1.0f };
-        float cur_atten_dist = 0.0f;
         int first_lobe = 0; /* 0=diff, 1=spec, 2=trans */
 
         /* Hero wavelength for Cauchy spectral dispersion on dispersive dielectrics */
@@ -1651,9 +1685,9 @@ static void rt_pathtrace_pixel_cpu(const SageRtScene* scene,
                 break;
             }
 
-            if (ior_sp > 0 && cur_atten_dist > 1e-4f) {
+            if (ior_sp > 0 && atten_dist_stack[ior_sp] > 1e-4f) {
                 float bl[3];
-                sage_bsdf_beer_lambert(cur_atten_col, cur_atten_dist, h.t, bl);
+                sage_bsdf_beer_lambert(atten_col_stack[ior_sp], atten_dist_stack[ior_sp], h.t, bl);
                 for (int k = 0; k < 3; ++k) thr[k] *= bl[k];
             }
 
@@ -1693,9 +1727,9 @@ static void rt_pathtrace_pixel_cpu(const SageRtScene* scene,
                 acc_d[k] += em;
             }
 
-            float dot_nd = rt_dot3(h.normal, rd);
-            int exiting = (dot_nd > 0.0f);
-            float n_geom[3] = { h.normal[0], h.normal[1], h.normal[2] };
+            float n_geom[3];
+            sage_rt_hit_outward_normal(&h, rd, n_geom);
+            int exiting = !h.front_face;
             float n_face[3] = {
                 exiting ? -n_geom[0] : n_geom[0],
                 exiting ? -n_geom[1] : n_geom[1],
@@ -1709,7 +1743,8 @@ static void rt_pathtrace_pixel_cpu(const SageRtScene* scene,
             sage_bsdf_frame_to_local(&frm, wo_w, wo_l);
             sage_bsdf_frame_to_local(&frm, L, wi_sun_l);
 
-            /* Next-Event Estimation (NEE) toward directional sun with MIS power heuristic */
+            /* Next-Event Estimation toward the directional sun. It is a delta light that
+             * BSDF sampling can never hit, so NEE carries the full contribution (MIS weight 1). */
             float ndl = rt_dot3(n_face, L);
             if (!exiting && ndl > 0.001f) {
                 float so[3] = { h.position[0] + n_face[0] * 0.01f, h.position[1] + n_face[1] * 0.01f, h.position[2] + n_face[2] * 0.01f };
@@ -1719,10 +1754,8 @@ static void rt_pathtrace_pixel_cpu(const SageRtScene* scene,
                 if (vis > 0.0f) {
                     float f_bsdf[3];
                     sage_bsdf_eval(&mat, wo_l, wi_sun_l, SAGE_BSDF_TRANSPORT_RADIANCE, f_bsdf);
-                    float pdf_bsdf = sage_bsdf_pdf(&mat, wo_l, wi_sun_l);
-                    float mis_w = sage_mis_power_heuristic(1.0f, pdf_bsdf * 0.25f);
                     for (int k = 0; k < 3; ++k) {
-                        float contrib = thr[k] * f_bsdf[k] * p->sun_color[k] * ndl * vis * mis_w * (float)M_PI;
+                        float contrib = thr[k] * f_bsdf[k] * p->sun_color[k] * ndl * vis * (float)M_PI;
                         acc_tot[k] += contrib;
                         if (bounce == 0) {
                             if (mat.metallic > 0.5f || mat.coat_weight > 0.2f) acc_s[k] += contrib;
@@ -1779,9 +1812,11 @@ static void rt_pathtrace_pixel_cpu(const SageRtScene* scene,
 
             if (bs.flags & SAGE_BSDF_SAMPLE_TRANSMISSION) {
                 if (!exiting) {
-                    if (ior_sp < 3) ior_stack[++ior_sp] = mat.ior;
-                    memcpy(cur_atten_col, mat.attenuation_color, sizeof(float) * 3u);
-                    cur_atten_dist = mat.attenuation_distance_m;
+                    if (ior_sp < 3) {
+                        ++ior_sp;
+                        memcpy(atten_col_stack[ior_sp], mat.attenuation_color, sizeof(float) * 3u);
+                        atten_dist_stack[ior_sp] = mat.attenuation_distance_m;
+                    }
                 } else {
                     if (ior_sp > 0) ior_sp--;
                 }

@@ -271,20 +271,25 @@ vec3 trace_refract_hw(vec3 entry_pos, vec3 entry_rd, vec3 entry_nrm,
     float ior_stack[4] = float[4](1.0, max(ior_c, 1.0), 1.0, 1.0);
     int sp = 1;
     vec3 throughput = vec3(1.0);
-    vec3 cur_atten_col = atten_col;
-    float cur_atten_dist = atten_dist;
+    /* Beer-Lambert parameters per medium, pushed/popped with ior_stack (nested dielectrics). */
+    vec3 atten_col_stack[4];
+    float atten_dist_stack[4];
+    atten_col_stack[0] = vec3(1.0); atten_col_stack[1] = atten_col;
+    atten_col_stack[2] = vec3(1.0); atten_col_stack[3] = vec3(1.0);
+    atten_dist_stack[0] = 0.0; atten_dist_stack[1] = atten_dist;
+    atten_dist_stack[2] = 0.0; atten_dist_stack[3] = 0.0;
 
     for (int step = 0; step < max_steps; ++step) {
         float ht; uint htri;
         if (!trace_hw(cur_pos, cur_dir, 0.006, 160.0, ht, htri)) return eval_sky(cur_dir) * throughput;
-        if (sp > 0 && cur_atten_dist > 1e-4) throughput *= beer_lambert(cur_atten_col, cur_atten_dist, ht);
+        if (sp > 0 && atten_dist_stack[sp] > 1e-4) throughput *= beer_lambert(atten_col_stack[sp], atten_dist_stack[sp], ht);
         TriMeta hm_t = meta[htri];
         vec3 hpos = cur_pos + cur_dir * ht;
         vec3 hnrm = smooth_hit_normal(hm_t, hpos);
         uint hmi = uint(hm_t.normal_mat.w + 0.5);
         bool is_trans = false;
         float hit_ior = 1.0;
-        vec3 nac = cur_atten_col; float nad = cur_atten_dist;
+        vec3 nac = vec3(1.0); float nad = 0.0;
         if (hmi > 0u && hmi <= P.mat_meta.x && materials[hmi - 1u].sheen_trans.z > 0.1) {
             is_trans = true;
             hit_ior = max(materials[hmi - 1u].spec_tint_ior.w, 1.0);
@@ -303,7 +308,7 @@ vec3 trace_refract_hw(vec3 entry_pos, vec3 entry_rd, vec3 entry_nrm,
         vec3 next_dir = refract(cur_dir, face_n, ior_stack[sp] / max(eta_t, 1.0));
         if (dot(next_dir, next_dir) > 1e-6) {
             if (exiting) { if (sp > 0) sp--; }
-            else { if (sp < 3) ior_stack[++sp] = hit_ior; cur_atten_col = nac; cur_atten_dist = nad; }
+            else if (sp < 3) { ++sp; ior_stack[sp] = hit_ior; atten_col_stack[sp] = nac; atten_dist_stack[sp] = nad; }
             cur_dir = normalize(next_dir);
             cur_pos = hpos - face_n * 0.012;
         } else {

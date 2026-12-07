@@ -140,15 +140,13 @@ static void cuda_random_walk_bssrdf(const SageRtScene* scene,
                                     uint32_t* rng,
                                     float out_rgb[3]) {
     out_rgb[0] = out_rgb[1] = out_rgb[2] = 0.0f;
-    float sigma_t[3], alpha_s[3], avg_st = 0.0f;
+    float sigma_t[3], alpha_s[3];
     for (int k = 0; k < 3; ++k) {
         float mfp = fmaxf(mat->subsurface_radius_m[k] * mat->subsurface_scale_m, 0.002f);
         sigma_t[k] = 1.0f / mfp;
         float A = c_clampf(mat->subsurface_color[k], 0.01f, 0.99f);
         alpha_s[k] = c_clampf(1.0f - expf(-5.09406f * A + 2.61188f * A * A - 4.31805f * A * A * A), 0.05f, 0.995f);
-        avg_st += sigma_t[k];
     }
-    avg_st *= (1.0f / 3.0f);
 
     float neg_n[3] = { -entry_nrm[0], -entry_nrm[1], -entry_nrm[2] };
     float dir[3];
@@ -162,8 +160,14 @@ static void cuda_random_walk_bssrdf(const SageRtScene* scene,
     float L[3] = { p->sun_dir[0], p->sun_dir[1], p->sun_dir[2] };
     c_norm3(L);
 
-    for (int step = 0; step < 16; ++step) {
-        float t_free = sage_volume_sample_distance(avg_st, c_clampf(c_rng(rng), 1e-4f, 0.9999f));
+    /* Generous cap: Russian roulette ends walks; the cap only guards pathological media. */
+    for (int step = 0; step < 64; ++step) {
+        /* Spectral MIS: sample the free-flight distance with one channel's extinction,
+         * then weight every channel by its transmittance over the 3-channel mixture pdf
+         * (balance heuristic). Weights stay <= 3, so no clamping bias is needed. */
+        uint32_t ch = (uint32_t)(c_rng(rng) * 3.0f);
+        if (ch > 2u) ch = 2u;
+        float t_free = sage_volume_sample_distance(sigma_t[ch], c_clampf(c_rng(rng), 1e-4f, 0.9999f));
         SageRtHit h;
         if (sage_rt_scene_trace_ray(scene, pos, dir, 0.002f, t_free, &h)) {
             float ex_n[3] = { h.normal[0], h.normal[1], h.normal[2] };
@@ -175,24 +179,32 @@ static void cuda_random_walk_bssrdf(const SageRtScene* scene,
                 SageRtHit sh;
                 if (sage_rt_scene_trace_ray(scene, so, L, 0.005f, 120.0f, &sh)) vis = 0.0f;
             }
+            float tr_exit[3], mix_exit = 0.0f;
             for (int k = 0; k < 3; ++k) {
-                float tr_k = expf(-(sigma_t[k] - avg_st) * h.t);
+                tr_exit[k] = expf(-sigma_t[k] * h.t);
+                mix_exit += tr_exit[k] * (1.0f / 3.0f);
+            }
+            for (int k = 0; k < 3; ++k) {
                 float lit = p->sun_color[k] * ndl * vis + 0.22f * p->sky_horizon[k] + 0.10f * p->sky_zenith[k];
-                out_rgb[k] = c_clampf(thr[k] * tr_k, 0.0f, 4.0f) * lit;
+                out_rgb[k] = thr[k] * (tr_exit[k] / fmaxf(mix_exit, 1e-20f)) * lit;
             }
             return;
         }
+        float pdf_scatter[3], mix_scatter = 0.0f;
         for (int k = 0; k < 3; ++k) {
             pos[k] += dir[k] * t_free;
-            float tr_k = expf(-(sigma_t[k] - avg_st) * t_free);
-            thr[k] = c_clampf(thr[k] * alpha_s[k] * tr_k * (sigma_t[k] / fmaxf(avg_st, 1e-4f)), 0.0f, 4.0f);
+            pdf_scatter[k] = sigma_t[k] * expf(-sigma_t[k] * t_free);
+            mix_scatter += pdf_scatter[k] * (1.0f / 3.0f);
+        }
+        for (int k = 0; k < 3; ++k) {
+            thr[k] *= alpha_s[k] * pdf_scatter[k] / fmaxf(mix_scatter, 1e-20f);
         }
         float nd[3];
         (void)sage_phase_hg_sample(dir, mat->subsurface_anisotropy, c_rng(rng), c_rng(rng), nd);
         memcpy(dir, nd, sizeof(float) * 3u);
         c_norm3(dir);
         if (step >= 4) {
-            float surv = c_clampf(fmaxf(thr[0], fmaxf(thr[1], thr[2])), 0.05f, 0.92f);
+            float surv = c_clampf(fmaxf(thr[0], fmaxf(thr[1], thr[2])), 0.05f, 0.98f);
             if (c_rng(rng) > surv) break;
             for (int k = 0; k < 3; ++k) thr[k] /= surv;
         }
@@ -228,10 +240,9 @@ static void cuda_pathtrace_mat_pixel(const SageRtScene* scene,
         float ro[3] = { cam_pos[0], cam_pos[1], cam_pos[2] };
         float rd[3] = { crd[0], crd[1], crd[2] };
         float thr[3] = { 1.0f, 1.0f, 1.0f };
-        float ior_stack[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        float atten_col_stack[4][3] = { { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1 } };
+        float atten_dist_stack[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         int ior_sp = 0;
-        float cur_atten_col[3] = { 1.0f, 1.0f, 1.0f };
-        float cur_atten_dist = 0.0f;
         int first_lobe = 0;
 
         /* Stratified hero wavelength selection across RGB Fraunhofer bands */
@@ -253,9 +264,9 @@ static void cuda_pathtrace_mat_pixel(const SageRtScene* scene,
                 break;
             }
 
-            if (ior_sp > 0 && cur_atten_dist > 1e-4f) {
+            if (ior_sp > 0 && atten_dist_stack[ior_sp] > 1e-4f) {
                 float bl[3];
-                sage_bsdf_beer_lambert(cur_atten_col, cur_atten_dist, h.t, bl);
+                sage_bsdf_beer_lambert(atten_col_stack[ior_sp], atten_dist_stack[ior_sp], h.t, bl);
                 for (int k = 0; k < 3; ++k) thr[k] *= bl[k];
             }
 
@@ -287,21 +298,23 @@ static void cuda_pathtrace_mat_pixel(const SageRtScene* scene,
                 acc_d[k] += em;
             }
 
-            float dot_nd = c_dot3(h.normal, rd);
-            int exiting = (dot_nd > 0.0f);
+            float n_geom[3];
+            sage_rt_hit_outward_normal(&h, rd, n_geom);
+            int exiting = !h.front_face;
             float n_face[3] = {
-                exiting ? -h.normal[0] : h.normal[0],
-                exiting ? -h.normal[1] : h.normal[1],
-                exiting ? -h.normal[2] : h.normal[2]
+                exiting ? -n_geom[0] : n_geom[0],
+                exiting ? -n_geom[1] : n_geom[1],
+                exiting ? -n_geom[2] : n_geom[2]
             };
             SageBsdfFrame frm;
-            sage_bsdf_frame_from_nt(h.normal, NULL, mat.anisotropy_rotation, &frm);
+            sage_bsdf_frame_from_nt(n_geom, NULL, mat.anisotropy_rotation, &frm);
             float wo_w[3] = { -rd[0], -rd[1], -rd[2] };
             float wo_l[3], wi_sun_l[3];
             sage_bsdf_frame_to_local(&frm, wo_w, wo_l);
             sage_bsdf_frame_to_local(&frm, L, wi_sun_l);
 
-            /* NEE toward sun with MIS power heuristic */
+            /* NEE toward the sun. It is a delta light that BSDF sampling can never hit,
+             * so NEE carries the full direct contribution (MIS weight 1). */
             float ndl = c_dot3(n_face, L);
             if (!exiting && ndl > 0.001f) {
                 float so[3] = { h.position[0] + n_face[0]*0.01f, h.position[1] + n_face[1]*0.01f, h.position[2] + n_face[2]*0.01f };
@@ -309,10 +322,8 @@ static void cuda_pathtrace_mat_pixel(const SageRtScene* scene,
                 if (!sage_rt_scene_trace_ray(scene, so, L, 0.005f, 250.0f, &sh)) {
                     float f_bsdf[3];
                     sage_bsdf_eval(&mat, wo_l, wi_sun_l, SAGE_BSDF_TRANSPORT_RADIANCE, f_bsdf);
-                    float pdf_bsdf = sage_bsdf_pdf(&mat, wo_l, wi_sun_l);
-                    float mis_w = sage_mis_power_heuristic(1.0f, pdf_bsdf * 0.25f);
                     for (int k = 0; k < 3; ++k) {
-                        float c = thr[k] * f_bsdf[k] * p->sun_color[k] * ndl * mis_w * (float)M_PI;
+                        float c = thr[k] * f_bsdf[k] * p->sun_color[k] * ndl * (float)M_PI;
                         acc[k] += c;
                         if (bounce == 0) {
                             if (mat.metallic > 0.5f || mat.coat_weight > 0.2f) acc_s[k] += c;
@@ -366,9 +377,11 @@ static void cuda_pathtrace_mat_pixel(const SageRtScene* scene,
             }
             if (bs.flags & SAGE_BSDF_SAMPLE_TRANSMISSION) {
                 if (!exiting) {
-                    if (ior_sp < 3) ior_stack[++ior_sp] = mat.ior;
-                    memcpy(cur_atten_col, mat.attenuation_color, sizeof(float) * 3u);
-                    cur_atten_dist = mat.attenuation_distance_m;
+                    if (ior_sp < 3) {
+                        ++ior_sp;
+                        memcpy(atten_col_stack[ior_sp], mat.attenuation_color, sizeof(float) * 3u);
+                        atten_dist_stack[ior_sp] = mat.attenuation_distance_m;
+                    }
                 } else {
                     if (ior_sp > 0) ior_sp--;
                 }

@@ -66,9 +66,9 @@ All M14–M19 work inherits SAGE's core engineering rules:
 | --- | --- | --- | --- |
 | **M14** | Unified Material Registry & CPU BSDF Math Core | `sage_material` (`include/sage/sage_material.h`, `src/sage_material.c`), `sage_material_test` | **Complete** |
 | **M15** | Offline `SAGEMTL1` Packing, glTF 2.0 `KHR_materials_*` & Precomputed LUTs | `sage_asset`, `sage_pack`, `sage_bistro_bake`, `SAGETEX1` BRDF/sheen LUTs | **Complete** |
-| **M16** | Real-Time Raster BRDF & BTDF Pass in `sage_render3d` | `sage_gpu`, `sage_render3d`, Vulkan/GL/ESSL shaders + Ink fallback | Planned |
-| **M17** | BSSRDF Subsurface Scattering (SSSS + Backlit Thin) & Material Showcase | `sage_render3d`, `examples/material_demo.cpp` | Planned |
-| **M18** | Multi-Lobe BSDF / BTDF / Random-Walk BSSRDF in `sage_rt` & `sage_rt_hw` | `sage_rt`, `sage_rt_vk_hw`, `sage_rt_metal`, `sage_rt_cuda`, `sage_denoise` | Planned |
+| **M16** | Real-Time Raster BRDF & BTDF Pass in `sage_render3d` | `sage_gpu`, `sage_render3d`, Vulkan/GL/ESSL shaders + Ink fallback | **Complete** |
+| **M17** | BSSRDF Subsurface Scattering (SSSS + Backlit Thin) & Material Showcase | `sage_render3d`, `examples/material_demo.cpp` | **Complete** |
+| **M18** | Multi-Lobe BSDF / BTDF / Random-Walk BSSRDF in `sage_rt` & `sage_rt_hw` | `sage_rt`, `sage_rt_vk_hw`, `sage_rt_metal`, `sage_rt_cuda`, `sage_denoise` | **Complete** |
 | **M19** | Unified Render-Mesh Collision Exploration (Static, Dynamic Decomposition & Direct Mesh/SDF Research) | `sage_phys` (Jolt + Bullet3), `sage_pack` (`SAGEPHY1` v2), `examples/mesh_phys_demo.cpp` | Planned (Stretch R&D) |
 | **M20** | Three-Tier Fluid & Volumetric Simulation (`sage_fluid`: SPlisHSPlasH / PBF, NvFlow & ZibraVDB / VDB) | `sage_fluid`, `sage_vfx`, `sage_seq`, `sage_render3d` | Planned |
 
@@ -303,39 +303,75 @@ tier switching; **27/27 CTests** + `sage_boundary_check` + `sage_sdk_smoke_test`
 
 ---
 
-### M18 — Full-Spectrum BSDF / BTDF / Random-Walk BSSRDF in `sage_rt` & `sage_rt_hw`
+### M18 — Full-Spectrum BSDF / BTDF / Random-Walk BSSRDF in `sage_rt` & `sage_rt_hw` *(Complete)*
 
-- **Shared `SageMaterialGpu` SSBO Table across all RT tiers:**
-  - Replace inline scalar material attributes in `SageRtPrimitive` /
-    `SageRtHwTriMeta` with a `uint32_t material_index` referencing the exact
-    same 256-byte `SageMaterialGpu` array uploaded by `sage_material`.
-- **Path Integration & Sampling Upgrades:**
-  - **Tier 0 · CPU Reference (`src/sage_rt.c`):** multi-bounce path tracer using
-    `sage_bsdf_sample` / `sage_bsdf_eval` / `sage_bsdf_pdf`, Next-Event
-    Estimation (NEE) with MIS power heuristic (`sage_mis_power_heuristic`),
-    Russian roulette, medium IOR stack for nested dielectrics (e.g., liquid
-    inside a glass cup!), and **volumetric random-walk BSSRDF** inside closed
-    meshes using `sage_phase_hg_sample` + exponential free-flight steps (with
-    Burley surface-probe BSSRDF option for thin/open shells).
-  - **Tier 1 · Vulkan Compute SW-RT (`shaders/sage_rt_trace.comp`):** Mali-G610
-    8×8 Valhall workgroups evaluating the lobe-masked BSDF + reflection/refraction
-    secondary rays + Burley wrap/probe SSS.
-  - **Tier 2 · `VK_KHR_ray_query` (`shaders/sage_rt_rayquery.comp`):** Immortalis-G720
-    & desktop Vulkan inline hardware RT with multi-bounce glass/coat/SSS.
-  - **Tier 3 · Apple Silicon Metal 3 HW RT (`shaders/sage_rt_metal.metal`):**
-    native `MTLAccelerationStructure` inline tracing of full BSDF/BTDF/BSSRDF.
-  - **Tier 4 · NVIDIA CUDA / OptiX (`shaders/sage_rt_cuda.cu`, `src/sage_rt_cuda.c`):**
-    high-SPP unbiased ground truth including hero-wavelength Cauchy spectral
-    dispersion for prisms and diamond fire.
-- **Denoising (`sage_denoise` + RK3588 NPU):**
-  - Separate diffuse, specular, and transmission demodulation guides so SVGF
-    doesn't smear sharp reflections/refractions across glass borders or
-    clearcoat edges.
+- [x] **Shared `SageMaterialGpu` table across all RT tiers:**
+  - `sage_rt_scene_set_material_lib()` + `sage_rt_scene_add_{sphere,box,triangle,mesh}_mat()`
+    intern each referenced `SageMaterialHandle` once and store a 1-based
+    `material_index` in `SageRtPrimitive::v2[3]` / `SageRtHwTriMeta::normal[3]`
+    (0 keeps the legacy inline albedo/roughness/metallic path bit-for-bit).
+  - The exact 256-byte records from `sage_material_pack_gpu()` are uploaded as
+    one SSBO/`MTLBuffer` (binding 8) on Vulkan Compute, `VK_KHR_ray_query` and
+    Metal 3; `sage_rt_scene_build()` re-syncs live `SageMaterialLib` edits.
+  - `SageRtHit::material_index` and `SageRtHit::front_face`, plus
+    `sage_rt_hit_outward_normal()` for medium tracking on closed triangle meshes.
+- [x] **Path integration & sampling per tier:**
+  - **Tier 0 · CPU Reference (`src/sage_rt.c`):** coherent 1-SPP lobe-masked
+    evaluator (anisotropic GGX + Kulla-Conty, F82, thin-film, clearcoat, Charlie
+    sheen, Fujii Oren-Nayar, Burley wrap + backlit thickness probe, multi-bounce
+    BTDF with nested IOR + per-medium Beer-Lambert stack, 3-channel Cauchy
+    dispersion) that the GPU tiers port 1:1; and a multi-SPP path tracer
+    (`samples_per_pixel > 1` or `enable_random_walk_sss = 1`) using
+    `sage_bsdf_sample/eval`, sun NEE, Russian roulette, hero-wavelength
+    dispersion and a **spectral-MIS volumetric random-walk BSSRDF**
+    (`sage_phase_hg_sample` + per-channel free flight, balance-heuristic channel
+    weights — no clamping bias) with the thin-walled translucency lobe for open shells.
+  - **Tier 1 · Vulkan Compute SW-RT (`shaders/sage_rt_trace.comp`):** same
+    coherent evaluator in Mali-G610 8×8 workgroups, front-face tracking for
+    triangle BVH hits.
+  - **Tier 2 · `VK_KHR_ray_query` (`shaders/sage_rt_rayquery.comp`):** same
+    evaluator over hardware BLAS/TLAS (packed SPIR-V 1.4; auto-probed, falls back
+    when the device lacks ray query).
+  - **Tier 3 · Metal 3 HW RT (`shaders/sage_rt_metal.metal`):** same evaluator via
+    `intersector<triangle_data, instancing>`; the plugin now embeds this file
+    verbatim at configure time (previously a hand-maintained duplicate string).
+  - **Tier 4 · CUDA/OptiX (`src/sage_rt_cuda.c`):** multi-SPP ground-truth path
+    tracer with hero-wavelength dispersion and the same random walk (host
+    implementation; `shaders/sage_rt_cuda.cu` carries the device parameter block).
+- [x] **Denoising (`sage_denoise` + RK3588 NPU):** `SageRtFrameBuffers` gains
+  separate diffuse / specular / transmission radiance guides and a per-pixel
+  `SageRtLobeId` mask; `SageDenoiserConfig::enable_separated_lobes` filters each
+  lobe independently so sharp reflections and refractions are not smeared across
+  glass or clearcoat borders (CPU SVGF, Vulkan SVGF lobe-aware edge stops, NPU INT8).
+- [x] **Correctness fixes found while verifying:**
+  - Triangle hits returned a face-forward normal, so the IOR / absorption stack
+    never detected leaving a closed triangle mesh (glass and SSS Suzannes were
+    shaded as perpetually entering). Fixed in Tier 0, Tier 1 and Tier 4 via
+    `front_face`; Tiers 2–3 already used the winding normal.
+  - Leaving a nested medium did not restore the enclosing medium's absorption;
+    all tiers now push/pop Beer-Lambert parameters with the IOR stack.
+  - Sun NEE used a power-heuristic weight against BSDF sampling, but the sun is a
+    delta light BSDF sampling can never hit — MIS weight is now 1 (no energy loss).
+  - The random walk sampled distances with the mean extinction and clamped
+    channel weights to 4, darkening the long-mean-free-path channel (wax rendered
+    greener than red); replaced by spectral MIS.
 
-**Exit criterion:** Quantitative `sage_rt_hw_compare_psnr()` passes ≥ 30 dB PSNR
-between Metal 3 / Vulkan Compute / CPU reference on a Cornell-style scene
-containing anisotropic gold, velvet, clearcoat red paint, refractive dispersive
-glass, and random-walk jade/wax Suzanne meshes.
+**Exit criterion:** Met — `sage_m18_test` renders a Cornell-style scene (anisotropic
+gold, velvet, clearcoat red paint, dispersive diamond glass, and closed 768-triangle
+jade & wax Suzanne-style busts) and verifies on **Apple M4 Pro**:
+**Metal 3 vs CPU reference 45.48 dB**, **Metal 3 vs Vulkan Compute 45.48 dB**, and
+**Vulkan Compute vs CPU reference at float-rounding parity** (99 dB cap, max
+|ΔHDR| = 5.1e-4), all ≥ 30 dB. It also checks the shared 256-byte material table,
+triangle-mesh glass = analytic glass box (99 dB; 26.9 dB with the old face-forward
+logic), dispersion confined to refractive pixels, random-walk jade/wax channel
+ordering (jade G>B>R, wax R>G>B), Tier 4 ↔ Tier 0 path-tracer convergence
+(+5.2 dB from 16→64 SPP), and lobe-separated SVGF variance reduction.
+**28/28 CTests** + `sage_boundary_check` + `sage_sdk_smoke_test` pass on macOS;
+the NIMBUS SDK (`aarch64-unknown-kumo`) cross-build of `sage_rt` and
+`sage_m18_test` compiles and links. *Not verified here:* Tier 2 `VK_KHR_ray_query`
+on real hardware (MoltenVK reports no ray query, so the tier is skipped), a live
+CUDA device, and the KUMO QEMU run (`nimbus-run` fails staging its read-only SDK
+`initrd.img` — an SDK runner issue).
 
 ---
 

@@ -440,6 +440,21 @@ if(APPLE AND NOT CMAKE_CROSSCOMPILING)
     enable_language(OBJCXX)
     add_library(sage_rt_metal STATIC src/sage_rt_metal.mm)
     target_include_directories(sage_rt_metal PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+    # Single source of truth: shaders/sage_rt_metal.metal (also packed as shaders/rt_metal.msl)
+    # is embedded verbatim into the plugin as a raw string, so the two can never drift.
+    set(SAGE_RT_METAL_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_rt_metal.metal")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SAGE_RT_METAL_SHADER}")
+    file(READ "${SAGE_RT_METAL_SHADER}" SAGE_RT_METAL_SOURCE)
+    string(FIND "${SAGE_RT_METAL_SOURCE}" ")MSL\"" _sage_msl_delim)
+    if(NOT _sage_msl_delim EQUAL -1)
+        message(FATAL_ERROR "sage_rt_metal.metal must not contain the raw-string delimiter )MSL\"")
+    endif()
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/sage_rt_metal_source.h.tmp"
+         "/* Generated from shaders/sage_rt_metal.metal by CMake. Do not edit. */\n"
+         "static const char* kEmbeddedMetalRtSource = R\"MSL(${SAGE_RT_METAL_SOURCE})MSL\";\n")
+    configure_file("${CMAKE_CURRENT_BINARY_DIR}/generated/sage_rt_metal_source.h.tmp"
+                   "${CMAKE_CURRENT_BINARY_DIR}/generated/sage_rt_metal_source.h" COPYONLY)
+    target_include_directories(sage_rt_metal PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_compile_options(sage_rt_metal PRIVATE -fobjc-arc -fno-exceptions -fno-rtti)
     target_link_libraries(sage_rt_metal PUBLIC sage_rt "-framework Metal" "-framework Foundation")
 else()
@@ -1217,6 +1232,19 @@ if(SAGE_BUILD_TESTS)
         add_test(NAME sage_rt_hw_test COMMAND sage_rt_hw_test)
     endif()
 
+    # M18: full-spectrum BSDF/BTDF/random-walk BSSRDF across RT tiers (Cornell exit scene).
+    add_executable(sage_m18_test tests/sage_m18_test.c)
+    target_compile_features(sage_m18_test PRIVATE c_std_99)
+    set_target_properties(sage_m18_test PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(sage_m18_test PRIVATE sage_rt_metal sage_rt sage_material sage_asset sage_gpu sage_jobs sage_ecs)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_m18_test sage_demo_pack)
+        add_test(NAME sage_m18_test
+                 COMMAND sage_m18_test "${CMAKE_CURRENT_BINARY_DIR}" "demo.sagepack")
+    else()
+        add_test(NAME sage_m18_test COMMAND sage_m18_test)
+    endif()
+
     add_executable(sage_material_test tests/sage_material_test.c)
     target_compile_features(sage_material_test PRIVATE c_std_99)
     set_target_properties(sage_material_test PROPERTIES C_EXTENSIONS OFF)
@@ -1416,6 +1444,9 @@ if(NOT CMAKE_CROSSCOMPILING)
     else()
         target_link_libraries(sage_pack_shared PRIVATE sage_pack_lib sage_sdk_shared)
     endif()
+    # -force_load $<TARGET_FILE:...> is a raw link flag, so CMake does not infer
+    # the build-order edge; without this, parallel builds race libsage_pack.a.
+    add_dependencies(sage_pack_shared sage_pack_lib)
 
     set(SAGE_SDK_ENGINE_DYLIB_REL "lib/${CMAKE_SHARED_LIBRARY_PREFIX}sage_sdk${CMAKE_SHARED_LIBRARY_SUFFIX}")
     set(SAGE_SDK_PACK_DYLIB_REL "lib/${CMAKE_SHARED_LIBRARY_PREFIX}sage_pack_shared${CMAKE_SHARED_LIBRARY_SUFFIX}")
