@@ -31,6 +31,7 @@
 #include "sage/sage_asset.h"
 #include "sage/sage_bistro_format.h"
 #include "sage/sage_build_info.h"
+#include "sage/sage_material.h"
 #include "sage/sage_phys.h"
 #include "sage/sage_platform.h"
 #include "sage/sage_platform_sdl3.h"
@@ -52,6 +53,7 @@ static const float kEyeHeightAboveCenter = 0.72f;
 struct BistroMeshRuntime {
     SageMesh3D mesh;
     SageMaterial3D mat;
+    SageMaterialHandle mat_handle;
     int32_t cast_shadow;
     int32_t is_glass;
     uint32_t tri_count;
@@ -87,6 +89,8 @@ struct BistroState {
 
     /* Loaded SAGEBST1 scene data */
     SageBistroHeader header;
+    SageMaterialLib* mat_lib;
+    uint32_t loaded_mtl1_count;
     SageTexture3D* textures;
     uint32_t texture_count;
     BistroMeshRuntime* meshes;
@@ -293,28 +297,58 @@ static SageResult load_bistro_scene(BistroState* st, SageApp* app, SageVfs* vfs)
     uint8_t* file_bytes = NULL;
     size_t file_size = 0u;
     if (sage_vfs_read_all(vfs, st->scene_file, NULL, &file_bytes, &file_size) != SAGE_OK ||
-        !file_bytes || file_size < sizeof(SageBistroHeader)) {
+        !file_bytes || file_size < SAGE_BISTRO_HEADER_V2_SIZE) {
         sage_free(NULL, file_bytes);
         std::fprintf(stderr, "ERROR: Failed to read '%s' from '%s'. Run sage_bistro_bake first.\n",
                      st->scene_file, st->pack_dir);
         return SAGE_ERR_NOT_FOUND;
     }
 
-    std::memcpy(&st->header, file_bytes, sizeof(SageBistroHeader));
+    std::memset(&st->header, 0, sizeof(st->header));
+    std::memcpy(&st->header, file_bytes,
+                file_size < sizeof(SageBistroHeader) ? file_size : sizeof(SageBistroHeader));
     if (std::memcmp(st->header.magic, SAGE_BISTRO_MAGIC, 8u) != 0 ||
-        st->header.version != SAGE_BISTRO_VERSION) {
+        (st->header.version != SAGE_BISTRO_VERSION_V2 && st->header.version != SAGE_BISTRO_VERSION)) {
         sage_free(NULL, file_bytes);
-        std::fprintf(stderr, "ERROR: '%s' is version %u (expected %u). Re-run sage_bistro_bake.\n",
-                     st->scene_file, st->header.version, SAGE_BISTRO_VERSION);
+        std::fprintf(stderr, "ERROR: '%s' is version %u (expected %u or %u). Re-run sage_bistro_bake.\n",
+                     st->scene_file, st->header.version, SAGE_BISTRO_VERSION_V2, SAGE_BISTRO_VERSION);
         return SAGE_ERR_ARGUMENT;
     }
 
-    size_t tex_table_off = sizeof(SageBistroHeader);
+    size_t tex_table_off = (st->header.version == SAGE_BISTRO_VERSION_V2)
+                               ? SAGE_BISTRO_HEADER_V2_SIZE
+                               : sizeof(SageBistroHeader);
     size_t mesh_table_off = tex_table_off + (size_t)st->header.texture_count * sizeof(SageBistroTextureEntry);
     size_t table_end = mesh_table_off + (size_t)st->header.mesh_count * sizeof(SageBistroMeshEntry);
     if (table_end > file_size) {
         sage_free(NULL, file_bytes);
         return SAGE_ERR_ARGUMENT;
+    }
+
+    /* M15: Load embedded SAGEMTL1 physically tagged material library when present (v3+) */
+    st->loaded_mtl1_count = 0u;
+    if (st->header.version >= SAGE_BISTRO_VERSION &&
+        st->header.mat_count > 0u &&
+        st->header.mat_compressed_size > 0u &&
+        st->header.mat_uncompressed_size > 0u &&
+        st->header.mat_data_offset + st->header.mat_compressed_size <= file_size) {
+        uint8_t* raw_mtl = static_cast<uint8_t*>(sage_alloc(NULL, st->header.mat_uncompressed_size));
+        if (raw_mtl) {
+            size_t got = sage_lz4_decompress(file_bytes + st->header.mat_data_offset,
+                                             st->header.mat_compressed_size,
+                                             raw_mtl,
+                                             st->header.mat_uncompressed_size);
+            if (got == st->header.mat_uncompressed_size) {
+                SageMaterialLibConfig mcfg = sage_material_lib_config_default();
+                mcfg.max_materials = st->header.mat_count + 64u;
+                mcfg.preload_presets = 1;
+                st->mat_lib = sage_material_lib_create(&mcfg, NULL);
+                if (st->mat_lib) {
+                    (void)sage_material_lib_load_blob(st->mat_lib, raw_mtl, got, &st->loaded_mtl1_count);
+                }
+            }
+            sage_free(NULL, raw_mtl);
+        }
     }
 
     /* Upload bundled HDR IBL + sky dome environment map (san_giuseppe_bridge_4k.hdr -> 512x256 RGBA16F) */
@@ -464,13 +498,25 @@ static SageResult load_bistro_scene(BistroState* st, SageApp* app, SageVfs* vfs)
             }
             BistroMeshRuntime& rt = st->meshes[i];
             rt.mesh = mh;
-            rt.mat = sage_r3d_material_default();
-            std::memcpy(rt.mat.base_color, me.base_color, sizeof(float) * 4u);
-            rt.mat.metallic = me.metallic;
-            rt.mat.roughness = me.roughness;
-            rt.mat.emissive = me.emissive;
-            rt.mat.ao = me.ao;
-            rt.mat.alpha_cutoff = me.alpha_cutoff;
+            rt.mat_handle = st->mat_lib ? sage_material_lib_find(st->mat_lib, me.name)
+                                        : SAGE_MATERIAL_INVALID_HANDLE;
+            const SageMaterialDesc* mdesc = (st->mat_lib && rt.mat_handle != SAGE_MATERIAL_INVALID_HANDLE)
+                                                ? sage_material_lib_get(st->mat_lib, rt.mat_handle)
+                                                : NULL;
+            if (mdesc) {
+                rt.mat = sage_r3d_material_from_desc(mdesc);
+            } else {
+                rt.mat = sage_r3d_material_default();
+                std::memcpy(rt.mat.base_color, me.base_color, sizeof(float) * 4u);
+                rt.mat.metallic = me.metallic;
+                rt.mat.roughness = me.roughness;
+                rt.mat.emissive = me.emissive;
+                rt.mat.ao = me.ao;
+                rt.mat.alpha_cutoff = me.alpha_cutoff;
+            }
+            rt.mat.albedo_tex = SAGE_R3D_INVALID_TEXTURE;
+            rt.mat.orm_tex = SAGE_R3D_INVALID_TEXTURE;
+            rt.mat.normal_tex = SAGE_R3D_INVALID_TEXTURE;
             if (me.albedo_tex_index >= 0 && (uint32_t)me.albedo_tex_index < st->texture_count) {
                 rt.mat.albedo_tex = st->textures[me.albedo_tex_index];
             }
@@ -481,7 +527,11 @@ static SageResult load_bistro_scene(BistroState* st, SageApp* app, SageVfs* vfs)
                 rt.mat.normal_tex = st->textures[me.normal_tex_index];
             }
             rt.cast_shadow = me.cast_shadow;
-            rt.is_glass = (is_clear_glass_mesh(me.name) && me.emissive < 0.05f && me.alpha_cutoff <= 0.01f) ? 1 : 0;
+            if (mdesc) {
+                rt.is_glass = (sage_material_classify_bucket(mdesc) == SAGE_MAT_BUCKET_TRANSMISSIVE) ? 1 : 0;
+            } else {
+                rt.is_glass = (is_clear_glass_mesh(me.name) && me.emissive < 0.05f && me.alpha_cutoff <= 0.01f) ? 1 : 0;
+            }
             if (rt.is_glass) {
                 /* Route glass/bottles to the back-to-front sorted translucent pass after opaque+sky */
                 rt.mat.base_color[3] = 0.36f;
@@ -1062,6 +1112,7 @@ extern "C" void bistro_shutdown(SageApp* app, void* ud) {
     sage_char_destroy(st->character);
     sage_vfx_destroy(st->vfx);
     sage_ui_destroy(st->ui);
+    sage_material_lib_destroy(st->mat_lib);
     sage_free(NULL, st->meshes);
     sage_free(NULL, st->textures);
     sage_r3d_destroy(st->r3d);

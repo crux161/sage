@@ -80,7 +80,8 @@ static int tess_ensure(TessBuilder* b, uint32_t add_v, uint32_t add_t) {
 static int tess_push_tri(TessBuilder* b,
                          const float p0[3], const float p1[3], const float p2[3],
                          const float* override_nrm,
-                         const SageRtPrimitive* src, uint32_t prim_idx, float metallic) {
+                         const float* sphere_geo_opt,
+                         const SageRtPrimitive* src, float metallic) {
     if (!tess_ensure(b, 3u, 1u)) return 0;
     uint32_t base = b->v_count;
     memcpy(b->verts[base + 0u].pos, p0, sizeof(float) * 3u); b->verts[base + 0u].pad = 0.0f;
@@ -104,16 +105,21 @@ static int tess_push_tri(TessBuilder* b,
     v3_norm(n);
 
     SageRtHwTriMeta* m = &b->meta[b->t_count++];
-    m->normal[0] = n[0]; m->normal[1] = n[1]; m->normal[2] = n[2]; m->normal[3] = (float)prim_idx;
+    m->normal[0] = n[0]; m->normal[1] = n[1]; m->normal[2] = n[2]; m->normal[3] = src->v2[3];
     memcpy(m->albedo_rough, src->albedo_roughness, sizeof(float) * 4u);
     m->emissive_meta[0] = src->emissive_meta[0];
     m->emissive_meta[1] = src->emissive_meta[1];
     m->emissive_meta[2] = src->emissive_meta[2];
     m->emissive_meta[3] = metallic;
+    if (sphere_geo_opt) {
+        memcpy(m->sphere_geo, sphere_geo_opt, sizeof(float) * 4u);
+    } else {
+        memset(m->sphere_geo, 0, sizeof(float) * 4u);
+    }
     return 1;
 }
 
-static int tess_push_box(TessBuilder* b, const SageRtPrimitive* pr, uint32_t prim_idx, float metallic) {
+static int tess_push_box(TessBuilder* b, const SageRtPrimitive* pr, float metallic) {
     const float* mn = pr->v0;
     const float* mx = pr->v1;
     const float c[8][3] = {
@@ -135,16 +141,17 @@ static int tess_push_box(TessBuilder* b, const SageRtPrimitive* pr, uint32_t pri
         { 1, 0, 0 },  { 0, -1, 0 }, { 0, 1, 0 }
     };
     for (int i = 0; i < 6; ++i) {
-        if (!tess_push_tri(b, c[f[i][0]], c[f[i][1]], c[f[i][2]], fn[i], pr, prim_idx, metallic)) return 0;
-        if (!tess_push_tri(b, c[f[i][0]], c[f[i][2]], c[f[i][3]], fn[i], pr, prim_idx, metallic)) return 0;
+        if (!tess_push_tri(b, c[f[i][0]], c[f[i][1]], c[f[i][2]], fn[i], NULL, pr, metallic)) return 0;
+        if (!tess_push_tri(b, c[f[i][0]], c[f[i][2]], c[f[i][3]], fn[i], NULL, pr, metallic)) return 0;
     }
     return 1;
 }
 
-/* Tessellates a sphere into a clean UV grid (12 stacks x 18 slices = 432 triangles) */
-static int tess_push_sphere(TessBuilder* b, const SageRtPrimitive* pr, uint32_t prim_idx, float metallic) {
+/* Tessellates a sphere into a high-precision UV grid (24 stacks x 36 slices) with analytic normal metadata */
+static int tess_push_sphere(TessBuilder* b, const SageRtPrimitive* pr, float metallic) {
     const float cx = pr->v0[0], cy = pr->v0[1], cz = pr->v0[2], rad = pr->v0[3];
-    const int stacks = 12, slices = 18;
+    const float sgeo[4] = { cx, cy, cz, rad };
+    const int stacks = 24, slices = 36;
     for (int iy = 0; iy < stacks; ++iy) {
         float phi0 = (float)M_PI * (float)iy / (float)stacks;
         float phi1 = (float)M_PI * (float)(iy + 1) / (float)stacks;
@@ -158,10 +165,10 @@ static int tess_push_sphere(TessBuilder* b, const SageRtPrimitive* pr, uint32_t 
             float mid_phi = 0.5f * (phi0 + phi1), mid_th = 0.5f * (th0 + th1);
             float sn[3] = { sinf(mid_phi) * cosf(mid_th), cosf(mid_phi), sinf(mid_phi) * sinf(mid_th) };
             if (iy > 0) {
-                if (!tess_push_tri(b, p00, p10, p11, sn, pr, prim_idx, metallic)) return 0;
+                if (!tess_push_tri(b, p00, p10, p11, sn, sgeo, pr, metallic)) return 0;
             }
             if (iy + 1 < stacks) {
-                if (!tess_push_tri(b, p00, p11, p01, sn, pr, prim_idx, metallic)) return 0;
+                if (!tess_push_tri(b, p00, p11, p01, sn, sgeo, pr, metallic)) return 0;
             }
         }
     }
@@ -189,11 +196,11 @@ SageResult sage_rt_hw_tessellate_scene(const SageRtScene* scene,
         unpack_meta_hw(prims[i].emissive_meta[3], &ptype, &metallic);
         int ok = 1;
         if (ptype == SAGE_RT_PRIM_TRIANGLE) {
-            ok = tess_push_tri(&tb, prims[i].v0, prims[i].v1, prims[i].v2, NULL, &prims[i], i, metallic);
+            ok = tess_push_tri(&tb, prims[i].v0, prims[i].v1, prims[i].v2, NULL, NULL, &prims[i], metallic);
         } else if (ptype == SAGE_RT_PRIM_BOX) {
-            ok = tess_push_box(&tb, &prims[i], i, metallic);
+            ok = tess_push_box(&tb, &prims[i], metallic);
         } else {
-            ok = tess_push_sphere(&tb, &prims[i], i, metallic);
+            ok = tess_push_sphere(&tb, &prims[i], metallic);
         }
         if (!ok) {
             sage_free(&alloc, tb.verts);
@@ -241,6 +248,7 @@ typedef struct VkHwRtBackend {
     SageGpuBuffer ssbo_tri_meta;
     SageGpuBuffer ssbo_verts;
     SageGpuBuffer ssbo_indices;
+    SageGpuBuffer ssbo_materials;
     uint64_t blas_bytes_allocated;
     uint32_t uploaded_prims;
     uint32_t uploaded_nodes;
@@ -275,6 +283,7 @@ static void vk_hw_rt_destroy(void* impl) {
         if (bk->ssbo_tri_meta) sage_gpu_buffer_destroy(bk->gpu, bk->ssbo_tri_meta);
         if (bk->ssbo_verts) sage_gpu_buffer_destroy(bk->gpu, bk->ssbo_verts);
         if (bk->ssbo_indices) sage_gpu_buffer_destroy(bk->gpu, bk->ssbo_indices);
+        if (bk->ssbo_materials) sage_gpu_buffer_destroy(bk->gpu, bk->ssbo_materials);
     }
     sage_rt_hw_mesh_blob_free(&bk->blas_blob);
     SageAllocator alloc = bk->allocator;
@@ -297,6 +306,7 @@ static SageResult vk_hw_rt_upload(void* impl, const SageRtScene* scene) {
     if (bk->ssbo_tri_meta) { sage_gpu_buffer_destroy(bk->gpu, bk->ssbo_tri_meta); bk->ssbo_tri_meta = 0u; }
     if (bk->ssbo_verts) { sage_gpu_buffer_destroy(bk->gpu, bk->ssbo_verts); bk->ssbo_verts = 0u; }
     if (bk->ssbo_indices) { sage_gpu_buffer_destroy(bk->gpu, bk->ssbo_indices); bk->ssbo_indices = 0u; }
+    if (bk->ssbo_materials) { sage_gpu_buffer_destroy(bk->gpu, bk->ssbo_materials); bk->ssbo_materials = 0u; }
 
     SageGpuBufferDesc bd;
     memset(&bd, 0, sizeof(bd));
@@ -313,6 +323,14 @@ static SageResult vk_hw_rt_upload(void* impl, const SageRtScene* scene) {
     bd.size_bytes = (uint64_t)bk->blas_blob.index_count * sizeof(uint32_t);
     bd.initial_data = bk->blas_blob.indices;
     (void)sage_gpu_buffer_create(bk->gpu, &bd, &bk->ssbo_indices);
+
+    uint32_t mcnt = sage_rt_scene_material_count(scene);
+    const SageMaterialGpu* mgpus = sage_rt_scene_materials_gpu(scene);
+    if (mcnt > 0u && mgpus) {
+        bd.size_bytes = (uint64_t)mcnt * sizeof(SageMaterialGpu);
+        bd.initial_data = mgpus;
+        (void)sage_gpu_buffer_create(bk->gpu, &bd, &bk->ssbo_materials);
+    }
 
     bk->blas_bytes_allocated = bk->blas_blob.estimated_blas_bytes;
     bk->uploaded_prims = sage_rt_scene_primitive_count(scene);

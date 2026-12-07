@@ -113,6 +113,302 @@ static void cosine_hemisphere(const float n[3], float u1, float u2, float out[3]
     c_norm3(out);
 }
 
+static float c_rng(uint32_t* s) {
+    uint32_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *s = x;
+    return (float)(x & 0xFFFFFFu) * (1.0f / 16777216.0f);
+}
+
+static uint8_t c_classify_lobe(const SageMaterialDesc* m) {
+    if (!m) return (uint8_t)SAGE_RT_LOBE_DIFFUSE;
+    if (m->transmission > 0.15f) return (uint8_t)SAGE_RT_LOBE_TRANSMISSION;
+    if (m->coat_weight > 0.15f) return (uint8_t)SAGE_RT_LOBE_CLEARCOAT;
+    if (m->subsurface_weight > 0.15f) return (uint8_t)SAGE_RT_LOBE_SUBSURFACE;
+    if (m->sheen_weight > 0.15f) return (uint8_t)SAGE_RT_LOBE_SHEEN;
+    if (m->metallic > 0.5f || m->roughness < 0.25f) return (uint8_t)SAGE_RT_LOBE_SPECULAR;
+    return (uint8_t)SAGE_RT_LOBE_DIFFUSE;
+}
+
+static void cuda_random_walk_bssrdf(const SageRtScene* scene,
+                                    const SageRtFrameParams* p,
+                                    const SageMaterialDesc* mat,
+                                    const float entry_pos[3],
+                                    const float entry_nrm[3],
+                                    uint32_t* rng,
+                                    float out_rgb[3]) {
+    out_rgb[0] = out_rgb[1] = out_rgb[2] = 0.0f;
+    float sigma_t[3], alpha_s[3];
+    for (int k = 0; k < 3; ++k) {
+        float mfp = fmaxf(mat->subsurface_radius_m[k] * mat->subsurface_scale_m, 0.002f);
+        sigma_t[k] = 1.0f / mfp;
+        float A = c_clampf(mat->subsurface_color[k], 0.01f, 0.99f);
+        alpha_s[k] = c_clampf(1.0f - expf(-5.09406f * A + 2.61188f * A * A - 4.31805f * A * A * A), 0.05f, 0.995f);
+    }
+
+    float neg_n[3] = { -entry_nrm[0], -entry_nrm[1], -entry_nrm[2] };
+    float dir[3];
+    cosine_hemisphere(neg_n, c_rng(rng), c_rng(rng), dir);
+    float pos[3] = {
+        entry_pos[0] - entry_nrm[0] * 0.004f,
+        entry_pos[1] - entry_nrm[1] * 0.004f,
+        entry_pos[2] - entry_nrm[2] * 0.004f
+    };
+    float thr[3] = { 1.0f, 1.0f, 1.0f };
+    float L[3] = { p->sun_dir[0], p->sun_dir[1], p->sun_dir[2] };
+    c_norm3(L);
+
+    /* Generous cap: Russian roulette ends walks; the cap only guards pathological media. */
+    for (int step = 0; step < 64; ++step) {
+        /* Spectral MIS: sample the free-flight distance with one channel's extinction,
+         * then weight every channel by its transmittance over the 3-channel mixture pdf
+         * (balance heuristic). Weights stay <= 3, so no clamping bias is needed. */
+        uint32_t ch = (uint32_t)(c_rng(rng) * 3.0f);
+        if (ch > 2u) ch = 2u;
+        float t_free = sage_volume_sample_distance(sigma_t[ch], c_clampf(c_rng(rng), 1e-4f, 0.9999f));
+        SageRtHit h;
+        if (sage_rt_scene_trace_ray(scene, pos, dir, 0.002f, t_free, &h)) {
+            float ex_n[3] = { h.normal[0], h.normal[1], h.normal[2] };
+            if (c_dot3(ex_n, dir) < 0.0f) { ex_n[0] = -ex_n[0]; ex_n[1] = -ex_n[1]; ex_n[2] = -ex_n[2]; }
+            float ndl = fmaxf(0.0f, c_dot3(ex_n, L));
+            float vis = 1.0f;
+            if (ndl > 0.001f) {
+                float so[3] = { h.position[0] + ex_n[0]*0.01f, h.position[1] + ex_n[1]*0.01f, h.position[2] + ex_n[2]*0.01f };
+                SageRtHit sh;
+                if (sage_rt_scene_trace_ray(scene, so, L, 0.005f, 120.0f, &sh)) vis = 0.0f;
+            }
+            float tr_exit[3], mix_exit = 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                tr_exit[k] = expf(-sigma_t[k] * h.t);
+                mix_exit += tr_exit[k] * (1.0f / 3.0f);
+            }
+            for (int k = 0; k < 3; ++k) {
+                float lit = p->sun_color[k] * ndl * vis + 0.22f * p->sky_horizon[k] + 0.10f * p->sky_zenith[k];
+                out_rgb[k] = thr[k] * (tr_exit[k] / fmaxf(mix_exit, 1e-20f)) * lit;
+            }
+            return;
+        }
+        float pdf_scatter[3], mix_scatter = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+            pos[k] += dir[k] * t_free;
+            pdf_scatter[k] = sigma_t[k] * expf(-sigma_t[k] * t_free);
+            mix_scatter += pdf_scatter[k] * (1.0f / 3.0f);
+        }
+        for (int k = 0; k < 3; ++k) {
+            thr[k] *= alpha_s[k] * pdf_scatter[k] / fmaxf(mix_scatter, 1e-20f);
+        }
+        float nd[3];
+        (void)sage_phase_hg_sample(dir, mat->subsurface_anisotropy, c_rng(rng), c_rng(rng), nd);
+        memcpy(dir, nd, sizeof(float) * 3u);
+        c_norm3(dir);
+        if (step >= 4) {
+            float surv = c_clampf(fmaxf(thr[0], fmaxf(thr[1], thr[2])), 0.05f, 0.98f);
+            if (c_rng(rng) > surv) break;
+            for (int k = 0; k < 3; ++k) thr[k] /= surv;
+        }
+    }
+}
+
+/* M18 Tier 4 Unbiased Path Tracer: Full BSDF/BTDF, NEE+MIS, Random-Walk BSSRDF & Hero-Wavelength Cauchy Dispersion */
+static void cuda_pathtrace_mat_pixel(const SageRtScene* scene,
+                                     const SageRtFrameParams* p,
+                                     const float cam_pos[3],
+                                     const float crd[3],
+                                     uint32_t spp,
+                                     uint32_t seed,
+                                     float out_rad[3],
+                                     float out_diff[3],
+                                     float out_spec[3],
+                                     float out_trans[3],
+                                     uint8_t* out_lobe_id) {
+    const SageMaterialDesc* mats = sage_rt_scene_materials_desc(scene);
+    uint32_t mat_count = sage_rt_scene_material_count(scene);
+    int max_b = (p->max_bounces > 0u) ? (int)p->max_bounces : 8;
+    if (max_b > 12) max_b = 12;
+
+    float L[3] = { p->sun_dir[0], p->sun_dir[1], p->sun_dir[2] };
+    c_norm3(L);
+    float acc[3] = { 0, 0, 0 }, acc_d[3] = { 0, 0, 0 }, acc_s[3] = { 0, 0, 0 }, acc_t[3] = { 0, 0, 0 };
+    uint8_t dom_lobe = (uint8_t)SAGE_RT_LOBE_DIFFUSE;
+
+    static const float kHeroLam[3] = { 656.3f, 587.6f, 486.1f }; /* Fraunhofer C (R), d (G), F (B) */
+
+    for (uint32_t s = 0u; s < spp; ++s) {
+        uint32_t rng = hash_u32(seed ^ ((s + 1u) * 2654435761u)) | 1u;
+        float ro[3] = { cam_pos[0], cam_pos[1], cam_pos[2] };
+        float rd[3] = { crd[0], crd[1], crd[2] };
+        float thr[3] = { 1.0f, 1.0f, 1.0f };
+        float atten_col_stack[4][3] = { { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1 }, { 1, 1, 1 } };
+        float atten_dist_stack[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        int ior_sp = 0;
+        int first_lobe = 0;
+
+        /* Stratified hero wavelength selection across RGB Fraunhofer bands */
+        uint32_t hero_ch = (s + (seed & 3u)) % 3u;
+        int spectral_active = 0;
+
+        for (int bounce = 0; bounce < max_b; ++bounce) {
+            SageRtHit h;
+            if (!sage_rt_scene_trace_ray(scene, ro, rd, 0.004f, 500.0f, &h)) {
+                float sky[3];
+                eval_sky_gt(p, rd, sky);
+                for (int k = 0; k < 3; ++k) {
+                    float c = sky[k] * thr[k];
+                    acc[k] += c;
+                    if (first_lobe == 0) acc_d[k] += c;
+                    else if (first_lobe == 1) acc_s[k] += c;
+                    else acc_t[k] += c;
+                }
+                break;
+            }
+
+            if (ior_sp > 0 && atten_dist_stack[ior_sp] > 1e-4f) {
+                float bl[3];
+                sage_bsdf_beer_lambert(atten_col_stack[ior_sp], atten_dist_stack[ior_sp], h.t, bl);
+                for (int k = 0; k < 3; ++k) thr[k] *= bl[k];
+            }
+
+            if (h.material_index == 0u || h.material_index > mat_count || !mats) {
+                float ndl = fmaxf(0.0f, c_dot3(h.normal, L));
+                for (int k = 0; k < 3; ++k) {
+                    float c = (h.emissive[k] + h.albedo[k] * (p->sun_color[k] * ndl + 0.18f * p->sky_horizon[k])) * thr[k];
+                    acc[k] += c;
+                    acc_d[k] += c;
+                }
+                break;
+            }
+
+            SageMaterialDesc mat = mats[h.material_index - 1u];
+            if (bounce == 0 && s == 0u) dom_lobe = c_classify_lobe(&mat);
+
+            /* Hero-wavelength Cauchy spectral dispersion (diamond fire / prism splitting) */
+            if (p->enable_dispersion >= 0 && mat.dispersion > 0.001f && mat.transmission > 0.05f) {
+                mat.ior = sage_bsdf_cauchy_ior(mat.ior, mat.dispersion, kHeroLam[hero_ch]);
+                if (!spectral_active) {
+                    spectral_active = 1;
+                    for (int k = 0; k < 3; ++k) thr[k] *= (k == (int)hero_ch) ? 3.0f : 0.0f;
+                }
+            }
+
+            for (int k = 0; k < 3; ++k) {
+                float em = mat.emissive_color[k] * mat.emissive_strength * thr[k];
+                acc[k] += em;
+                acc_d[k] += em;
+            }
+
+            float n_geom[3];
+            sage_rt_hit_outward_normal(&h, rd, n_geom);
+            int exiting = !h.front_face;
+            float n_face[3] = {
+                exiting ? -n_geom[0] : n_geom[0],
+                exiting ? -n_geom[1] : n_geom[1],
+                exiting ? -n_geom[2] : n_geom[2]
+            };
+            SageBsdfFrame frm;
+            sage_bsdf_frame_from_nt(n_geom, NULL, mat.anisotropy_rotation, &frm);
+            float wo_w[3] = { -rd[0], -rd[1], -rd[2] };
+            float wo_l[3], wi_sun_l[3];
+            sage_bsdf_frame_to_local(&frm, wo_w, wo_l);
+            sage_bsdf_frame_to_local(&frm, L, wi_sun_l);
+
+            /* NEE toward the sun. It is a delta light that BSDF sampling can never hit,
+             * so NEE carries the full direct contribution (MIS weight 1). */
+            float ndl = c_dot3(n_face, L);
+            if (!exiting && ndl > 0.001f) {
+                float so[3] = { h.position[0] + n_face[0]*0.01f, h.position[1] + n_face[1]*0.01f, h.position[2] + n_face[2]*0.01f };
+                SageRtHit sh;
+                if (!sage_rt_scene_trace_ray(scene, so, L, 0.005f, 250.0f, &sh)) {
+                    float f_bsdf[3];
+                    sage_bsdf_eval(&mat, wo_l, wi_sun_l, SAGE_BSDF_TRANSPORT_RADIANCE, f_bsdf);
+                    for (int k = 0; k < 3; ++k) {
+                        float c = thr[k] * f_bsdf[k] * p->sun_color[k] * ndl * (float)M_PI;
+                        acc[k] += c;
+                        if (bounce == 0) {
+                            if (mat.metallic > 0.5f || mat.coat_weight > 0.2f) acc_s[k] += c;
+                            else acc_d[k] += c;
+                        } else if (first_lobe == 0) acc_d[k] += c;
+                        else if (first_lobe == 1) acc_s[k] += c;
+                        else acc_t[k] += c;
+                    }
+                }
+            }
+
+            /* Random-Walk BSSRDF inside closed meshes */
+            if (!exiting && mat.subsurface_weight > 0.02f && p->enable_random_walk_sss >= 0) {
+                float p_sss = mat.subsurface_weight * (1.0f - mat.metallic) * (1.0f - mat.transmission);
+                if (c_rng(&rng) < p_sss) {
+                    float sss_rad[3] = { 0, 0, 0 };
+                    if (mat.shading_flags & SAGE_MAT_FLAG_THIN_WALLED) {
+                        float tf[3];
+                        sage_bssrdf_eval_thin_translucency(&mat, wo_l, wi_sun_l, 0.01f, tf);
+                        for (int k = 0; k < 3; ++k) sss_rad[k] = tf[k] * p->sun_color[k] * (float)M_PI;
+                    } else {
+                        cuda_random_walk_bssrdf(scene, p, &mat, h.position, n_face, &rng, sss_rad);
+                    }
+                    for (int k = 0; k < 3; ++k) {
+                        float c = thr[k] * sss_rad[k];
+                        acc[k] += c;
+                        acc_d[k] += c;
+                    }
+                    break;
+                }
+            }
+
+            SageBsdfSample bs;
+            sage_bsdf_sample(&mat, wo_l, c_rng(&rng), c_rng(&rng), c_rng(&rng),
+                             SAGE_BSDF_TRANSPORT_RADIANCE, &bs);
+            if (!bs.valid || bs.pdf <= 1e-6f) break;
+
+            if (bounce == 0) {
+                if (bs.flags & SAGE_BSDF_SAMPLE_TRANSMISSION) first_lobe = 2;
+                else if (bs.flags & (SAGE_BSDF_SAMPLE_GLOSSY | SAGE_BSDF_SAMPLE_CLEARCOAT | SAGE_BSDF_SAMPLE_DELTA | SAGE_BSDF_SAMPLE_SHEEN)) first_lobe = 1;
+                else first_lobe = 0;
+            }
+
+            float wi_w[3];
+            sage_bsdf_frame_to_world(&frm, bs.wi, wi_w);
+            c_norm3(wi_w);
+
+            float cos_i = fabsf(bs.wi[2]);
+            for (int k = 0; k < 3; ++k) {
+                thr[k] = c_clampf(thr[k] * bs.f[k] * cos_i / bs.pdf, 0.0f, 8.0f);
+            }
+            if (bs.flags & SAGE_BSDF_SAMPLE_TRANSMISSION) {
+                if (!exiting) {
+                    if (ior_sp < 3) {
+                        ++ior_sp;
+                        memcpy(atten_col_stack[ior_sp], mat.attenuation_color, sizeof(float) * 3u);
+                        atten_dist_stack[ior_sp] = mat.attenuation_distance_m;
+                    }
+                } else {
+                    if (ior_sp > 0) ior_sp--;
+                }
+                for (int k = 0; k < 3; ++k) ro[k] = h.position[k] - n_face[k] * 0.008f;
+            } else {
+                for (int k = 0; k < 3; ++k) ro[k] = h.position[k] + n_face[k] * 0.008f;
+            }
+            memcpy(rd, wi_w, sizeof(float) * 3u);
+
+            if (bounce >= 2) {
+                float p_surv = c_clampf(fmaxf(thr[0], fmaxf(thr[1], thr[2])), 0.05f, 0.95f);
+                if (c_rng(&rng) > p_surv) break;
+                for (int k = 0; k < 3; ++k) thr[k] /= p_surv;
+            }
+        }
+    }
+
+    float inv_s = 1.0f / (float)spp;
+    for (int k = 0; k < 3; ++k) {
+        out_rad[k] = acc[k] * inv_s;
+        out_diff[k] = acc_d[k] * inv_s;
+        out_spec[k] = acc_s[k] * inv_s;
+        out_trans[k] = acc_t[k] * inv_s;
+    }
+    if (out_lobe_id) *out_lobe_id = dom_lobe;
+}
+
 typedef struct CudaRtBackend {
     SageAllocator allocator;
     SageJobPool* job_pool;
@@ -172,6 +468,12 @@ static void cuda_gt_trace_rows(uint32_t start_y, uint32_t end_y, uint32_t worker
                 j->io->motion_vectors_xy[idx*2u + 0u] = 0.0f;
                 j->io->motion_vectors_xy[idx*2u + 1u] = 0.0f;
                 j->io->miss_mask[idx] = 0u;
+                if (j->io->diffuse_radiance_rgba) {
+                    memcpy(&j->io->diffuse_radiance_rgba[idx*4u], &j->io->noisy_radiance_rgba[idx*4u], sizeof(float)*4u);
+                }
+                if (j->io->specular_radiance_rgba) memset(&j->io->specular_radiance_rgba[idx*4u], 0, sizeof(float)*4u);
+                if (j->io->transmission_radiance_rgba) memset(&j->io->transmission_radiance_rgba[idx*4u], 0, sizeof(float)*4u);
+                if (j->io->lobe_id_mask) j->io->lobe_id_mask[idx] = (uint8_t)SAGE_RT_LOBE_SKY;
                 continue;
             }
 
@@ -186,6 +488,31 @@ static void cuda_gt_trace_rows(uint32_t start_y, uint32_t end_y, uint32_t worker
             j->io->motion_vectors_xy[idx*2u + 0u] = 0.0f;
             j->io->motion_vectors_xy[idx*2u + 1u] = 0.0f;
             j->io->miss_mask[idx] = 1u;
+
+            /* M18 Full-Spectrum Unbiased Path Tracing + Random-Walk BSSRDF + Hero-Wavelength Dispersion */
+            if (chit.material_index > 0u && chit.material_index <= sage_rt_scene_material_count(j->scene)) {
+                float rad[3], dr[3], sr[3], tr[3];
+                uint8_t lobe_id = (uint8_t)SAGE_RT_LOBE_DIFFUSE;
+                uint32_t eff_spp = (p->samples_per_pixel > 0u) ? p->samples_per_pixel : spp;
+                cuda_pathtrace_mat_pixel(j->scene, p, p->cam_pos, crd, eff_spp, seed,
+                                         rad, dr, sr, tr, &lobe_id);
+                for (int k = 0; k < 3; ++k) j->io->noisy_radiance_rgba[idx*4u + (uint32_t)k] = rad[k];
+                j->io->noisy_radiance_rgba[idx*4u + 3u] = 1.0f;
+                if (j->io->diffuse_radiance_rgba) {
+                    for (int k = 0; k < 3; ++k) j->io->diffuse_radiance_rgba[idx*4u + (uint32_t)k] = dr[k];
+                    j->io->diffuse_radiance_rgba[idx*4u + 3u] = 1.0f;
+                }
+                if (j->io->specular_radiance_rgba) {
+                    for (int k = 0; k < 3; ++k) j->io->specular_radiance_rgba[idx*4u + (uint32_t)k] = sr[k];
+                    j->io->specular_radiance_rgba[idx*4u + 3u] = 1.0f;
+                }
+                if (j->io->transmission_radiance_rgba) {
+                    for (int k = 0; k < 3; ++k) j->io->transmission_radiance_rgba[idx*4u + (uint32_t)k] = tr[k];
+                    j->io->transmission_radiance_rgba[idx*4u + 3u] = 1.0f;
+                }
+                if (j->io->lobe_id_mask) j->io->lobe_id_mask[idx] = lobe_id;
+                continue;
+            }
 
             /* Unbiased stratified multi-SPP path integration (direct + specular + diffuse GI) */
             float acc[3] = { 0.0f, 0.0f, 0.0f };

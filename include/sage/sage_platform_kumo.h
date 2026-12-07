@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * NIMBUS / KUMO Platform HAL adapter (contract v0: 031-SAGE-CONTRACT.md).
  *

@@ -1,5 +1,42 @@
 cmake_minimum_required(VERSION 3.20)
-project(SAGE LANGUAGES C CXX)
+project(SAGE VERSION 0.14.0 LANGUAGES C CXX)
+
+set(SAGE_SDK_ABI_VERSION 1)
+
+# Derive git SHA and canonical target triple for sage_build_info & sage-sdk.json
+set(SAGE_GIT_SHA "unknown")
+find_package(Git QUIET)
+if(Git_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-parse --short=12 HEAD
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        OUTPUT_VARIABLE _sage_git_sha
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE _sage_git_res
+    )
+    if(_sage_git_res EQUAL 0 AND _sage_git_sha)
+        set(SAGE_GIT_SHA "${_sage_git_sha}")
+    endif()
+endif()
+
+if(DEFINED NIMBUS_SDK AND EXISTS "${NIMBUS_SDK}")
+    set(SAGE_TARGET_TRIPLE "aarch64-unknown-kumo")
+elseif(APPLE)
+    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _sage_arch)
+    if(_sage_arch STREQUAL "aarch64" OR _sage_arch STREQUAL "arm64")
+        set(SAGE_TARGET_TRIPLE "arm64-apple-darwin")
+    else()
+        set(SAGE_TARGET_TRIPLE "${_sage_arch}-apple-darwin")
+    endif()
+elseif(WIN32)
+    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _sage_arch)
+    set(SAGE_TARGET_TRIPLE "${_sage_arch}-pc-windows-msvc")
+else()
+    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _sage_arch)
+    string(TOLOWER "${CMAKE_SYSTEM_NAME}" _sage_sys)
+    set(SAGE_TARGET_TRIPLE "${_sage_arch}-unknown-${_sage_sys}")
+endif()
 
 # Unoptimized builds make CPU Ink rendering ~5x slower; default to an
 # optimized build with debug info unless the caller picks a build type.
@@ -7,6 +44,13 @@ get_property(SAGE_MULTI_CONFIG GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 if(NOT SAGE_MULTI_CONFIG AND NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
     message(STATUS "SAGE: CMAKE_BUILD_TYPE not set, defaulting to RelWithDebInfo")
+endif()
+
+# Build PIC archives on desktop host builds so dynamically loadable SDK shared
+# libraries (libsage_sdk.dylib / libsage_pack_shared.dylib) can be linked for
+# zero-embed runtime ingestion by external tools like SAGE-Lab.
+if(NOT CMAKE_CROSSCOMPILING)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
 option(SAGE_ENABLE_PTHREADS "Enable POSIX pthread worker pool in sage_jobs" ON)
@@ -90,6 +134,13 @@ target_compile_definitions(sage_ecs PRIVATE
     SAGE_NIMBUS_SDK_TARGET="${SAGE_NIMBUS_SDK_TARGET}"
     SAGE_NIMBUS_SDK_MANIFEST_SHA256="${SAGE_NIMBUS_SDK_MANIFEST_SHA256}"
     SAGE_PHYSICS_BACKEND_NAME="${SAGE_PHYSICS_BACKEND_LOWER}"
+    SAGE_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}u
+    SAGE_VERSION_MINOR=${PROJECT_VERSION_MINOR}u
+    SAGE_VERSION_PATCH=${PROJECT_VERSION_PATCH}u
+    SAGE_VERSION_STRING="${PROJECT_VERSION}"
+    SAGE_SDK_ABI_VERSION=${SAGE_SDK_ABI_VERSION}u
+    SAGE_GIT_SHA="${SAGE_GIT_SHA}"
+    SAGE_TARGET_TRIPLE="${SAGE_TARGET_TRIPLE}"
 )
 if(NOT MSVC)
     find_library(SAGE_MATH_LIBRARY m)
@@ -99,7 +150,7 @@ if(NOT MSVC)
 endif()
 
 add_library(sage_jobs STATIC src/sage_jobs.c)
-target_include_directories(sage_jobs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_jobs PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_jobs PUBLIC c_std_99)
 set_target_properties(sage_jobs PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_jobs PUBLIC sage_ecs)
@@ -113,7 +164,7 @@ if(SAGE_ENABLE_PTHREADS AND NOT WIN32)
 endif()
 
 add_library(sage_profile STATIC src/sage_profile.c)
-target_include_directories(sage_profile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_profile PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_profile PUBLIC c_std_99)
 set_target_properties(sage_profile PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_profile PUBLIC sage_ecs)
@@ -135,8 +186,8 @@ endif()
 add_library(eshi_core STATIC ${ESHI_CORE_SOURCES})
 target_include_directories(eshi_core
     PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/eshi/core/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/libsumi/include
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/eshi/core/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/libsumi/include>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/vendor/eshi/core/src
 )
@@ -159,7 +210,7 @@ if(SAGE_USE_OPENMP)
 endif()
 
 add_library(sage_renderer STATIC src/sage_renderer.cpp)
-target_include_directories(sage_renderer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_renderer PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_renderer PUBLIC cxx_std_11)
 set_target_properties(sage_renderer PROPERTIES CXX_EXTENSIONS OFF)
 sage_apply_cxx_portability(sage_renderer)
@@ -201,7 +252,7 @@ if(SAGE_PHYSICS_BACKEND_UPPER STREQUAL "JOLT")
     endif()
 
     add_library(sage_phys STATIC src/sage_phys_jolt.cpp src/sage_character.c)
-    target_include_directories(sage_phys PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_include_directories(sage_phys PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
     target_compile_features(sage_phys PRIVATE c_std_99 cxx_std_17)
     set_target_properties(sage_phys PROPERTIES C_EXTENSIONS OFF CXX_EXTENSIONS OFF)
     sage_apply_cxx_portability(sage_phys)
@@ -220,7 +271,7 @@ elseif(SAGE_PHYSICS_BACKEND_UPPER STREQUAL "BULLET")
 
     add_library(sage_phys STATIC src/sage_phys_bullet.cpp src/sage_character.c)
     target_include_directories(sage_phys
-        PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+        PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/bullet3/src
     )
     target_compile_features(sage_phys PUBLIC cxx_std_11 PRIVATE c_std_99)
@@ -234,7 +285,7 @@ else()
 endif()
 
 add_library(miniaudio STATIC vendor/miniaudio/miniaudio.c)
-target_include_directories(miniaudio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/miniaudio)
+target_include_directories(miniaudio PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/miniaudio>)
 target_compile_features(miniaudio PUBLIC c_std_99)
 if(SAGE_MINIAUDIO_NO_DEVICE_IO)
     target_compile_definitions(miniaudio PUBLIC
@@ -260,7 +311,7 @@ if(NOT MSVC AND SAGE_MATH_LIBRARY)
 endif()
 
 add_library(sage_audio STATIC src/sage_audio.c)
-target_include_directories(sage_audio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_audio PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_audio PUBLIC c_std_99)
 set_target_properties(sage_audio PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_audio PUBLIC sage_phys sage_ecs)
@@ -271,7 +322,7 @@ add_library(sage_gpu STATIC
     src/sage_gpu_gl.c
     src/sage_gpu_ink.c
 )
-target_include_directories(sage_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_gpu PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_gpu PUBLIC c_std_99)
 set_target_properties(sage_gpu PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_gpu PUBLIC sage_ecs sage_jobs)
@@ -283,7 +334,7 @@ endif()
 # OS-independent Platform HAL + sage_app loop (pure C99, zero SDL dependency)
 # ---------------------------------------------------------------------------
 add_library(sage_platform STATIC src/sage_platform.c src/sage_app.c src/sage_platform_kumo.c)
-target_include_directories(sage_platform PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_platform PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_platform PUBLIC c_std_99)
 set_target_properties(sage_platform PROPERTIES C_EXTENSIONS OFF)
 if(DEFINED NIMBUS_SDK AND EXISTS "${NIMBUS_SDK}/include/nimbus/gpu.h")
@@ -297,11 +348,11 @@ target_link_libraries(sage_platform PUBLIC
 # Vendored asset-pack v2 runtime codecs (relibc / KUMO safe, zero OS deps)
 # ---------------------------------------------------------------------------
 add_library(sage_lz4 STATIC vendor/lz4/lz4.c)
-target_include_directories(sage_lz4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/lz4)
+target_include_directories(sage_lz4 PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/lz4>)
 target_compile_features(sage_lz4 PUBLIC c_std_99)
 
 add_library(sage_zstd_dec STATIC vendor/zstd/zstddeclib.c)
-target_include_directories(sage_zstd_dec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstd)
+target_include_directories(sage_zstd_dec PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstd>)
 target_compile_features(sage_zstd_dec PUBLIC c_std_99)
 target_compile_definitions(sage_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
 
@@ -312,49 +363,62 @@ add_library(sage_meshopt_dec STATIC
     vendor/meshoptimizer/src/vertexcodec.cpp
     vendor/meshoptimizer/src/vertexfilter.cpp
 )
-target_include_directories(sage_meshopt_dec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/src)
+target_include_directories(sage_meshopt_dec PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/src>)
 target_compile_features(sage_meshopt_dec PRIVATE cxx_std_11)
 set_target_properties(sage_meshopt_dec PROPERTIES CXX_EXTENSIONS OFF)
 sage_apply_cxx_portability(sage_meshopt_dec)
 
+add_library(sage_material STATIC src/sage_material.c)
+target_include_directories(sage_material
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/xxhash
+)
+target_compile_features(sage_material PUBLIC c_std_99)
+set_target_properties(sage_material PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_material PUBLIC sage_platform sage_ecs)
+
 add_library(sage_asset STATIC src/sage_asset.c src/sage_scene_io.c)
 target_include_directories(sage_asset
     PUBLIC
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/vendor/xxhash
         ${CMAKE_CURRENT_SOURCE_DIR}/vendor/qoa
 )
 target_compile_features(sage_asset PUBLIC c_std_99)
 set_target_properties(sage_asset PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(sage_asset PUBLIC sage_platform PRIVATE sage_lz4 sage_zstd_dec sage_meshopt_dec)
+target_link_libraries(sage_asset PUBLIC sage_material sage_platform PRIVATE sage_lz4 sage_zstd_dec sage_meshopt_dec)
 
 add_library(sage_sky STATIC src/sage_sky.c)
-target_include_directories(sage_sky PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_sky PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_sky PUBLIC c_std_99)
 set_target_properties(sage_sky PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_sky PUBLIC sage_asset sage_audio sage_ecs)
 
 add_library(sage_render3d STATIC src/sage_render3d.c)
-target_include_directories(sage_render3d PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_render3d PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_render3d PUBLIC c_std_99)
 set_target_properties(sage_render3d PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(sage_render3d PUBLIC sage_sky sage_asset sage_gpu sage_phys sage_ecs)
+target_link_libraries(sage_render3d PUBLIC sage_material sage_sky sage_asset sage_gpu sage_phys sage_ecs)
 
 add_library(sage_vehicle STATIC src/sage_vehicle.c)
-target_include_directories(sage_vehicle PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_vehicle PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_vehicle PUBLIC c_std_99)
 set_target_properties(sage_vehicle PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_vehicle PUBLIC sage_render3d sage_sky sage_phys sage_audio sage_platform sage_ecs)
 
 add_library(sage_anim STATIC src/sage_anim.c src/sage_ragdoll.c)
-target_include_directories(sage_anim PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_anim PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_anim PUBLIC c_std_99)
 set_target_properties(sage_anim PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_anim PUBLIC sage_render3d sage_phys sage_platform sage_ecs)
 
 add_library(sage_radio STATIC src/sage_radio.c)
-target_include_directories(sage_radio PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_radio PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_radio PUBLIC c_std_99)
 set_target_properties(sage_radio PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_radio PUBLIC sage_audio sage_sky sage_asset sage_platform PRIVATE miniaudio)
@@ -366,7 +430,7 @@ add_library(sage_rt STATIC
     src/sage_rt_cuda.c
     src/sage_denoise_npu.c
 )
-target_include_directories(sage_rt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_rt PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_rt PUBLIC c_std_99)
 set_target_properties(sage_rt PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_rt PUBLIC sage_render3d sage_asset sage_gpu sage_jobs sage_platform sage_ecs)
@@ -375,32 +439,47 @@ target_link_libraries(sage_rt PUBLIC sage_render3d sage_asset sage_gpu sage_jobs
 if(APPLE AND NOT CMAKE_CROSSCOMPILING)
     enable_language(OBJCXX)
     add_library(sage_rt_metal STATIC src/sage_rt_metal.mm)
-    target_include_directories(sage_rt_metal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_include_directories(sage_rt_metal PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+    # Single source of truth: shaders/sage_rt_metal.metal (also packed as shaders/rt_metal.msl)
+    # is embedded verbatim into the plugin as a raw string, so the two can never drift.
+    set(SAGE_RT_METAL_SHADER "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_rt_metal.metal")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${SAGE_RT_METAL_SHADER}")
+    file(READ "${SAGE_RT_METAL_SHADER}" SAGE_RT_METAL_SOURCE)
+    string(FIND "${SAGE_RT_METAL_SOURCE}" ")MSL\"" _sage_msl_delim)
+    if(NOT _sage_msl_delim EQUAL -1)
+        message(FATAL_ERROR "sage_rt_metal.metal must not contain the raw-string delimiter )MSL\"")
+    endif()
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated/sage_rt_metal_source.h.tmp"
+         "/* Generated from shaders/sage_rt_metal.metal by CMake. Do not edit. */\n"
+         "static const char* kEmbeddedMetalRtSource = R\"MSL(${SAGE_RT_METAL_SOURCE})MSL\";\n")
+    configure_file("${CMAKE_CURRENT_BINARY_DIR}/generated/sage_rt_metal_source.h.tmp"
+                   "${CMAKE_CURRENT_BINARY_DIR}/generated/sage_rt_metal_source.h" COPYONLY)
+    target_include_directories(sage_rt_metal PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_compile_options(sage_rt_metal PRIVATE -fobjc-arc -fno-exceptions -fno-rtti)
     target_link_libraries(sage_rt_metal PUBLIC sage_rt "-framework Metal" "-framework Foundation")
 else()
     add_library(sage_rt_metal STATIC src/sage_rt_metal_stub.c)
-    target_include_directories(sage_rt_metal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_include_directories(sage_rt_metal PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
     target_compile_features(sage_rt_metal PUBLIC c_std_99)
     set_target_properties(sage_rt_metal PROPERTIES C_EXTENSIONS OFF)
     target_link_libraries(sage_rt_metal PUBLIC sage_rt)
 endif()
 
 add_library(sage_stream STATIC src/sage_stream.c src/sage_terrain.c)
-target_include_directories(sage_stream PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_stream PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_stream PUBLIC c_std_99)
 set_target_properties(sage_stream PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_stream PUBLIC sage_rt sage_render3d sage_asset sage_phys sage_jobs sage_platform sage_ecs)
 
 add_library(sage_ai STATIC src/sage_nav.c src/sage_ai.c)
-target_include_directories(sage_ai PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_ai PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_ai PUBLIC c_std_99)
 set_target_properties(sage_ai PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_ai PUBLIC sage_stream sage_sky sage_render3d sage_phys sage_platform sage_ecs)
 
 add_library(sage_script STATIC src/sage_script.c)
 target_include_directories(sage_script
-    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/xxhash
 )
 target_compile_features(sage_script PUBLIC c_std_99)
@@ -408,14 +487,14 @@ set_target_properties(sage_script PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_script PUBLIC sage_platform sage_ecs)
 
 add_library(sage_ui STATIC src/sage_ui.c)
-target_include_directories(sage_ui PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_ui PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_ui PUBLIC c_std_99)
 set_target_properties(sage_ui PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_ui PUBLIC sage_asset sage_gpu sage_platform sage_ecs)
 
 add_library(sage_seq STATIC src/sage_seq.c)
 target_include_directories(sage_seq
-    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/xxhash
 )
 target_compile_features(sage_seq PUBLIC c_std_99)
@@ -423,7 +502,7 @@ set_target_properties(sage_seq PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_seq PUBLIC sage_script sage_render3d sage_sky sage_audio sage_asset sage_platform sage_ecs)
 
 add_library(sage_vfx STATIC src/sage_vfx.c)
-target_include_directories(sage_vfx PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(sage_vfx PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_vfx PUBLIC c_std_99)
 set_target_properties(sage_vfx PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_vfx PUBLIC sage_render3d sage_sky sage_phys sage_asset sage_gpu sage_platform sage_ecs)
@@ -433,21 +512,76 @@ target_link_libraries(sage_vfx PUBLIC sage_render3d sage_sky sage_phys sage_asse
 # ---------------------------------------------------------------------------
 if(NOT CMAKE_CROSSCOMPILING)
     add_library(sage_lz4_hc STATIC vendor/lz4/lz4hc.c)
-    target_include_directories(sage_lz4_hc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/lz4)
+    target_include_directories(sage_lz4_hc PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/lz4>)
     target_compile_features(sage_lz4_hc PUBLIC c_std_99)
     target_link_libraries(sage_lz4_hc PUBLIC sage_lz4)
 
-    add_library(sage_zstd STATIC vendor/zstd/zstd.c)
-    target_include_directories(sage_zstd PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstd)
-    target_compile_features(sage_zstd PUBLIC c_std_99)
-    target_compile_definitions(sage_zstd PRIVATE ZSTD_DISABLE_ASM=1)
+    # Isolated host-only Zstd codec (localizes internal ZSTD/FSE/HUF symbols so
+    # libsage_pack links cleanly alongside runtime libsage_asset / libsage_zstd_dec)
+    add_library(sage_zstd_host_obj OBJECT tools/sage_zstd_host.c)
+    target_include_directories(sage_zstd_host_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/zstd)
+    target_compile_features(sage_zstd_host_obj PRIVATE c_std_99)
+    set_target_properties(sage_zstd_host_obj PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-    file(GLOB SAGE_MESHOPT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/src/*.cpp")
-    add_library(sage_meshopt STATIC ${SAGE_MESHOPT_SOURCES})
-    target_include_directories(sage_meshopt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/src)
-    target_compile_features(sage_meshopt PRIVATE cxx_std_11)
-    set_target_properties(sage_meshopt PROPERTIES CXX_EXTENSIONS OFF)
-    sage_apply_cxx_portability(sage_meshopt)
+    if(APPLE)
+        set(SAGE_ZSTD_HOST_OBJ "${CMAKE_CURRENT_BINARY_DIR}/sage_zstd_host_isolated.o")
+        add_custom_command(
+            OUTPUT "${SAGE_ZSTD_HOST_OBJ}"
+            COMMAND "${CMAKE_LINKER}" -r
+                -exported_symbol _sage_zstd_host_compress_bound
+                -exported_symbol _sage_zstd_host_compress
+                -exported_symbol _sage_zstd_host_decompress
+                -exported_symbol _sage_zstd_host_is_error
+                $<TARGET_OBJECTS:sage_zstd_host_obj>
+                -o "${SAGE_ZSTD_HOST_OBJ}"
+            DEPENDS sage_zstd_host_obj
+            COMMENT "Localizing host Zstd codec symbols for collision-free libsage_pack"
+        )
+        add_library(sage_zstd_host STATIC "${SAGE_ZSTD_HOST_OBJ}")
+        set_target_properties(sage_zstd_host PROPERTIES LINKER_LANGUAGE C)
+    elseif(UNIX)
+        find_program(SAGE_OBJCOPY_BIN objcopy)
+        if(SAGE_OBJCOPY_BIN)
+            set(SAGE_ZSTD_HOST_OBJ "${CMAKE_CURRENT_BINARY_DIR}/sage_zstd_host_isolated.o")
+            add_custom_command(
+                OUTPUT "${SAGE_ZSTD_HOST_OBJ}"
+                COMMAND "${SAGE_OBJCOPY_BIN}"
+                    --keep-global-symbol=sage_zstd_host_compress_bound
+                    --keep-global-symbol=sage_zstd_host_compress
+                    --keep-global-symbol=sage_zstd_host_decompress
+                    --keep-global-symbol=sage_zstd_host_is_error
+                    $<TARGET_OBJECTS:sage_zstd_host_obj>
+                    "${SAGE_ZSTD_HOST_OBJ}"
+                DEPENDS sage_zstd_host_obj
+                COMMENT "Localizing host Zstd codec symbols for collision-free libsage_pack"
+            )
+            add_library(sage_zstd_host STATIC "${SAGE_ZSTD_HOST_OBJ}")
+            set_target_properties(sage_zstd_host PROPERTIES LINKER_LANGUAGE C)
+        else()
+            add_library(sage_zstd_host STATIC $<TARGET_OBJECTS:sage_zstd_host_obj>)
+            set_target_properties(sage_zstd_host PROPERTIES LINKER_LANGUAGE C)
+        endif()
+    else()
+        add_library(sage_zstd_host STATIC $<TARGET_OBJECTS:sage_zstd_host_obj>)
+        set_target_properties(sage_zstd_host PROPERTIES LINKER_LANGUAGE C)
+    endif()
+
+    # Deduplicated meshoptimizer encoder target (strictly disjoint from runtime sage_meshopt_dec)
+    file(GLOB SAGE_MESHOPT_ENC_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/src/*.cpp")
+    list(REMOVE_ITEM SAGE_MESHOPT_ENC_SOURCES
+        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/src/allocator.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/src/indexcodec.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/src/meshletcodec.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/src/vertexcodec.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/src/vertexfilter.cpp"
+    )
+    add_library(sage_meshopt_enc STATIC ${SAGE_MESHOPT_ENC_SOURCES})
+    target_include_directories(sage_meshopt_enc PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/meshoptimizer/src>)
+    target_compile_features(sage_meshopt_enc PRIVATE cxx_std_11)
+    set_target_properties(sage_meshopt_enc PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_meshopt_enc)
+    target_link_libraries(sage_meshopt_enc PUBLIC sage_meshopt_dec)
 
     add_library(sage_bc7enc STATIC
         vendor/bc7enc_rdo/bc7enc.cpp
@@ -458,12 +592,12 @@ if(NOT CMAKE_CROSSCOMPILING)
         vendor/bc7enc_rdo/utils.cpp
         vendor/bc7enc_rdo/lodepng.cpp
     )
-    target_include_directories(sage_bc7enc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/bc7enc_rdo)
+    target_include_directories(sage_bc7enc PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/bc7enc_rdo>)
     target_compile_features(sage_bc7enc PRIVATE cxx_std_14)
 
     file(GLOB SAGE_ASTCENC_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/vendor/astc-encoder/Source/astcenc_*.cpp")
     add_library(sage_astcenc STATIC ${SAGE_ASTCENC_SOURCES})
-    target_include_directories(sage_astcenc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor/astc-encoder/Source)
+    target_include_directories(sage_astcenc PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/astc-encoder/Source>)
     target_compile_features(sage_astcenc PRIVATE cxx_std_20)
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$")
         target_compile_definitions(sage_astcenc PRIVATE
@@ -476,17 +610,37 @@ if(NOT CMAKE_CROSSCOMPILING)
             ASTCENC_NEON=0 ASTCENC_SSE=0 ASTCENC_AVX=0 ASTCENC_SVE=0 ASTCENC_POPCNT=0 ASTCENC_F16C=0)
     endif()
 
-    add_executable(sage_pack tools/sage_pack.cpp tools/qoa_host.c src/sage_scene_io.c)
-    target_include_directories(sage_pack PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
-        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/eshi
-        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/cgltf
-        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/xxhash
-        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/qoa
+    # Embeddable host-only incremental build library (libsage_pack.a)
+    add_library(sage_pack_lib STATIC src/sage_pack_lib.cpp)
+    set_target_properties(sage_pack_lib PROPERTIES OUTPUT_NAME sage_pack)
+    target_include_directories(sage_pack_lib
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/vendor/eshi
+            ${CMAKE_CURRENT_SOURCE_DIR}/vendor/cgltf
+            ${CMAKE_CURRENT_SOURCE_DIR}/vendor/xxhash
+            ${CMAKE_CURRENT_SOURCE_DIR}/vendor/qoa
     )
+    target_compile_features(sage_pack_lib PRIVATE cxx_std_17)
+    target_link_libraries(sage_pack_lib
+        PUBLIC
+            sage_asset
+            sage_platform
+        PRIVATE
+            miniaudio
+            sage_lz4_hc
+            sage_zstd_host
+            sage_meshopt_enc
+            sage_bc7enc
+            sage_astcenc
+    )
+
+    # Thin CLI wrapper over libsage_pack
+    add_executable(sage_pack tools/sage_pack.cpp)
     target_compile_features(sage_pack PRIVATE cxx_std_17)
-    target_link_libraries(sage_pack PRIVATE
-        sage_platform miniaudio sage_lz4_hc sage_zstd sage_meshopt sage_bc7enc sage_astcenc)
+    target_link_libraries(sage_pack PRIVATE sage_pack_lib)
 
     # Optional offline Amazon Lumberyard Bistro FBX/DDS -> SAGEBST1 baker (requires Assimp on host)
     find_path(SAGE_ASSIMP_INCLUDE_DIR assimp/Importer.hpp HINTS /opt/homebrew/include /usr/local/include)
@@ -494,11 +648,12 @@ if(NOT CMAKE_CROSSCOMPILING)
     if(SAGE_ASSIMP_INCLUDE_DIR AND SAGE_ASSIMP_LIBRARY)
         add_executable(sage_bistro_bake tools/sage_bistro_bake.cpp)
         target_include_directories(sage_bistro_bake PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
             ${SAGE_ASSIMP_INCLUDE_DIR}
         )
         target_compile_features(sage_bistro_bake PRIVATE cxx_std_17)
-        target_link_libraries(sage_bistro_bake PRIVATE sage_lz4_hc sage_meshopt ${SAGE_ASSIMP_LIBRARY})
+        target_link_libraries(sage_bistro_bake PRIVATE sage_material sage_lz4_hc sage_meshopt_enc ${SAGE_ASSIMP_LIBRARY})
     endif()
 
     set(SAGE_SPRITES_SUBPACK_FILE "${CMAKE_CURRENT_BINARY_DIR}/sprites.sagepack")
@@ -531,6 +686,8 @@ if(NOT CMAKE_CROSSCOMPILING)
             sage_pack
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/terrain_splat.png"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/pbr_showcase.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/materials/demo_materials.mat.ini"
         COMMENT "Packing nested cell_0_0.sagepack (ASTC 4x4 terrain splat + SAGEMSH2 cell LODs)"
         VERBATIM
     )
@@ -571,18 +728,28 @@ if(NOT CMAKE_CROSSCOMPILING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_shadow.frag"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_shadow.frag.glsl330"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_shadow.frag.essl310"
-            --shader shaders/r3d_pbr.vert vert
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.vert"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.vert.glsl330"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.vert.essl310"
-            --shader shaders/r3d_pbr.frag frag
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag.glsl330"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag.essl310"
-            --shader shaders/r3d_pbr_cutout.frag frag
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr_cutout.frag"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr_cutout.frag.glsl330"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr_cutout.frag.essl310"
+            --s2l shaders/r3d_pbr.vert vert
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.vert.s2l"
+            --s2l shaders/r3d_pbr.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag.s2l"
+            --s2l shaders/r3d_pbr_cutout.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag.s2l"
+                "S2L_ALPHA_CUTOUT=1"
+            --s2l shaders/r3d_pbr_trans.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag.s2l"
+                "S2L_TRANSMISSION=1"
+            --s2l shaders/r3d_pbr_sss_diff.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag.s2l"
+                "S2L_SSS_DIFFUSE_ONLY=1"
+            --s2l shaders/r3d_pbr_sss_spec.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag.s2l"
+                "S2L_SSS_SPECULAR_ONLY=1"
+            --s2l shaders/r3d_ssss.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_ssss.frag.s2l"
+            --s2l shaders/r3d_blur.vert vert
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_blur.vert.s2l"
+            --s2l shaders/r3d_blur.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_blur.frag.s2l"
             --shader shaders/r3d_depth.vert vert
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_depth.vert"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_depth.vert.glsl330"
@@ -599,10 +766,8 @@ if(NOT CMAKE_CROSSCOMPILING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.vert"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.vert.glsl330"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.vert.essl310"
-            --shader shaders/r3d_post.frag frag
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.frag"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.frag.glsl330"
-                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.frag.essl310"
+            --s2l shaders/r3d_post.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.frag.s2l"
             --shader shaders/sky_vol.vert vert
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_vol.vert"
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_vol.vert.glsl330"
@@ -649,6 +814,12 @@ if(NOT CMAKE_CROSSCOMPILING)
             --subpack subpacks/sprites.sagepack "${SAGE_SPRITES_SUBPACK_FILE}"
             --subpack subpacks/cell_0_0.sagepack "${SAGE_CELL00_SUBPACK_FILE}"
             --mesh meshes/arena_cube "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
+            --mesh meshes/pbr_showcase "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/pbr_showcase.gltf"
+            --material materials/demo_materials "${CMAKE_CURRENT_SOURCE_DIR}/resources/materials/demo_materials.mat.ini"
+            --material materials/pbr_showcase "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/pbr_showcase.gltf"
+            --bsdf-lut luts/bsdf_ggx_sheen
+            --sss-lut luts/bssrdf_preintegrated
+            --ibl ibl/studio procedural:studio
             ${SAGE_DEMO_COLLIDER_ARGS}
             --audio-bank audio/demo_bank
                 "impact=${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/impact.wav"
@@ -694,14 +865,16 @@ if(NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sprite.frag.essl310"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_shadow.vert"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_shadow.frag"
-            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.vert"
-            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag"
-            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr_cutout.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.vert.s2l"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_pbr.frag.s2l"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_ssss.frag.s2l"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_blur.vert.s2l"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_blur.frag.s2l"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_depth.vert"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.vert"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.frag"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.vert"
-            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.frag"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_post.frag.s2l"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_vol.vert"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_vol.frag"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_comp.vert"
@@ -719,6 +892,8 @@ if(NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_rt_metal.metal"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cloud_map.png"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/pbr_showcase.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/materials/demo_materials.mat.ini"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/impact.wav"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/munch.wav"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/pounce.wav"
@@ -753,13 +928,13 @@ if(SAGE_BUILD_SDL3_DEMO OR SAGE_BUILD_SDL3_AUDIO)
     find_package(SDL3 CONFIG REQUIRED)
 
     add_library(sage_audio_sdl3 STATIC src/sage_audio_sdl3.c)
-    target_include_directories(sage_audio_sdl3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_include_directories(sage_audio_sdl3 PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
     target_compile_features(sage_audio_sdl3 PUBLIC c_std_99)
     set_target_properties(sage_audio_sdl3 PROPERTIES C_EXTENSIONS OFF)
     target_link_libraries(sage_audio_sdl3 PUBLIC sage_audio SDL3::SDL3)
 
     add_library(sage_platform_sdl3 STATIC src/sage_platform_sdl3.c)
-    target_include_directories(sage_platform_sdl3 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_include_directories(sage_platform_sdl3 PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
     target_compile_features(sage_platform_sdl3 PUBLIC c_std_99)
     set_target_properties(sage_platform_sdl3 PROPERTIES C_EXTENSIONS OFF)
     target_link_libraries(sage_platform_sdl3 PUBLIC sage_platform sage_audio_sdl3 SDL3::SDL3)
@@ -896,6 +1071,17 @@ if(SAGE_BUILD_SDL3_DEMO)
     target_link_libraries(sage_bistro_demo PRIVATE sage_platform_sdl3 sage_render3d sage_vfx sage_ui sage_sky sage_asset)
     if(TARGET sage_demo_pack)
         add_dependencies(sage_bistro_demo sage_demo_pack)
+    endif()
+
+    add_executable(sage_material_demo examples/material_demo.cpp)
+    target_compile_features(sage_material_demo PRIVATE cxx_std_11)
+    set_target_properties(sage_material_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_material_demo)
+    target_compile_definitions(sage_material_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_material_demo PRIVATE sage_platform_sdl3 sage_render3d sage_material sage_ui sage_sky sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_material_demo sage_demo_pack)
     endif()
 endif()
 
@@ -1046,6 +1232,100 @@ if(SAGE_BUILD_TESTS)
         add_test(NAME sage_rt_hw_test COMMAND sage_rt_hw_test)
     endif()
 
+    # M18: full-spectrum BSDF/BTDF/random-walk BSSRDF across RT tiers (Cornell exit scene).
+    add_executable(sage_m18_test tests/sage_m18_test.c)
+    target_compile_features(sage_m18_test PRIVATE c_std_99)
+    set_target_properties(sage_m18_test PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(sage_m18_test PRIVATE sage_rt_metal sage_rt sage_material sage_asset sage_gpu sage_jobs sage_ecs)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_m18_test sage_demo_pack)
+        add_test(NAME sage_m18_test
+                 COMMAND sage_m18_test "${CMAKE_CURRENT_BINARY_DIR}" "demo.sagepack")
+    else()
+        add_test(NAME sage_m18_test COMMAND sage_m18_test)
+    endif()
+
+    add_executable(sage_material_test tests/sage_material_test.c)
+    target_compile_features(sage_material_test PRIVATE c_std_99)
+    set_target_properties(sage_material_test PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(sage_material_test PRIVATE sage_render3d sage_material sage_platform sage_ecs)
+    add_test(NAME sage_material_test COMMAND sage_material_test)
+
+    add_executable(sage_headers_c99_test tests/sage_headers_c99_test.c)
+    target_compile_features(sage_headers_c99_test PRIVATE c_std_99)
+    set_target_properties(sage_headers_c99_test PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(sage_headers_c99_test PRIVATE sage_ecs)
+    add_test(NAME sage_headers_c99_test COMMAND sage_headers_c99_test)
+
+    add_executable(sage_headers_cxx17_test tests/sage_headers_cxx17_test.cpp)
+    target_compile_features(sage_headers_cxx17_test PRIVATE cxx_std_17)
+    set_target_properties(sage_headers_cxx17_test PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_headers_cxx17_test)
+    target_link_libraries(sage_headers_cxx17_test PRIVATE sage_ecs)
+    add_test(NAME sage_headers_cxx17_test COMMAND sage_headers_cxx17_test)
+
+    add_executable(sage_gpu_interop_test tests/sage_gpu_interop_test.c)
+    target_compile_features(sage_gpu_interop_test PRIVATE c_std_99)
+    set_target_properties(sage_gpu_interop_test PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(sage_gpu_interop_test PRIVATE sage_render3d sage_asset sage_gpu sage_platform sage_ecs)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_gpu_interop_test sage_demo_pack)
+        add_test(NAME sage_gpu_interop_test
+                 COMMAND sage_gpu_interop_test "${CMAKE_CURRENT_BINARY_DIR}" "demo.sagepack")
+    else()
+        add_test(NAME sage_gpu_interop_test COMMAND sage_gpu_interop_test)
+    endif()
+
+    if(TARGET sage_pack_lib)
+        add_executable(sage_pack_lib_test tests/sage_pack_lib_test.cpp)
+        target_compile_features(sage_pack_lib_test PRIVATE cxx_std_17)
+        target_link_libraries(sage_pack_lib_test PRIVATE sage_pack_lib sage_asset)
+        if(TARGET sage_demo_pack)
+            add_dependencies(sage_pack_lib_test sage_demo_pack)
+        endif()
+        add_test(NAME sage_pack_lib_test
+                 COMMAND sage_pack_lib_test
+                     "${CMAKE_CURRENT_SOURCE_DIR}"
+                     "${CMAKE_CURRENT_BINARY_DIR}"
+                     "demo.sagepack")
+
+        add_executable(sage_m15_test tests/sage_m15_test.cpp)
+        target_compile_features(sage_m15_test PRIVATE cxx_std_17)
+        target_link_libraries(sage_m15_test PRIVATE sage_pack_lib sage_asset sage_material)
+        if(TARGET sage_demo_pack)
+            add_dependencies(sage_m15_test sage_demo_pack)
+        endif()
+        add_test(NAME sage_m15_test
+                 COMMAND sage_m15_test
+                     "${CMAKE_CURRENT_SOURCE_DIR}"
+                     "${CMAKE_CURRENT_BINARY_DIR}"
+                     "demo.sagepack")
+
+        add_executable(sage_m16_test tests/sage_m16_test.cpp)
+        target_compile_features(sage_m16_test PRIVATE cxx_std_17)
+        target_link_libraries(sage_m16_test PRIVATE sage_render3d sage_pack_lib sage_asset sage_material sage_gpu sage_platform sage_ecs)
+        if(TARGET sage_demo_pack)
+            add_dependencies(sage_m16_test sage_demo_pack)
+        endif()
+        add_test(NAME sage_m16_test
+                 COMMAND sage_m16_test
+                     "${CMAKE_CURRENT_SOURCE_DIR}"
+                     "${CMAKE_CURRENT_BINARY_DIR}"
+                     "demo.sagepack")
+
+        add_executable(sage_m17_test tests/sage_m17_test.cpp)
+        target_compile_features(sage_m17_test PRIVATE cxx_std_17)
+        target_link_libraries(sage_m17_test PRIVATE sage_render3d sage_pack_lib sage_asset sage_material sage_gpu sage_platform sage_ecs)
+        if(TARGET sage_demo_pack)
+            add_dependencies(sage_m17_test sage_demo_pack)
+        endif()
+        add_test(NAME sage_m17_test
+                 COMMAND sage_m17_test
+                     "${CMAKE_CURRENT_SOURCE_DIR}"
+                     "${CMAKE_CURRENT_BINARY_DIR}"
+                     "demo.sagepack")
+    endif()
+
     set(SAGE_CORE_ARCHIVE_FILES
         "$<TARGET_FILE:sage_ecs>"
         "$<TARGET_FILE:sage_jobs>"
@@ -1057,6 +1337,7 @@ if(SAGE_BUILD_TESTS)
         "$<TARGET_FILE:miniaudio>"
         "$<TARGET_FILE:sage_audio>"
         "$<TARGET_FILE:sage_platform>"
+        "$<TARGET_FILE:sage_material>"
         "$<TARGET_FILE:sage_lz4>"
         "$<TARGET_FILE:sage_zstd_dec>"
         "$<TARGET_FILE:sage_meshopt_dec>"
@@ -1078,8 +1359,246 @@ if(SAGE_BUILD_TESTS)
     add_test(
         NAME sage_boundary_check
         COMMAND "${CMAKE_COMMAND}"
+            "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
             "-DARCHIVES=${SAGE_CORE_ARCHIVES_ARG}"
             "-DDEMO_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/examples/sdl3_demo.cpp"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_boundaries.cmake"
+    )
+endif()
+
+# ---------------------------------------------------------------------------
+# S0/S2: Dynamically loadable SDK shared libraries (host-only, zero-embed)
+# ---------------------------------------------------------------------------
+# External editors (such as SAGE-Lab) NEVER embed SAGE statically; they ingest
+# versioned sage-sdk-*.zip bundles via Settings/Preferences and dlopen() these
+# shared libraries at runtime alongside the installed static archives + CMake
+# package used by game builds and cross-toolchains (e.g. NIMBUS/KUMO).
+set(SAGE_SDK_ENGINE_DYLIB_REL "")
+set(SAGE_SDK_PACK_DYLIB_REL "")
+set(SAGE_SDK_PACK_CLI_REL "")
+if(APPLE AND NOT CMAKE_CROSSCOMPILING)
+    set(SAGE_SDK_HAS_METAL_RT "true")
+else()
+    set(SAGE_SDK_HAS_METAL_RT "false")
+endif()
+if(SAGE_BUILT_WITH_NIMBUS_SDK)
+    set(SAGE_SDK_BUILT_WITH_NIMBUS_BOOL "true")
+else()
+    set(SAGE_SDK_BUILT_WITH_NIMBUS_BOOL "false")
+endif()
+
+set(SAGE_RUNTIME_CORE_TARGETS
+    sage_ecs sage_jobs sage_profile sage_renderer sage_gpu sage_phys
+    sage_audio sage_platform sage_material sage_asset sage_sky sage_render3d
+    sage_vehicle sage_anim sage_radio sage_rt sage_rt_metal sage_stream
+    sage_ai sage_script sage_ui sage_seq sage_vfx
+)
+
+if(NOT CMAKE_CROSSCOMPILING)
+    add_library(sage_sdk_shared SHARED src/sage_sdk_shared_anchor.c)
+    set_target_properties(sage_sdk_shared PROPERTIES
+        OUTPUT_NAME sage_sdk
+        INSTALL_RPATH "@loader_path"
+        BUILD_WITH_INSTALL_RPATH ON
+    )
+    target_include_directories(sage_sdk_shared
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+    )
+    if(APPLE)
+        foreach(_t IN LISTS SAGE_RUNTIME_CORE_TARGETS)
+            target_link_libraries(sage_sdk_shared PRIVATE "-Wl,-force_load,$<TARGET_FILE:${_t}>")
+        endforeach()
+        target_link_libraries(sage_sdk_shared PRIVATE ${SAGE_RUNTIME_CORE_TARGETS})
+    elseif(UNIX)
+        target_link_libraries(sage_sdk_shared PRIVATE
+            -Wl,--whole-archive ${SAGE_RUNTIME_CORE_TARGETS} -Wl,--no-whole-archive)
+        set_target_properties(sage_sdk_shared PROPERTIES INSTALL_RPATH "\$ORIGIN")
+    else()
+        target_link_libraries(sage_sdk_shared PRIVATE ${SAGE_RUNTIME_CORE_TARGETS})
+    endif()
+
+    add_library(sage_pack_shared SHARED src/sage_sdk_shared_anchor.c)
+    set_target_properties(sage_pack_shared PROPERTIES
+        OUTPUT_NAME sage_pack_shared
+        INSTALL_RPATH "@loader_path"
+        BUILD_WITH_INSTALL_RPATH ON
+    )
+    target_include_directories(sage_pack_shared
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+    )
+    if(APPLE)
+        target_link_libraries(sage_pack_shared PRIVATE
+            "-Wl,-force_load,$<TARGET_FILE:sage_pack_lib>"
+            sage_sdk_shared
+            sage_lz4_hc sage_zstd_host sage_meshopt_enc sage_bc7enc sage_astcenc miniaudio)
+    elseif(UNIX)
+        target_link_libraries(sage_pack_shared PRIVATE
+            -Wl,--whole-archive sage_pack_lib -Wl,--no-whole-archive
+            sage_sdk_shared
+            sage_lz4_hc sage_zstd_host sage_meshopt_enc sage_bc7enc sage_astcenc miniaudio)
+        set_target_properties(sage_pack_shared PROPERTIES INSTALL_RPATH "\$ORIGIN")
+    else()
+        target_link_libraries(sage_pack_shared PRIVATE sage_pack_lib sage_sdk_shared)
+    endif()
+    # -force_load $<TARGET_FILE:...> is a raw link flag, so CMake does not infer
+    # the build-order edge; without this, parallel builds race libsage_pack.a.
+    add_dependencies(sage_pack_shared sage_pack_lib)
+
+    set(SAGE_SDK_ENGINE_DYLIB_REL "lib/${CMAKE_SHARED_LIBRARY_PREFIX}sage_sdk${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    set(SAGE_SDK_PACK_DYLIB_REL "lib/${CMAKE_SHARED_LIBRARY_PREFIX}sage_pack_shared${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    set(SAGE_SDK_PACK_CLI_REL "bin/sage_pack${CMAKE_EXECUTABLE_SUFFIX}")
+endif()
+
+# ---------------------------------------------------------------------------
+# S0: Versioned SAGE SDK Pack install() rules, CMake package & .zip bundler
+# ---------------------------------------------------------------------------
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+# Hardened public C99 SDK header surface (strictly excludes demo/internal headers:
+# kumo_pong_spv.h, sage_pong_shaders.h, sage_bistro_format.h).
+set(SAGE_PUBLIC_HEADERS
+    include/sage/sage_ai.h
+    include/sage/sage_anim.h
+    include/sage/sage_asset.h
+    include/sage/sage_audio.h
+    include/sage/sage_audio_sdl3.h
+    include/sage/sage_build_info.h
+    include/sage/sage_denoise.h
+    include/sage/sage_ecs.h
+    include/sage/sage_gpu.h
+    include/sage/sage_jobs.h
+    include/sage/sage_material.h
+    include/sage/sage_npu_contract.h
+    include/sage/sage_pack.h
+    include/sage/sage_phys.h
+    include/sage/sage_platform.h
+    include/sage/sage_platform_kumo.h
+    include/sage/sage_platform_sdl3.h
+    include/sage/sage_profile.h
+    include/sage/sage_radio.h
+    include/sage/sage_render3d.h
+    include/sage/sage_renderer.h
+    include/sage/sage_rt.h
+    include/sage/sage_rt_hw.h
+    include/sage/sage_script.h
+    include/sage/sage_seq.h
+    include/sage/sage_sky.h
+    include/sage/sage_stream.h
+    include/sage/sage_ui.h
+    include/sage/sage_vehicle.h
+    include/sage/sage_vfx.h
+)
+
+set(SAGE_EXPORT_TARGETS
+    ${SAGE_RUNTIME_CORE_TARGETS}
+    eshi_core
+    miniaudio
+    sage_lz4
+    sage_zstd_dec
+    sage_meshopt_dec
+)
+if(SAGE_PHYSICS_BACKEND_UPPER STREQUAL "JOLT")
+    list(APPEND SAGE_EXPORT_TARGETS Jolt)
+elseif(SAGE_PHYSICS_BACKEND_UPPER STREQUAL "BULLET")
+    list(APPEND SAGE_EXPORT_TARGETS BulletDynamics BulletCollision LinearMath)
+endif()
+if(NOT CMAKE_CROSSCOMPILING)
+    list(APPEND SAGE_EXPORT_TARGETS
+        sage_lz4_hc
+        sage_zstd_host
+        sage_meshopt_enc
+        sage_bc7enc
+        sage_astcenc
+        sage_pack_lib
+        sage_sdk_shared
+        sage_pack_shared
+    )
+endif()
+if(TARGET sage_platform_sdl3)
+    list(APPEND SAGE_EXPORT_TARGETS sage_audio_sdl3 sage_platform_sdl3)
+endif()
+
+install(TARGETS ${SAGE_EXPORT_TARGETS}
+    EXPORT SAGETargets
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+)
+if(TARGET sage_pack)
+    install(TARGETS sage_pack RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
+
+install(FILES ${SAGE_PUBLIC_HEADERS} DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/sage")
+install(FILES LICENSE DESTINATION ".")
+install(FILES vendor/README.md
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/sage"
+    RENAME "THIRD_PARTY_NOTICES.md"
+)
+install(FILES docs/ASSET_PACK_V2.md
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/sage/format-spec"
+)
+
+configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/SAGEConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/SAGEConfig.cmake"
+    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/SAGE"
+)
+write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/SAGEConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion
+)
+install(EXPORT SAGETargets
+    FILE SAGETargets.cmake
+    NAMESPACE SAGE::
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/SAGE"
+)
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/SAGEConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/SAGEConfigVersion.cmake"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/SAGE"
+)
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GenerateSdkManifest.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/GenerateSdkManifest.cmake"
+    @ONLY
+)
+install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/GenerateSdkManifest.cmake")
+
+# Versioned self-contained SDK .zip bundle target (ready for SAGE-Lab zip ingestion!)
+set(SAGE_SDK_STAGE_DIR "${CMAKE_CURRENT_BINARY_DIR}/sage-sdk")
+set(SAGE_SDK_ZIP_FILE "${CMAKE_CURRENT_BINARY_DIR}/sage-sdk-${PROJECT_VERSION}-${SAGE_TARGET_TRIPLE}.zip")
+add_custom_target(sage_sdk_zip
+    COMMAND "${CMAKE_COMMAND}" -E remove_directory "${SAGE_SDK_STAGE_DIR}"
+    COMMAND "${CMAKE_COMMAND}" --install "${CMAKE_CURRENT_BINARY_DIR}" --prefix "${SAGE_SDK_STAGE_DIR}"
+    COMMAND "${CMAKE_COMMAND}" -E rm -f "${SAGE_SDK_ZIP_FILE}"
+    COMMAND "${CMAKE_COMMAND}" -E chdir "${SAGE_SDK_STAGE_DIR}"
+        "${CMAKE_COMMAND}" -E tar cf "${SAGE_SDK_ZIP_FILE}" --format=zip .
+    DEPENDS ${SAGE_EXPORT_TARGETS} $<$<TARGET_EXISTS:sage_pack>:sage_pack>
+    COMMENT "Packaging versioned SAGE SDK pack: ${SAGE_SDK_ZIP_FILE}"
+)
+
+if(SAGE_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
+    # Zero-embed dynamic loader consumer (links ZERO SAGE libraries at build time!)
+    add_executable(sdk_consumer_dlopen tests/sdk_consumer_dlopen.cpp)
+    target_compile_features(sdk_consumer_dlopen PRIVATE cxx_std_17)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(sdk_consumer_dlopen PRIVATE ${CMAKE_DL_LIBS})
+    endif()
+
+    add_test(
+        NAME sage_sdk_smoke_test
+        COMMAND "${CMAKE_COMMAND}"
+            "-DBUILD_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+            "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            "-DSDK_ZIP=${SAGE_SDK_ZIP_FILE}"
+            "-DDLOPEN_BIN=$<TARGET_FILE:sdk_consumer_dlopen>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sdk_smoke_test.cmake"
     )
 endif()

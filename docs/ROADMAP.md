@@ -51,6 +51,10 @@ pins down concrete requirements that shape M1–M4:
   strict **128 MiB** ceiling, and `panvk` currently has no BO cache (per-frame
   `VkImage` create/destroy churns native buffers). M2/M3 therefore **pool and
   reuse** persistent `VkImage`/`VkBuffer` allocations and pack **ASTC** textures.
+  *(Scope note: 128 MiB is the **KUMO deployment/runtime** ceiling, not a
+  desktop authoring cap — external tools such as SAGE-Lab configure an elevated
+  `memory_budget_bytes` while optionally tracking 128 MiB as a target telemetry
+  warning; see S1 below.)*
 - **Queue & memory model:** 1 queue family of 1 `VkQueue` backed by 3 CSF
   subqueues (vertex/tiler, fragment, compute), emulated
   `VK_KHR_timeline_semaphore`, and host-visible memory that is always coherent
@@ -664,6 +668,335 @@ truth (**25.21 dB** vs CPU oracle); **18/18 CTests** + **26-archive**
 `sage_boundary_check` pass on macOS and **live KUMO QEMU**
 (`/Volumes/V93/nimbus-sdk/current`).
 
+### M14–M20 — Physically Based Materials, Unified Render-Mesh Collision & 3-Tier Fluids
+
+Tracked in detail in [docs/MATERIALS_ROADMAP.md](MATERIALS_ROADMAP.md):
+
+- **M14 *(Complete)*:** Unified material registry (`sage_material`), presets, `SAGEMTL1` binary format, and pure-C99 BSDF/BRDF/BTDF/BSSRDF reference math core.
+- **M15 *(Complete)*:** Offline `SAGEMTL1` packing (`.mat.ini` + all 11 glTF 2.0 `KHR_materials_*` extensions), `SAGE_ASSET_MATERIAL = 11` with live hot reload, backwards-compatible `SAGEMSH2` per-submesh/per-triangle `material_id` streams, precomputed 32×32 `RGBA16F` GGX DFG + Charlie sheen LUT (`luts/bsdf_ggx_sheen`), and physically tagged Bistro `SAGEMTL1` baking/loading.
+- **M16 *(Complete)*:** Real-time raster Disney/OpenPBR uber-shader (anisotropic GGX, Kulla-Conty multiscattering LUT, F82 metals, clearcoat, Charlie sheen, Belcour-Barla iridescence) + lazy half-res Kawase BTDF transmission/dispersion pass in `sage_render3d`, folded with **single-source S2L shader transpiler** (`--s2l` → SPIR-V / GLSL 330 / ESSL 310), **convolved HDRI IBL** (`SAGEIBL1`, `SAGE_ASSET_IBL = 12`), **AP1 ACES Filmic** tonemapping, and Grade 1 Ink `sage_bsdf_eval()` parity (**26/26 CTests** + Apple M4 Pro Vulkan verified at 4.01 MiB VRAM).
+- **M17 *(Complete)*:** Two-tier BSSRDF subsurface scattering in `sage_render3d` — Desktop Separable Jimenez (2015) Christensen-Burley H+V SSSS with additive `ONE+ONE` crisp specular recombine + Mali-G610 zero-writeback Mobile On-Tile Pre-Integrated Burley Curvature LUT (`luts/bssrdf_preintegrated`, 32×32 `RGBA16F`, 8 KiB) + exact metric shadow-map thickness backlit translucency + interactive `sage_material_demo` (thin-eared bust, shader-ball torus, 20-preset gallery, live `sage_ui` inspector, white-furnace mode; **0.223 ms GPU @ 1280×720**, **27/27 CTests**).
+- **M18 *(Complete)*:** Full-spectrum BSDF/BTDF/random-walk BSSRDF across all `sage_rt` & `sage_rt_hw` tiers — shared 256-byte `SageMaterialGpu` table on CPU / Vulkan Compute / `ray_query` / Metal 3 / CUDA, nested-IOR + per-medium Beer-Lambert BTDF with Cauchy dispersion, spectral-MIS random-walk BSSRDF, and lobe-separated SVGF guides; `sage_m18_test` Cornell exit scene passes ≥ 30 dB (**Metal 3 vs CPU 45.48 dB**, Vulkan Compute at float-rounding parity) with **28/28 CTests**.
+- **M19 *(Stretch R&D)*:** Unified render-mesh collision exploration (exact closed-mesh inertia, per-triangle materials, exact-source convex decomposition, shared `SAGESDF1` dual-mesh contacts, and direct BVH tri-vs-tri benchmarks for dynamic concave piles like Suzanne).
+- **M20:** Three-tier fluid & volumetric simulation (`sage_fluid`): Tier 1 SPlisHSPlasH (MIT) / spatial-hash PBF-SPH (inspired by The Fluid Toy, MIT), Tier 2 NVIDIA PhysX Flow (`NvFlow`, BSD-3-Clause) Vulkan gameplay fire/smoke, and Tier 3 cinematic VDB playback (`SAGEVDB1` open core + optional `ZibraVDB` plugin).
+
+---
+
+## SAGE-Lab / Mochibu (餅部) Engine Prerequisites (`S0`–`S6`)
+
+> **Parallel track — land ahead of / alongside M15–M20** (retrofitting GUIDs,
+> reflective schemas, and incremental packing after M20 is expensive).
+>
+> **SAGE-Lab** (*Mochibu*, 餅部 — tracked in its own MPL-2.0 repository) **never
+> embeds SAGE at compile time**. Instead, SAGE publishes **versioned,
+> hash-stamped SDK `.zip` packs (`sage-sdk-<ver>-<triple>.zip`)** containing
+> `sage-sdk.json`, dynamically loadable shared libraries (`libsage_sdk.dylib`,
+> `libsage_pack_shared.dylib`), static archives + `SAGEConfig.cmake`, and
+> `bin/sage_pack`. SAGE-Lab ingests and inspects SDK `.zip` bundles (and
+> cross-toolchains such as **NIMBUS / KUMO**) at runtime via its
+> Settings/Preferences UI, allowing multiple engine versions and target
+> toolchains side by side. The dependency arrow is strictly one-way
+> (`SAGE-Lab → ingested SAGE SDK zip`, never `SAGE → SAGE-Lab`). No editor or
+> copyleft code ever enters this repository or exported game binaries.
+
+| Milestone | Scope | Unblocks Lab | Recommended Timing | Status / Priority |
+| --- | --- | --- | --- | --- |
+| **S0** | Permissive `LICENSE`, license/boundary gate, versioned `sage-sdk/` install & `.zip` pack + `dlopen` dylibs | **E0** (SDK zip ingest + skeleton) | Before E0 | **Complete** |
+| **S1** | `sage_gpu` Vulkan interop, multi-target/swapchain viewports & authoring VRAM budget | **E0**, **E5** (previews) | Before E0 | **Complete** |
+| **S2** | `libsage_pack` incremental build library, symbol dedup & `SAGEPAK2` enumeration | **E1** (project + asset browser) | Alongside **M15** | **Complete** |
+| **S3** | Persistent `SageGuid`, entity hierarchy, `SageAllocator` ECS & `SAGEBIN1` scenes | **E2** (viewport, gizmos, undo) | Before large scenes / **M16** | Required for E2 |
+| **S4** | Editor-reflective `SAGEBIN1` schemas (`SCHM` + strippable `META` chunk + writer) | **E3** (reflective inspector) | Before **M17** | Required for E3 |
+| **S5** | PIE sim/render split, unified tick snapshots/replay scrubbing & live asset reload | **E4** (PIE + timeline) | Alongside **M17–M18** | Required for E4 |
+| **S6** | `SageConsoleOps` platform vtable & permissive standalone `sage_player` template | **E6** (export + console plugins) | Before E6 (M20 adds `SAGEVDB1`) | Required for E6 |
+
+### S0 — Permissive Licensing, Boundary Gate & Versioned `sage-sdk` Install Pack  *(Complete — Unblocks E0)*
+
+Establish the legal and packaging contract so external consumers ingest a
+published, hash-stamped SDK artifact (directory or `.zip` bundle) at runtime or
+build time rather than embedding SAGE's working tree.
+
+- [x] **Commit a top-level permissive `LICENSE` file:** Added Apache-2.0
+      [LICENSE](../LICENSE) at repo root and standardized
+      `/* SPDX-License-Identifier: Apache-2.0 */` headers across
+      `include/sage/*.h`.
+- [x] **Extend `sage_boundary_check` ([tests/check_boundaries.cmake](../tests/check_boundaries.cmake))
+      into a license manifest & reverse-dependency gate:**
+      - Verifies every directory under `vendor/` is listed in
+        [vendor/README.md](../vendor/README.md) with an allow-listed permissive
+        license (`MIT`, `MIT-0`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`,
+        `zlib`, public domain), has a non-copyleft license file, and fails CI on
+        copyleft markers (`GPL`, `LGPL`, `AGPL`, `MPL`) inside `vendor/`,
+        `include/`, or `src/`.
+      - Fails CI if any core archive or public header references editor symbols
+        (`sagelab_`, `mochibu_`, `ImGui::`) or private `vendor/` includes.
+      - Preserves existing checks (`-fno-exceptions -fno-rtti`, no `SDL_`, no
+        `<iostream>`, no `fopen` in `libsage_asset.a`) across all 27 core archives.
+- [x] **Harden the public C99 header surface (`include/sage/`):**
+      - Excludes demo/internal headers (`kumo_pong_spv.h`, `sage_pong_shaders.h`,
+        `sage_bistro_format.h`) from the installed SDK header set (`SAGE_PUBLIC_HEADERS`).
+      - Added `sage_headers_c99_test` and `sage_headers_cxx17_test` verifying
+        every installed header parses cleanly as strict ISO C99 and C++17.
+      - Added engine semver & ABI macros (`SAGE_VERSION_MAJOR/MINOR/PATCH`,
+        `SAGE_SDK_ABI_VERSION`) plus runtime getters (`sage_version_string`,
+        `sage_sdk_abi_version`, `sage_git_sha_string`, `sage_target_triple_string`)
+        to [sage_build_info.h](../include/sage/sage_build_info.h).
+- [x] **Add CMake `install()` rules, loadable runtime dylibs, `sage-sdk.json` manifest & `.zip` bundler ([CMakeLists.txt](../CMakeLists.txt)):**
+      - Exports `SAGEConfig.cmake` / `SAGETargets.cmake` (`SAGE::*`) plus
+        dynamically loadable `libsage_sdk.dylib` and `libsage_pack_shared.dylib`
+        for zero-embed runtime `dlopen()` ingestion by SAGE-Lab.
+      - Emits the versioned SDK layout + **`sage-sdk.json`** (semver, ABI, git
+        SHA, target triple, physics backend, runtime dylib/CLI paths, toolchain
+        metadata, capability flags, format magic/version table, and per-file
+        SHA-256 content manifest) and packages `sage-sdk-<ver>-<triple>.zip` via
+        the `sage_sdk_zip` target.
+      - Added `sage_sdk_smoke_test` verifying zip extraction, strict JSON +
+        SHA-256 integrity, zero-embed `dlopen()` consumer (`sdk_consumer_dlopen`),
+        and out-of-tree CMake C++17 consumer (`tests/sdk_consumer_cmake/`).
+
+**Exit:** Met — `sage_sdk_zip` produces a self-contained, hash-stamped
+`sage-sdk-0.14.0-<triple>.zip` bundle with `sage-sdk.json` and `LICENSE`;
+`sage_boundary_check`, `sage_headers_c99_test`, `sage_headers_cxx17_test`, and
+`sage_sdk_smoke_test` (both zero-embed `dlopen()` and out-of-tree CMake) pass.
+
+### S1 — `sage_gpu` Interop, Multi-Viewport Support & Authoring Budget  *(Complete — Unblocks E0 & E5)*
+
+Enable an external desktop UI host (Dear ImGui docking + SDL3) to composite
+2–4 live `SageRender3D` viewports, asset thumbnails, and material previews on
+a single GPU device with zero CPU readback while leaving KUMO's 128 MiB path
+untouched.
+
+- [x] **Native Vulkan device & texture interop ([sage_gpu.h](../include/sage/sage_gpu.h),
+      `src/sage_gpu_vk.c`):**
+      - Exposes opaque C99 interop queries (`sage_gpu_vk_get_interop_info`,
+        `sage_gpu_vk_get_texture_interop`, `sage_gpu_vk_get_sampler_interop`),
+        explicit `sage_gpu_texture_transition_for_sampling()`, and
+        `sage_gpu_cmd_invoke_native_pass_hook()` with zero `<vulkan/vulkan.h>`
+        headers exposed.
+- [x] **Expose `SageRender3D` offscreen output textures ([sage_render3d.h](../include/sage/sage_render3d.h),
+      [src/sage_render3d.c](../src/sage_render3d.c)):**
+      - `tex_out_rgba8` now carries `SAGE_GPU_TEXTURE_SAMPLED`, exposed via
+        `sage_r3d_output_texture()`, `sage_r3d_hdr_texture()`, and
+        `sage_r3d_output_sampler()`.
+      - Added `sage_r3d_render_in_frame()`, `sage_r3d_set_output_target()`, and
+        `sage_r3d_set_swapchain()` so multiple independent `SageRender3D`
+        viewports + thumbnail previews render concurrently on one shared
+        `SageGpuDevice` inside a single GPU frame.
+- [x] **Multi-swapchain handle API (`sage_gpu_vk.c`, `sage_gpu_gl.c`, `sage_gpu_ink.c`):**
+      - Added explicit `SageGpuSwapchain` handles (`sage_gpu_swapchain_create`,
+        `sage_gpu_swapchain_resize_handle`, `sage_gpu_swapchain_destroy`,
+        `sage_gpu_swapchain_get_size`) and `SageGpuRenderPassBegin::swapchain`.
+- [x] **Separate deployment vs. authoring VRAM budgets & lift fixed pool caps:**
+      - Added `SageGpuBudgetProfile` (`SAGE_BUDGET_KUMO_128M`,
+        `SAGE_BUDGET_AUTHORING`, `SAGE_BUDGET_UNLIMITED`), non-fatal
+        `warning_budget_bytes` / `warning_budget_exceeded` telemetry,
+        configurable pool caps in `SageGpuDeviceConfig`, expanded
+        `SageRender3D` limits (`1024` meshes / `2048` textures / `16384` debug
+        lines), and `disable_mip_bias_downgrade` opt-out for authoring.
+- [x] **External SDL3 window embedding ([sage_platform_sdl3.h](../include/sage/sage_platform_sdl3.h)):**
+      - Added `external_window`, `external_gl_context`, `external_event_loop`
+        in `SageSdl3Config`, plus `sage_platform_sdl3_attach_window()` and
+        `sage_platform_sdl3_fill_gpu_hooks()`.
+
+**Exit:** Met — `sage_gpu_interop_test` verifies 3 concurrent viewports on one
+`SageGpuDevice` in a single frame, authoring VRAM profile + warning threshold
+vs. strict KUMO cap, multi-swapchain handles, and Vulkan interop hooks.
+
+### S2 — Incremental Build Library (`libsage_pack`) & Archive Enumeration  *(Complete — Unblocks E1)*
+
+Turn the batch `sage_pack` CLI into an embeddable, dependency-tracked host
+library that safely links alongside runtime `libsage_asset.a` (and loads via
+`libsage_pack_shared.dylib`) inside the same process.
+
+- [x] **Eliminate host vs. runtime duplicate-symbol collisions
+      ([CMakeLists.txt](../CMakeLists.txt), [tools/sage_zstd_host.c](../tools/sage_zstd_host.c)):**
+      - Split `sage_meshopt_enc` (disjoint from runtime `sage_meshopt_dec`),
+        localized host Zstd symbols into `sage_zstd_host` (exporting only
+        `sage_zstd_host_*`), and linked `libsage_pack` directly against
+        `sage_asset` (removing duplicate `sage_crc32`, `qoa_host.c`, and
+        `sage_scene_io.c`).
+- [x] **Extract `libsage_pack` ([include/sage/sage_pack.h](../include/sage/sage_pack.h),
+      [src/sage_pack_lib.cpp](../src/sage_pack_lib.cpp)):**
+      - Reduced [tools/sage_pack.cpp](../tools/sage_pack.cpp) to a thin CLI
+        wrapper over `libsage_pack` (strictly host-only; never in KUMO core
+        archives).
+      - Added persistent binary dependency & XXH64/mtime cache (`cache_dir`),
+        shader `#include` & glTF external buffer/image URI tracking,
+        parallel cooking (`worker_threads`), structured diagnostics &
+        progress/cancellation callbacks, explicit `glslc_path`, broadened
+        `stb_image` decoding (PNG/JPEG/TGA/BMP/HDR), and lightweight
+        hash-guarded delta patch overlays (`sage_pack_build_delta_patch()`).
+- [x] **`SAGEPAK2` entry & cold-trailer enumeration ([sage_asset.h](../include/sage/sage_asset.h)):**
+      - Added `sage_asset_pack_count()`, `sage_asset_pack_info()`,
+        `sage_asset_enumerate_entries()`, `sage_asset_entry_info()` (reading
+        unhashed paths from cold debug string trailers via `SageVfs` with zero
+        `fopen()` calls), `sage_asset_unmount_pack()`, and `sage_asset_reload()`.
+
+**Exit:** Met — `sage_pack_lib_test` links both `libsage_asset` and
+`libsage_pack` with zero duplicate symbols, enumerates all 38 `demo.sagepack`
+entries with cold-trailer paths, verifies 3/4 incremental cache hits on a
+single `.ini` edit, and live-reloads a delta `.sagepack` patch overlay.
+
+### S3 — Persistent `SageGuid`, Scene Hierarchy & `SAGEBIN1` Scenes  *(Unblocks E2; land before large scenes)*
+
+Replace ephemeral handle-only identity with persistent GUIDs and deterministic,
+self-describing scene serialization before M16–M20 accumulate large authored
+scenes.
+
+- [ ] **Introduce 128-bit `SageGuid` (`include/sage/sage_guid.h`, pure C99 POD):**
+      - `SageEntity` (`uint32_t`, 20-bit index + 12-bit generation) and
+        `SageAssetHandle` (`uint64_t`) are runtime-scoped. Add `SageGuid`
+        (`uint64_t lo, hi;`, `SAGE_GUID_NULL`, random & deterministic
+        name+seed constructors, canonical UUID string parse/format, compare/hash).
+      - Add dense `SageGuid ↔ SageEntity` lookup in `sage_ecs`
+        (`sage_ecs_entity_create_with_guid`, `sage_ecs_entity_guid`,
+        `sage_ecs_entity_find_by_guid`) so undo/redo, prefab overrides, and
+        cross-entity links survive entity deletion/recreation and reload.
+      - Store persistent asset `SageGuid` in `SAGEPAK2` metadata / cold trailer
+        so moving or renaming an asset file preserves scene/material links.
+- [ ] **Parent-child hierarchy & entity labels (`sage_ecs.h`):**
+      - `sage_ecs` currently stores flat pools (`Transform`, `RenderBinding`,
+        `PhysicsBody`, `AudioTrigger`) with no parent link or display name. Add
+        a compact `SageHierarchy` component (`parent`, `first_child`,
+        `next_sibling`, cycle-checked reparenting, local → world `SageTransform`
+        propagation) and an optional cold entity-label/tag table for outliners.
+- [ ] **Wire `SageAllocator` into `sage_ecs` ([src/sage_ecs.c](../src/sage_ecs.c)):**
+      - `sage_ecs_world_create()` currently calls raw `malloc`/`calloc`/`free`.
+        Add `sage_ecs_world_create_ex(const SageWorldConfig*, const SageAllocator*)`
+        (keeping `sage_ecs_world_create` as a default-allocator wrapper) so
+        in-process play-in-editor worlds are arena-isolated and leak-checked.
+- [ ] **Upgrade scene serialization from `SAGESCN1` to `SAGEBIN1`
+      ([src/sage_scene_io.c](../src/sage_scene_io.c)):**
+      - Current `sage_scene_serialize()` dumps 4 raw component structs sorted by
+        ephemeral `SageEntity` (including runtime `SagePhysicsBody::backend_handle`).
+      - Emit self-describing, little-endian **`SAGEBIN1`** scenes sorted
+        canonically by **`SageGuid`**, stripping runtime-only fields, covering
+        hierarchy, labels, asset GUID references (meshes, `SAGEMTL1` materials,
+        lights, cameras, audio cues, scripts, sequences, colliders), and
+        guaranteeing byte-identical save → load → save round-trips (retaining
+        legacy `SAGESCN1` read compatibility where needed).
+- [ ] **Entity picking helper (`sage_render3d` / `sage_phys`):**
+      - Provide ray-vs-entity picking (render AABB/mesh bounds + optional
+        physics colliders) returning `SageGuid`/`SageEntity` + hit distance, or
+        an optional offscreen `R32_UINT` ID pass for gizmo/viewport selection.
+
+**Exit:** Headless `sage_scene_test` creates, reparents, deletes, and recreates
+entities by `SageGuid`, verifies byte-identical `SAGEBIN1` round-trips, and
+confirms 0 leaked bytes via a tracking `SageAllocator` across repeated world
+create/destroy cycles.
+
+### S4 — Editor-Reflective `SAGEBIN1` Schemas (`SCHM` + `META`)  *(Unblocks E3)*
+
+Give `SAGEBIN1` one source of truth driving property panels, validation, and
+documentation without bloating shipping KUMO runtime archives.
+
+- [ ] **Extend `SageSchemaFieldType` & add mutable write/serialize API
+      ([sage_asset.h](../include/sage/sage_asset.h)):**
+      - Expand beyond `{U32, I32, F32, STR}` to cover `BOOL`, `I64`, `U64`,
+        `F64`, `VEC2`, `VEC3`, `VEC4`, `QUAT`, `COLOR_RGB`, `COLOR_RGBA`,
+        `ENUM_U32`, `FLAGS_U32`, `GUID`, and `ASSET_REF`.
+      - Add `sage_schema_write_*` / schema serializer helpers so edited
+        `SAGEBIN1` blobs can be validated and written back deterministically.
+- [ ] **Add optional, strippable `META` IFF chunk to `SAGEBIN1`:**
+      - `SageSchemaStructDesc` and `SageSchemaFieldDesc` currently store only
+        `uint64_t name_hash` — zero unhashed human-readable names exist in
+        `SCHM`. Keep `SCHM`/`DATA` compact and backwards-compatible, and add an
+        optional **`META`** chunk (indexing `STRS`, strippable via `--strip-meta`
+        for shipping/KUMO packs) storing per-struct/per-field:
+        - unhashed `name` and `display_name` offsets,
+        - `min`, `max`, `step`, and default value offset,
+        - `enum_choices` (label/value table for enums & bitflag masks),
+        - `units` (`"m"`, `"s"`, `"rad"`, `"deg"`, `"kg"`, `"K"`), `tooltip`, and
+          `category`,
+        - hint flags (`READONLY`, `HIDDEN`, `SLIDER`, `COLOR_SRGB`/`LINEAR`/`HDR`,
+          `ANGLE_RAD_AS_DEG`, `ASSET_TYPE_FILTER`).
+- [ ] **Schema validation & built-in engine reflection descriptors:**
+      - Add `sage_schema_validate()` checking numeric bounds, enum values, and
+        layout signatures, and lift `SAGE_ASSET_MAX_SCHEMA_STRUCTS` (`32`) if
+        exceeded.
+      - Register schema descriptors for core engine types (`SageTransform`,
+        `SagePhysicsBody`, `SageAudioTrigger`, `SageCamera3D`, `SageSunLight3D`,
+        `SagePointLight3D`, `SagePostConfig3D`, `SageMaterialDesc`, `SageSky`
+        timecycle, `SageRadio` config).
+      - Teach `libsage_pack`'s INI compiler reflection annotations (`@range`,
+        `@step`, `@enum`, `@units`, `@tooltip`, `@category`, `@color`,
+        `@readonly`).
+
+**Exit:** All shipped `SAGEBIN1` schemas expose unhashed names + `META` UI
+hints, reject out-of-range values via `sage_schema_validate()`, round-trip
+through edit → serialize → load, and strip cleanly to zero runtime overhead on
+KUMO packs.
+
+### S5 — Play-in-Editor Lifecycle & Deterministic Timeline Scrubbing  *(Unblocks E4)*
+
+Close the gap between SAGE's existing input-stream determinism tests and full
+in-process play/pause/step/rewind inside an editor host.
+
+- [ ] **Unified deterministic tick snapshot & rollback API:**
+      - Add save/restore snapshot hooks across `SageWorld` (`sage_ecs`),
+        `SagePhysicsWorld` (Jolt & Bullet3 dynamic body velocities, sleep
+        states, constraints), `SageScriptVm` (globals + active fiber stacks /
+        wait timers), `SageSeq` playheads, and `SageSky` simulation clock.
+      - Provide a pure-C99 `SageReplayLog` ring buffer pairing periodic
+        keyframe snapshots (every *N* ticks) with per-tick `SageInput` records
+        so scrubbing to tick *T* restores the nearest keyframe ≤ *T* and
+        deterministically steps forward to *T*.
+- [ ] **Decouple simulation ticking from rendering (`sage_app` / `sage_platform.h`):**
+      - `sage_app_step()` currently combines input poll, simulation, audio,
+        render, and present. Expose clean host controls for **Play / Pause /
+        Single-Step** so an editor paused at tick *T* keeps rendering live
+        camera orbits, gizmos, and inspector edits at 60–120 Hz without
+        advancing `simulation_tick` (plus audio mute/pause helpers).
+- [ ] **Complete live hot-reload hooks for authoring:**
+      - Pair existing `sage_script_hot_reload()` and
+        `sage_asset_check_hot_reload()` with live in-place reload for
+        `SAGEMTL1` material library upserts (preserving material IDs),
+        `SAGEBIN1` configs (`timecycle`, `radio`), `SAGETEX1` textures, and
+        affected `SageRender3D` graphics/compute pipelines when
+        `sage_asset_reload_generation()` increments.
+
+**Exit:** Headless test runs 300 ticks of physics + script + sequencer, rewinds
+to tick 120 via `SageReplayLog`, inspects bit-identical entity state, resumes
+to tick 300, and matches the original tick-300 hash on both Jolt and Bullet3.
+
+### S6 — `SageConsoleOps` Platform Vtable & Standalone Player Target  *(Unblocks E6)*
+
+Publish the open socket so licensed studios or porting houses can attach
+NDA-gated console backends out-of-tree without forking SAGE or SAGE-Lab.
+
+- [ ] **Formalize `SageConsoleOps` / `SagePlatformLayer`
+      (`include/sage/sage_platform_console.h`):**
+      - Extend the `SagePlatformOps` ([sage_platform.h](../include/sage/sage_platform.h))
+        and KUMO adapter (`sage_platform_kumo.h`) pattern with a versioned,
+        zero-NDA C99 vtable (`abi_version`, `struct_size`, nullable sub-tables):
+        - **Lifecycle & certification:** suspend/resume, constrained/focus mode,
+          power/thermal alerts, memory-pressure callback, diagnostic sink.
+        - **Save data & accounts:** slot/user-scoped async mount/read/write/commit
+          (quota-aware, no ambient POSIX paths).
+        - **Input extras:** player-slot assignment, disconnect notifications,
+          haptics/rumble, motion/gyro capability hooks.
+        - **Achievements / stats & presence:** opaque ID unlock/progress hooks.
+        - **Audio/video capabilities:** HDR output metadata, docked/handheld
+          resolution-change events.
+        - **Networking transport seam:** null-defaulted placeholder table
+          reserved for future multiplayer without breaking ABI.
+      - Provide a built-in no-op desktop stub (`sage_console_ops_stub()`) and
+        `sage_console_ops_test` verifying dispatch and null-safety with **zero**
+        proprietary SDK code in-tree.
+- [ ] **Ship a permissive standalone player (`sage_player`) in `sage-sdk/`:**
+      - Package a minimal configurable player binary (`sage-sdk/bin/sage_player`
+        and/or `libsage_player_main.a`, plus optional cross-compiled KUMO
+        template) that mounts a `.sagepack`, loads an entry `SAGEBIN1` scene,
+        and launches startup user scripts purely via `SageVfs` — containing zero
+        editor code.
+- [ ] **Register `SAGEVDB1` when M20 lands:**
+      - Expose `SAGEVDB1` magic/version and `has_vdb1: true` in `sage-sdk.json`
+        upon M20 completion so Lab E5 volume previews are capability-gated and
+        never block E0–E4.
+
+**Exit:** `sage_console_ops_test` validates versioned registration, lifecycle,
+and save-data dispatch against the reference stub; `sage_player` boots a packed
+scene and renders a golden frame while passing `sage_boundary_check`.
+
 ---
 
 ## Cross-cutting tracks (every milestone)
@@ -672,11 +1005,14 @@ truth (**25.21 dB** vs CPU oracle); **18/18 CTests** + **26-archive**
   and `SageAllocator` / `SageVfs` compliance checked in CI.
 - **Testing:** CTest unit suites per subsystem, deterministic Ink golden-image
   diffs against Vulkan/GLES, and physics replay hashes.
-- **Licensing hygiene:** every vendored library recorded in
-  [vendor/README.md](../vendor/README.md) with upstream commit and permissive
-  license.
+- **Licensing hygiene & one-way SDK boundary:** every vendored library recorded
+  in [vendor/README.md](../vendor/README.md) with upstream commit and permissive
+  license; `sage_boundary_check` blocks copyleft files and reverse dependencies
+  from external editors (`SAGE-Lab → SAGE SDK` only).
 
 ## Out of scope (for now)
 
-- Online multiplayer / networking.
-- Proprietary console SDKs or closed-source middleware.
+- Online multiplayer / networking (beyond null-defaulted ABI seam in `SageConsoleOps`).
+- Proprietary console SDKs or closed-source middleware **in-tree** (SAGE exposes
+  only the open `SageConsoleOps` interface; NDA-gated platform layers live
+  out-of-tree).

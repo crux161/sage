@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * C-compatible adaptive audio mixer, streaming source boundary, 3D
  * spatialization (distance curves, stereo panning, Doppler), physics-driven

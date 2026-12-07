@@ -60,6 +60,7 @@ typedef struct NpuInt8Job {
     const int8_t* in_8ch;
     const int8_t* prev_rgb;
     const int8_t* prev_depth;
+    const uint8_t* lobe_mask; /* M18 optional dominant lobe ID for edge-stopping */
     int8_t* out_3ch;
     uint32_t width;
     uint32_t height;
@@ -87,8 +88,11 @@ static void npu_int8_infer_rows(uint32_t y0, uint32_t y1, uint32_t worker_id, vo
             int32_t c_nx = (int32_t)c[3];
             int32_t c_ny = (int32_t)c[4];
             int32_t c_d  = (int32_t)c[5];
+            uint8_t c_lobe = j->lobe_mask ? j->lobe_mask[cidx] : 0u;
+            int32_t sharp_lobe = (c_lobe == (uint8_t)SAGE_RT_LOBE_TRANSMISSION ||
+                                  c_lobe == (uint8_t)SAGE_RT_LOBE_CLEARCOAT) ? 1 : 0;
 
-            /* Edge-preserving 5x5 INT8 MAC spatial filter */
+            /* Edge-preserving 5x5 INT8 MAC spatial filter with M18 lobe-boundary stop */
             int32_t sum_r = 0, sum_g = 0, sum_b = 0, sum_w = 0;
             for (int32_t dy = -2; dy <= 2; ++dy) {
                 int32_t ny = y + dy;
@@ -97,13 +101,16 @@ static void npu_int8_infer_rows(uint32_t y0, uint32_t y1, uint32_t worker_id, vo
                 for (int32_t dx = -2; dx <= 2; ++dx) {
                     int32_t nx = x + dx;
                     if (nx < 0) nx = 0; else if (nx >= w) nx = w - 1;
-                    const int8_t* s = &j->in_8ch[((size_t)ny * (size_t)w + (size_t)nx) * 8u];
+                    size_t nidx = (size_t)ny * (size_t)w + (size_t)nx;
+                    if (j->lobe_mask && j->lobe_mask[nidx] != c_lobe) continue;
+                    const int8_t* s = &j->in_8ch[nidx * 8u];
                     int32_t dn = abs((int32_t)s[3] - c_nx) + abs((int32_t)s[4] - c_ny);
                     int32_t dd = abs((int32_t)s[5] - c_d);
                     /* Fast INT8 edge-stop gate (no floating point inside NPU MAC loop!) */
-                    int32_t w_edge = 64 - dn * 2 - dd * 4;
+                    int32_t w_edge = sharp_lobe ? (64 - dn * 4 - dd * 8) : (64 - dn * 2 - dd * 4);
                     if (w_edge < 0) w_edge = 0;
                     int32_t wt = (wy * kGauss[dx + 2] * w_edge) >> 4;
+                    if (sharp_lobe && dx == 0 && dy == 0) wt *= 3;
                     if (wt <= 0 && dx == 0 && dy == 0) wt = 16;
                     sum_r += (int32_t)s[0] * wt;
                     sum_g += (int32_t)s[1] * wt;
@@ -255,6 +262,7 @@ static SageResult npu_dn_run(void* ptr,
     job.in_8ch = vmo->mapped_in;
     job.prev_rgb = impl->prev_rgb_i8;
     job.prev_depth = impl->prev_depth_i8;
+    job.lobe_mask = input->lobe_id_mask;
     job.out_3ch = vmo->mapped_out;
     job.width = impl->width;
     job.height = impl->height;

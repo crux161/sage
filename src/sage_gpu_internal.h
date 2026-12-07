@@ -18,6 +18,7 @@ typedef struct SageGpuBackendOps {
     SageResult (*texture_create)(void* impl, const SageGpuTextureDesc* desc, SageGpuTexture* out_tex);
     void (*texture_destroy)(void* impl, SageGpuTexture tex);
     SageResult (*texture_upload)(void* impl, SageGpuTexture tex, const void* data, size_t size);
+    SageResult (*texture_upload_mip)(void* impl, SageGpuTexture tex, uint32_t mip_level, const void* data, size_t size);
     SageResult (*texture_readback_rgba8)(void* impl, SageGpuTexture tex, uint8_t* out_rgba, int32_t stride_bytes);
 
     SageResult (*sampler_create)(void* impl, const SageGpuSamplerDesc* desc, SageGpuSampler* out_sampler);
@@ -53,6 +54,17 @@ typedef struct SageGpuBackendOps {
     SageResult (*frame_end)(void* impl);
     SageResult (*pipeline_cache_load)(void* impl, const void* data, size_t size);
     SageResult (*pipeline_cache_save)(void* impl, void* out_data, size_t cap, size_t* out_size);
+
+    /* S1: Multi-swapchain & native Vulkan interop hooks (optional / NULL-safe). */
+    SageResult (*swapchain_create)(void* impl, const SageGpuSwapchainDesc* desc, SageGpuSwapchain* out_sc);
+    SageResult (*swapchain_resize_handle)(void* impl, SageGpuSwapchain sc, int32_t w, int32_t h, int32_t vsync);
+    void (*swapchain_destroy)(void* impl, SageGpuSwapchain sc);
+    SageResult (*swapchain_get_size)(const void* impl, SageGpuSwapchain sc, int32_t* out_w, int32_t* out_h);
+    SageResult (*vk_get_interop_info)(const void* impl, SageGpuVkInteropInfo* out_info);
+    SageResult (*vk_get_texture_interop)(const void* impl, SageGpuTexture tex, SageGpuVkTextureInteropInfo* out_info);
+    SageResult (*vk_get_sampler_interop)(const void* impl, SageGpuSampler samp, SageGpuVkSamplerInteropInfo* out_info);
+    SageResult (*texture_transition_for_sampling)(void* impl, SageGpuTexture tex);
+    SageResult (*cmd_invoke_native_pass_hook)(void* impl, SageGpuDevice* dev, SageGpuNativePassHookFn hook, void* user_data);
 } SageGpuBackendOps;
 
 /* Backend constructors (return NULL if unavailable on this host). */

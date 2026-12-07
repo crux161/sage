@@ -1,0 +1,96 @@
+# Generates a hash-stamped sage-sdk.json manifest inside the installed SDK prefix.
+# Invoked automatically during `cmake --install` so every installed directory and
+# zipped SDK pack is self-describing and SHA-256 verifiable by external tools
+# (such as SAGE-Lab's runtime SDK zip inspector).
+
+set(_prefix "${CMAKE_INSTALL_PREFIX}")
+if(DEFINED ENV{DESTDIR} AND NOT "$ENV{DESTDIR}" STREQUAL "")
+    set(_prefix "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+endif()
+
+file(GLOB_RECURSE _all_files RELATIVE "${_prefix}" "${_prefix}/*")
+list(SORT _all_files)
+
+set(_file_entries "")
+foreach(_rel IN LISTS _all_files)
+    if(_rel STREQUAL "sage-sdk.json")
+        continue()
+    endif()
+    set(_abs "${_prefix}/${_rel}")
+    if(IS_DIRECTORY "${_abs}" OR IS_SYMLINK "${_abs}")
+        continue()
+    endif()
+    file(SHA256 "${_abs}" _sha)
+    file(SIZE "${_abs}" _sz)
+    string(REPLACE "\\" "/" _rel_norm "${_rel}")
+    list(APPEND _file_entries
+        "    {\"path\": \"${_rel_norm}\", \"bytes\": ${_sz}, \"sha256\": \"${_sha}\"}")
+endforeach()
+string(JOIN ",\n" _files_json ${_file_entries})
+
+set(_manifest_path "${_prefix}/sage-sdk.json")
+set(_engine_dylib "@SAGE_SDK_ENGINE_DYLIB_REL@")
+set(_pack_dylib "@SAGE_SDK_PACK_DYLIB_REL@")
+set(_pack_cli "@SAGE_SDK_PACK_CLI_REL@")
+set(_has_metal_rt "@SAGE_SDK_HAS_METAL_RT@")
+set(_built_with_nimbus "@SAGE_SDK_BUILT_WITH_NIMBUS_BOOL@")
+
+string(CONCAT _json
+"{\n"
+"  \"schema_version\": 1,\n"
+"  \"engine\": \"sage\",\n"
+"  \"version\": \"@PROJECT_VERSION@\",\n"
+"  \"version_major\": @PROJECT_VERSION_MAJOR@,\n"
+"  \"version_minor\": @PROJECT_VERSION_MINOR@,\n"
+"  \"version_patch\": @PROJECT_VERSION_PATCH@,\n"
+"  \"abi_version\": @SAGE_SDK_ABI_VERSION@,\n"
+"  \"git_sha\": \"@SAGE_GIT_SHA@\",\n"
+"  \"license\": \"Apache-2.0\",\n"
+"  \"target_triple\": \"@SAGE_TARGET_TRIPLE@\",\n"
+"  \"physics_backend\": \"@SAGE_PHYSICS_BACKEND_LOWER@\",\n"
+"  \"runtime\": {\n"
+"    \"engine_dylib\": \"${_engine_dylib}\",\n"
+"    \"pack_dylib\": \"${_pack_dylib}\",\n"
+"    \"pack_cli\": \"${_pack_cli}\",\n"
+"    \"cmake_config\": \"lib/cmake/SAGE/SAGEConfig.cmake\"\n"
+"  },\n"
+"  \"toolchain\": {\n"
+"    \"target_triple\": \"@SAGE_TARGET_TRIPLE@\",\n"
+"    \"c_standard\": \"c99\",\n"
+"    \"cxx_standard\": \"c++17\",\n"
+"    \"built_with_nimbus_sdk\": ${_built_with_nimbus},\n"
+"    \"nimbus_sdk_version\": \"@SAGE_NIMBUS_SDK_VERSION@\",\n"
+"    \"nimbus_sdk_build_id\": \"@SAGE_NIMBUS_SDK_BUILD_ID@\",\n"
+"    \"nimbus_sdk_target\": \"@SAGE_NIMBUS_SDK_TARGET@\"\n"
+"  },\n"
+"  \"capabilities\": {\n"
+"    \"vulkan\": true,\n"
+"    \"opengl\": true,\n"
+"    \"ink\": true,\n"
+"    \"metal_hw_rt\": ${_has_metal_rt},\n"
+"    \"vk_interop\": true,\n"
+"    \"multi_viewport\": true,\n"
+"    \"authoring_budget\": true,\n"
+"    \"incremental_pack\": true,\n"
+"    \"has_vdb1\": false\n"
+"  },\n"
+"  \"formats\": {\n"
+"    \"SAGEPAK2\": 2,\n"
+"    \"SAGETEX1\": 1,\n"
+"    \"SAGEAUD1\": 1,\n"
+"    \"SAGEBIN1\": 1,\n"
+"    \"SAGEMSH2\": 2,\n"
+"    \"SAGEMTL1\": 1,\n"
+"    \"SAGEIBL1\": 1,\n"
+"    \"SAGESDF1\": 1,\n"
+"    \"SAGEANM1\": 1,\n"
+"    \"SAGESCN1\": 1,\n"
+"    \"SAGEPHY1\": 1\n"
+"  },\n"
+"  \"files\": [\n"
+"${_files_json}\n"
+"  ]\n"
+"}\n")
+
+file(WRITE "${_manifest_path}" "${_json}")
+message(STATUS "SAGE SDK: generated ${_manifest_path}")

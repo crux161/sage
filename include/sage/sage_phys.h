@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * C-compatible rigid-body physics boundary backed by Jolt (default) or Bullet.
  *

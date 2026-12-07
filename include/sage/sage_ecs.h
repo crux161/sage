@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE's C-compatible world, component pools, and deterministic frame phases.
  * A world is single-thread owned; borrowed component pointers and views are

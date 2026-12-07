@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE M5 Volumetric Sky, Timecycle & Atmosphere (sage_sky).
  *

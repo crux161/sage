@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE M12 VFX, Projected Decals, Buoyant Water & Pre-Fractured Destruction (sage_vfx).
  *

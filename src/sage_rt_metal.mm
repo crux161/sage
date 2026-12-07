@@ -1,5 +1,5 @@
 /*
- * SAGE M13 Tier 3 · Native Apple Silicon Metal 3 Hardware Ray Tracing Backend.
+ * SAGE M13/M18 Tier 3 · Native Apple Silicon Metal 3 Hardware Ray Tracing Backend.
  *
  * Compiled on macOS/iOS hosts (-fno-exceptions -fno-rtti) as an optional host
  * plugin behind the pure-C99 SageRayTracerOps vtable (zero Objective-C/Metal
@@ -8,7 +8,8 @@
  *     + `MTLInstanceAccelerationStructureDescriptor` (TLAS) + inline
  *     `metal::raytracing::intersector<triangle_data, instancing>` on Apple M3/M4+
  *     hardware ray-tracing accelerators (`device.supportsRaytracing == YES`).
- *   - Falls back cleanly to Metal Compute BVH/SDF on M1/M2 GPUs.
+ *   - Reads the exact shared 256-byte `SageMaterialGpu[]` buffer at `buffer(8)`
+ *     for full-spectrum BSDF / BTDF / BSSRDF ray tracing on Apple Silicon RTUs.
  */
 #include "sage/sage_rt_hw.h"
 
@@ -32,111 +33,11 @@ typedef struct MetalRtParams {
     float sdf_min_dimx[4];
     float sdf_max_dimy[4];
     uint32_t counts[4];
+    uint32_t mat_meta[4]; /* x=mat_count, y=max_bounces, z=enable_dispersion, w=pad */
 } MetalRtParams;
 
-static const char* kEmbeddedMetalRtSource =
-    "#include <metal_stdlib>\n"
-    "#include <metal_raytracing>\n"
-    "using namespace metal;\n"
-    "using namespace metal::raytracing;\n"
-    "struct TriMeta { float4 normal_prim; float4 albedo_rough; float4 emissive_meta; };\n"
-    "struct MetalRtParams {\n"
-    "    float4 cam_pos, cam_fwd, cam_right, cam_up;\n"
-    "    float4 sun_dir_fov, sun_color_aspect, sky_zenith, sky_horizon;\n"
-    "    float4x4 prev_vp;\n"
-    "    uint4 dims;\n"
-    "    float4 sdf_min_dimx, sdf_max_dimy;\n"
-    "    uint4 counts;\n"
-    "};\n"
-    "static inline float3 eval_sky(constant MetalRtParams& P, float3 d) {\n"
-    "    float t = clamp(d.y * 0.5f + 0.5f, 0.0f, 1.0f);\n"
-    "    float3 col = mix(P.sky_horizon.rgb, P.sky_zenith.rgb, t);\n"
-    "    float sd = max(0.0f, dot(d, P.sun_dir_fov.xyz));\n"
-    "    return col + P.sun_color_aspect.rgb * (pow(sd, 64.0f) * 2.5f);\n"
-    "}\n"
-    "static inline float sample_sdf(constant MetalRtParams& P, device const float* g, float3 pos) {\n"
-    "    if (P.counts.z == 0u) return 4.0f;\n"
-    "    float3 mn = P.sdf_min_dimx.xyz, mx = P.sdf_max_dimy.xyz;\n"
-    "    float3 uvw = clamp((pos - mn) / max(mx - mn, float3(1e-4f)), float3(0.0f), float3(0.999f));\n"
-    "    uint dx = uint(P.sdf_min_dimx.w), dy = uint(P.sdf_max_dimy.w), dz = P.counts.y;\n"
-    "    uint ix = min(uint(uvw.x * float(dx)), dx - 1u);\n"
-    "    uint iy = min(uint(uvw.y * float(dy)), dy - 1u);\n"
-    "    uint iz = min(uint(uvw.z * float(dz)), dz - 1u);\n"
-    "    return g[(iz * dy + iy) * dx + ix];\n"
-    "}\n"
-    "kernel void sage_rt_metal_hw_trace(\n"
-    "    uint2 gid [[thread_position_in_grid]],\n"
-    "    instance_acceleration_structure tlas [[buffer(0)]],\n"
-    "    device const TriMeta* meta [[buffer(1)]],\n"
-    "    device const float* sdf_grid [[buffer(2)]],\n"
-    "    constant MetalRtParams& P [[buffer(3)]],\n"
-    "    device float4* out_radiance [[buffer(4)]],\n"
-    "    device float4* out_normal_rough [[buffer(5)]],\n"
-    "    device float4* out_albedo_depth [[buffer(6)]],\n"
-    "    device float4* out_motion_miss [[buffer(7)]]) {\n"
-    "    if (gid.x >= P.dims.x || gid.y >= P.dims.y) return;\n"
-    "    uint idx = gid.y * P.dims.x + gid.x;\n"
-    "    float u = ((float(gid.x) + 0.5f) / float(P.dims.x)) * 2.0f - 1.0f;\n"
-    "    float v = 1.0f - ((float(gid.y) + 0.5f) / float(P.dims.y)) * 2.0f;\n"
-    "    float half_h = tan(P.sun_dir_fov.w * 0.5f);\n"
-    "    float half_w = half_h * P.sun_color_aspect.w;\n"
-    "    float3 rd = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (u * half_w) + P.cam_up.xyz * (v * half_h));\n"
-    "    intersector<triangle_data, instancing> inter;\n"
-    "    inter.assume_geometry_type(geometry_type::triangle);\n"
-    "    inter.force_opacity(forced_opacity::opaque);\n"
-    "    ray r; r.origin = P.cam_pos.xyz; r.direction = rd; r.min_distance = 0.002f; r.max_distance = 500.0f;\n"
-    "    auto hit = inter.intersect(r, tlas, 0xFFu);\n"
-    "    if (hit.type == intersection_type::none) {\n"
-    "        out_radiance[idx] = float4(eval_sky(P, rd), 1.0f);\n"
-    "        out_normal_rough[idx] = float4(0.0f, 1.0f, 0.0f, 1.0f);\n"
-    "        out_albedo_depth[idx] = float4(0.0f);\n"
-    "        out_motion_miss[idx] = float4(0.0f);\n"
-    "        return;\n"
-    "    }\n"
-    "    uint tri = min(hit.primitive_id, P.counts.x - 1u);\n"
-    "    TriMeta m = meta[tri];\n"
-    "    float t = hit.distance;\n"
-    "    float3 pos = r.origin + rd * t;\n"
-    "    float3 nrm = normalize(m.normal_prim.xyz);\n"
-    "    if (dot(nrm, rd) > 0.0f) nrm = -nrm;\n"
-    "    float ndl = max(0.0f, dot(nrm, P.sun_dir_fov.xyz));\n"
-    "    float vis = 1.0f;\n"
-    "    if (ndl > 0.001f) {\n"
-    "        intersector<triangle_data, instancing> si;\n"
-    "        si.assume_geometry_type(geometry_type::triangle);\n"
-    "        si.force_opacity(forced_opacity::opaque);\n"
-    "        si.accept_any_intersection(true);\n"
-    "        ray sr; sr.origin = pos + nrm * 0.015f; sr.direction = P.sun_dir_fov.xyz;\n"
-    "        sr.min_distance = 0.005f; sr.max_distance = 250.0f;\n"
-    "        if (si.intersect(sr, tlas, 0xFFu).type != intersection_type::none) vis = 0.0f;\n"
-    "    }\n"
-    "    float ao = 1.0f;\n"
-    "    if ((P.dims.w & 2u) != 0u && P.counts.z != 0u) {\n"
-    "        float d1 = sample_sdf(P, sdf_grid, pos + nrm * 0.45f);\n"
-    "        float d2 = sample_sdf(P, sdf_grid, pos + nrm * 1.15f);\n"
-    "        ao = clamp(0.35f + 0.65f * clamp((d1 * 1.4f + d2 * 0.6f) * 0.65f, 0.0f, 1.0f), 0.25f, 1.0f);\n"
-    "    }\n"
-    "    float3 direct = m.emissive_meta.rgb + m.albedo_rough.rgb * (P.sun_color_aspect.rgb * (ndl * vis) + P.sky_horizon.rgb * (0.18f * ao));\n"
-    "    float3 refl_d = reflect(rd, nrm);\n"
-    "    ray rr; rr.origin = pos + nrm * 0.015f; rr.direction = refl_d; rr.min_distance = 0.005f; rr.max_distance = 180.0f;\n"
-    "    auto rhit = inter.intersect(rr, tlas, 0xFFu);\n"
-    "    float3 refl_rad = eval_sky(P, refl_d);\n"
-    "    if (rhit.type != intersection_type::none) {\n"
-    "        TriMeta rm = meta[min(rhit.primitive_id, P.counts.x - 1u)];\n"
-    "        float3 rn = normalize(rm.normal_prim.xyz);\n"
-    "        if (dot(rn, refl_d) > 0.0f) rn = -rn;\n"
-    "        float rndl = max(0.0f, dot(rn, P.sun_dir_fov.xyz));\n"
-    "        refl_rad = rm.emissive_meta.rgb + rm.albedo_rough.rgb * (P.sun_color_aspect.rgb * rndl + P.sky_horizon.rgb * 0.20f);\n"
-    "    }\n"
-    "    float fres = clamp(mix(0.04f, 0.92f, m.emissive_meta.w) + (1.0f - max(0.0f, dot(nrm, -rd))) * 0.35f * (1.0f - m.albedo_rough.w), 0.0f, 0.95f);\n"
-    "    float3 rad = mix(direct, direct * (1.0f - fres) + refl_rad * fres, clamp(1.0f - m.albedo_rough.w * 0.75f, 0.05f, 1.0f));\n"
-    "    float4 prev_clip = P.prev_vp * float4(pos, 1.0f);\n"
-    "    float2 mv = (fabs(prev_clip.w) > 1e-5f) ? (float2(u, v) - prev_clip.xy / prev_clip.w) : float2(0.0f);\n"
-    "    out_radiance[idx] = float4(rad, 1.0f);\n"
-    "    out_normal_rough[idx] = float4(nrm, m.albedo_rough.w);\n"
-    "    out_albedo_depth[idx] = float4(m.albedo_rough.rgb, t);\n"
-    "    out_motion_miss[idx] = float4(mv, 1.0f, 0.0f);\n"
-    "}\n";
+/* Embedded verbatim from shaders/sage_rt_metal.metal at configure time (see CMakeLists.txt). */
+#include "sage_rt_metal_source.h"
 
 static uint64_t metal_now_ns(void) {
     struct timespec ts;
@@ -158,6 +59,7 @@ typedef struct MetalRtBackend {
     id<MTLAccelerationStructure> tlas;
     id<MTLBuffer> buf_meta;
     id<MTLBuffer> buf_sdf;
+    id<MTLBuffer> buf_mats;
     id<MTLBuffer> buf_rad;
     id<MTLBuffer> buf_nrm;
     id<MTLBuffer> buf_alb;
@@ -166,6 +68,7 @@ typedef struct MetalRtBackend {
     uint32_t tri_count;
     uint32_t prim_count;
     uint32_t bvh_nodes;
+    uint32_t mat_count;
     uint32_t sdf_dims[3];
     float sdf_min[3];
     float sdf_max[3];
@@ -211,11 +114,15 @@ static void* metal_rt_create(const SageRtConfig* cfg, const SageAllocator* alloc
         bk->buf_mot = [dev newBufferWithLength:vec4_bytes options:MTLResourceStorageModeShared];
         float dummy_sdf = 4.0f;
         bk->buf_sdf = [dev newBufferWithBytes:&dummy_sdf length:sizeof(float) options:MTLResourceStorageModeShared];
-        if (!bk->buf_rad || !bk->buf_nrm || !bk->buf_alb || !bk->buf_mot || !bk->buf_sdf) {
+        SageMaterialGpu dummy_mat;
+        SageMaterialDesc def = sage_material_desc_default();
+        sage_material_pack_gpu(&def, &dummy_mat);
+        bk->buf_mats = [dev newBufferWithBytes:&dummy_mat length:sizeof(SageMaterialGpu) options:MTLResourceStorageModeShared];
+        if (!bk->buf_rad || !bk->buf_nrm || !bk->buf_alb || !bk->buf_mot || !bk->buf_sdf || !bk->buf_mats) {
             sage_free(alloc, bk);
             return NULL;
         }
-        bk->gpu_bytes = (uint64_t)vec4_bytes * 4u;
+        bk->gpu_bytes = (uint64_t)vec4_bytes * 4u + sizeof(SageMaterialGpu);
         return bk;
     }
 }
@@ -228,6 +135,7 @@ static void metal_rt_destroy(void* impl) {
         bk->tlas = nil;
         bk->buf_meta = nil;
         bk->buf_sdf = nil;
+        bk->buf_mats = nil;
         bk->buf_rad = nil;
         bk->buf_nrm = nil;
         bk->buf_alb = nil;
@@ -321,6 +229,24 @@ static SageResult metal_rt_upload(void* impl, const SageRtScene* scene) {
         [cmd commit];
         [cmd waitUntilCompleted];
 
+        /* 3. Upload shared 256-byte SageMaterialGpu[] buffer */
+        uint32_t mcnt = sage_rt_scene_material_count(scene);
+        const SageMaterialGpu* mgpus = sage_rt_scene_materials_gpu(scene);
+        if (mcnt > 0u && mgpus) {
+            bk->buf_mats = [bk->device newBufferWithBytes:mgpus
+                                                   length:(NSUInteger)mcnt * sizeof(SageMaterialGpu)
+                                                  options:MTLResourceStorageModeShared];
+            bk->mat_count = mcnt;
+        } else {
+            SageMaterialGpu dummy_mat;
+            SageMaterialDesc def = sage_material_desc_default();
+            sage_material_pack_gpu(&def, &dummy_mat);
+            bk->buf_mats = [bk->device newBufferWithBytes:&dummy_mat
+                                                   length:sizeof(SageMaterialGpu)
+                                                  options:MTLResourceStorageModeShared];
+            bk->mat_count = 0u;
+        }
+
         bk->blas = blas;
         bk->tlas = tlas;
         bk->tri_count = blob.triangle_count;
@@ -329,7 +255,8 @@ static SageResult metal_rt_upload(void* impl, const SageRtScene* scene) {
         bk->gpu_bytes = (uint64_t)bk->width * (uint64_t)bk->height * 64u +
                         (uint64_t)blas_sizes.accelerationStructureSize +
                         (uint64_t)tlas_sizes.accelerationStructureSize +
-                        (uint64_t)blob.triangle_count * sizeof(SageRtHwTriMeta);
+                        (uint64_t)blob.triangle_count * sizeof(SageRtHwTriMeta) +
+                        (uint64_t)(bk->mat_count ? bk->mat_count : 1u) * sizeof(SageMaterialGpu);
 
         const SageRtSdfBrick* sdf = sage_rt_scene_sdf(scene);
         if (sdf && sdf->distances && sdf->header.dim_x > 0u) {
@@ -390,6 +317,9 @@ static SageResult metal_rt_trace(void* impl,
         mp.counts[0] = bk->tri_count;
         mp.counts[1] = bk->sdf_dims[2];
         mp.counts[2] = (uint32_t)bk->has_sdf;
+        mp.mat_meta[0] = bk->mat_count;
+        mp.mat_meta[1] = params->max_bounces ? params->max_bounces : 4u;
+        mp.mat_meta[2] = (params->enable_dispersion >= 0) ? 1u : 0u;
 
         id<MTLCommandBuffer> cmd = [bk->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
@@ -403,6 +333,7 @@ static SageResult metal_rt_trace(void* impl,
         [enc setBuffer:bk->buf_nrm offset:0 atIndex:5];
         [enc setBuffer:bk->buf_alb offset:0 atIndex:6];
         [enc setBuffer:bk->buf_mot offset:0 atIndex:7];
+        [enc setBuffer:bk->buf_mats offset:0 atIndex:8];
         [enc dispatchThreads:MTLSizeMake(bk->width, bk->height, 1)
        threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         [enc endEncoding];
@@ -420,6 +351,9 @@ static SageResult metal_rt_trace(void* impl,
             io_buffers->motion_vectors_xy[i * 2u + 1u] = mot[i * 4u + 1u];
             uint8_t m = mot[i * 4u + 2u] > 0.5f ? 1u : 0u;
             io_buffers->miss_mask[i] = m;
+            if (io_buffers->lobe_id_mask) {
+                io_buffers->lobe_id_mask[i] = (uint8_t)(mot[i * 4u + 3u] + 0.5f);
+            }
             if (m) traced++;
         }
 

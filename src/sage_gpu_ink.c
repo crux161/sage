@@ -68,13 +68,26 @@ typedef struct InkPipeSlot {
     uint32_t storage_count;
 } InkPipeSlot;
 
+typedef struct InkSwapchainSlot {
+    int occupied;
+    uint32_t gen;
+    int32_t width;
+    int32_t height;
+    int32_t vsync;
+} InkSwapchainSlot;
+
+#define INK_MAX_SWAPCHAINS 8u
+
 typedef struct InkBackend {
     SageJobPool* job_pool;
+    SageGpuBudgetProfile budget_profile;
     uint64_t memory_budget_bytes;
+    uint64_t warning_budget_bytes;
     uint64_t memory_used_bytes;
     int32_t width;
     int32_t height;
     double last_gpu_time_ms;
+    InkSwapchainSlot swapchains[INK_MAX_SWAPCHAINS];
 
     int in_frame;
     int in_render_pass;
@@ -130,6 +143,10 @@ static void ink_get_info(const void* impl, SageGpuInfo* out_info) {
     out_info->swapchain_height = ink->height;
     out_info->has_compute = 1;
     out_info->last_gpu_time_ms = ink->last_gpu_time_ms;
+    out_info->budget_profile = ink->budget_profile;
+    out_info->warning_budget_bytes = ink->warning_budget_bytes;
+    out_info->warning_budget_exceeded =
+        (ink->warning_budget_bytes > 0u && ink->memory_used_bytes > ink->warning_budget_bytes) ? 1 : 0;
 }
 
 static SageResult ink_wait_idle(void* impl) { (void)impl; return SAGE_OK; }
@@ -147,8 +164,9 @@ static SageResult ink_buffer_create(void* impl, const SageGpuBufferDesc* desc, S
     uint32_t i;
     uint8_t* mem;
     if (!desc || desc->size_bytes == 0u || !out_buf) return SAGE_ERR_ARGUMENT;
-    if (desc->size_bytes > ink->memory_budget_bytes ||
-        ink->memory_used_bytes > ink->memory_budget_bytes - desc->size_bytes) return SAGE_ERR_LIMIT;
+    if (ink->memory_budget_bytes != SAGE_GPU_MEMORY_BUDGET_UNLIMITED &&
+        (desc->size_bytes > ink->memory_budget_bytes ||
+         ink->memory_used_bytes > ink->memory_budget_bytes - desc->size_bytes)) return SAGE_ERR_LIMIT;
     for (i = 0u; i < INK_MAX_BUFFERS; ++i) {
         if (!ink->buffers[i].occupied) {
             mem = (uint8_t*)calloc(1u, (size_t)desc->size_bytes);
@@ -204,8 +222,9 @@ static SageResult ink_texture_create(void* impl, const SageGpuTextureDesc* desc,
     bytes = sage_gpu_estimate_texture_bytes(desc->format, desc->width, desc->height,
                                             desc->mip_levels ? desc->mip_levels : 1u);
     if (bytes == 0u) return SAGE_ERR_ARGUMENT;
-    if (bytes > ink->memory_budget_bytes ||
-        ink->memory_used_bytes > ink->memory_budget_bytes - bytes) return SAGE_ERR_LIMIT;
+    if (ink->memory_budget_bytes != SAGE_GPU_MEMORY_BUDGET_UNLIMITED &&
+        (bytes > ink->memory_budget_bytes ||
+         ink->memory_used_bytes > ink->memory_budget_bytes - bytes)) return SAGE_ERR_LIMIT;
 
     for (i = 0u; i < INK_MAX_TEXTURES; ++i) {
         if (!ink->textures[i].occupied) {
@@ -246,6 +265,11 @@ static SageResult ink_texture_upload(void* impl, SageGpuTexture h, const void* d
     if (!data || !ink->textures[i].pixels || size > (size_t)ink->textures[i].bytes) return SAGE_ERR_ARGUMENT;
     memcpy(ink->textures[i].pixels, data, size);
     return SAGE_OK;
+}
+
+static SageResult ink_texture_upload_mip(void* impl, SageGpuTexture h, uint32_t mip_level, const void* data, size_t size) {
+    if (mip_level == 0u) return ink_texture_upload(impl, h, data, size);
+    return (impl && data && size > 0u) ? SAGE_OK : SAGE_ERR_ARGUMENT;
 }
 
 static SageResult ink_texture_readback_rgba8(void* impl, SageGpuTexture h, uint8_t* out_rgba, int32_t stride_bytes) {
@@ -677,6 +701,55 @@ static void ink_destroy(void* impl) {
     free(ink);
 }
 
+static SageResult ink_swapchain_create(void* impl, const SageGpuSwapchainDesc* desc, SageGpuSwapchain* out_sc) {
+    InkBackend* ink = (InkBackend*)impl;
+    uint32_t i;
+    if (!desc || !out_sc || desc->width <= 0 || desc->height <= 0) return SAGE_ERR_ARGUMENT;
+    for (i = 0u; i < INK_MAX_SWAPCHAINS; ++i) {
+        if (!ink->swapchains[i].occupied) {
+            ink->swapchains[i].occupied = 1;
+            ink->swapchains[i].gen++;
+            if (ink->swapchains[i].gen == 0u) ink->swapchains[i].gen = 1u;
+            ink->swapchains[i].width = desc->width;
+            ink->swapchains[i].height = desc->height;
+            ink->swapchains[i].vsync = desc->vsync ? 1 : 0;
+            *out_sc = ink_make_handle(i, ink->swapchains[i].gen);
+            return SAGE_OK;
+        }
+    }
+    return SAGE_ERR_LIMIT;
+}
+
+static SageResult ink_swapchain_resize_handle(void* impl, SageGpuSwapchain sc, int32_t w, int32_t h, int32_t vsync) {
+    InkBackend* ink = (InkBackend*)impl;
+    uint32_t idx = ink_idx(sc);
+    if (idx >= INK_MAX_SWAPCHAINS || !ink->swapchains[idx].occupied ||
+        ink->swapchains[idx].gen != ink_gen(sc) || w <= 0 || h <= 0) return SAGE_ERR_ARGUMENT;
+    ink->swapchains[idx].width = w;
+    ink->swapchains[idx].height = h;
+    ink->swapchains[idx].vsync = vsync ? 1 : 0;
+    return SAGE_OK;
+}
+
+static void ink_swapchain_destroy_handle(void* impl, SageGpuSwapchain sc) {
+    InkBackend* ink = (InkBackend*)impl;
+    uint32_t idx = ink_idx(sc);
+    if (idx < INK_MAX_SWAPCHAINS && ink->swapchains[idx].occupied &&
+        ink->swapchains[idx].gen == ink_gen(sc)) {
+        ink->swapchains[idx].occupied = 0;
+    }
+}
+
+static SageResult ink_swapchain_get_size(const void* impl, SageGpuSwapchain sc, int32_t* out_w, int32_t* out_h) {
+    const InkBackend* ink = (const InkBackend*)impl;
+    uint32_t idx = ink_idx(sc);
+    if (idx >= INK_MAX_SWAPCHAINS || !ink->swapchains[idx].occupied ||
+        ink->swapchains[idx].gen != ink_gen(sc)) return SAGE_ERR_ARGUMENT;
+    if (out_w) *out_w = ink->swapchains[idx].width;
+    if (out_h) *out_h = ink->swapchains[idx].height;
+    return SAGE_OK;
+}
+
 static const SageGpuBackendOps kInkOps = {
     ink_destroy,
     ink_get_info,
@@ -689,6 +762,7 @@ static const SageGpuBackendOps kInkOps = {
     ink_texture_create,
     ink_texture_destroy,
     ink_texture_upload,
+    ink_texture_upload_mip,
     ink_texture_readback_rgba8,
     ink_sampler_create,
     ink_sampler_destroy,
@@ -718,6 +792,15 @@ static const SageGpuBackendOps kInkOps = {
     ink_cmd_memory_barrier,
     ink_frame_end,
     NULL,
+    NULL,
+    ink_swapchain_create,
+    ink_swapchain_resize_handle,
+    ink_swapchain_destroy_handle,
+    ink_swapchain_get_size,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
     NULL
 };
 
@@ -727,6 +810,8 @@ void* sage_gpu_ink_create(const SageGpuDeviceConfig* config, const SageGpuBacken
     ink->job_pool = config ? config->job_pool : NULL;
     ink->width = (config && config->surface_width > 0) ? config->surface_width : 960;
     ink->height = (config && config->surface_height > 0) ? config->surface_height : 540;
+    ink->budget_profile = config ? config->budget_profile : SAGE_BUDGET_KUMO_128M;
+    ink->warning_budget_bytes = config ? config->warning_budget_bytes : 0u;
     ink->memory_budget_bytes = (config && config->memory_budget_bytes)
                                    ? config->memory_budget_bytes
                                    : SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES;

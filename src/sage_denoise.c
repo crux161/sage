@@ -55,6 +55,7 @@ typedef struct CpuSvgfBackend {
     float* moments;           /* x = E[L], y = E[L^2] */
     float* ping_rgba;
     float* pong_rgba;
+    float* aux_accum_rgba;    /* M18: accumulator for separated diffuse/spec/trans recombination */
     int has_history;
     uint32_t accepted_count;
 } CpuSvgfBackend;
@@ -70,13 +71,15 @@ static void* cpu_svgf_create(const SageDenoiserConfig* cfg, const SageAllocator*
     bk->moments           = (float*)sage_calloc(alloc, n * 2u, sizeof(float));
     bk->ping_rgba         = (float*)sage_calloc(alloc, n * 4u, sizeof(float));
     bk->pong_rgba         = (float*)sage_calloc(alloc, n * 4u, sizeof(float));
+    bk->aux_accum_rgba    = (float*)sage_calloc(alloc, n * 4u, sizeof(float));
     if (!bk->history_rgba || !bk->prev_normal_depth || !bk->moments ||
-        !bk->ping_rgba || !bk->pong_rgba) {
+        !bk->ping_rgba || !bk->pong_rgba || !bk->aux_accum_rgba) {
         sage_free(alloc, bk->history_rgba);
         sage_free(alloc, bk->prev_normal_depth);
         sage_free(alloc, bk->moments);
         sage_free(alloc, bk->ping_rgba);
         sage_free(alloc, bk->pong_rgba);
+        sage_free(alloc, bk->aux_accum_rgba);
         sage_free(alloc, bk);
         return NULL;
     }
@@ -92,6 +95,7 @@ static void cpu_svgf_destroy(void* impl) {
     sage_free(&alloc, bk->moments);
     sage_free(&alloc, bk->ping_rgba);
     sage_free(&alloc, bk->pong_rgba);
+    sage_free(&alloc, bk->aux_accum_rgba);
     sage_free(&alloc, bk);
 }
 
@@ -106,6 +110,7 @@ typedef struct AtrousCtx {
     const float* src;
     float* dst;
     int step;
+    int lobe_channel; /* 0 = combined/diffuse, 1 = specular, 2 = transmission */
 } AtrousCtx;
 
 static void cpu_atrous_rows(uint32_t y0, uint32_t y1, uint32_t tid, void* raw) {
@@ -114,6 +119,7 @@ static void cpu_atrous_rows(uint32_t y0, uint32_t y1, uint32_t tid, void* raw) {
     const CpuSvgfBackend* bk = c->bk;
     uint32_t w = bk->cfg.width, h = bk->cfg.height;
     int step = c->step;
+    const uint8_t* lobes = c->in->lobe_id_mask;
     (void)tid;
 
     for (uint32_t y = y0; y < y1; ++y) {
@@ -125,12 +131,32 @@ static void cpu_atrous_rows(uint32_t y0, uint32_t y1, uint32_t tid, void* raw) {
                 continue;
             }
             const float* n0 = &c->in->gbuf_normal_rough[idx * 4u];
+            float rough0 = n0[3];
+            uint8_t lobe0 = lobes ? lobes[idx] : 0u;
+
+            /* Mirror specular & sharp refractive transmission bypass heavy spatial blur */
+            if ((c->lobe_channel == 1 && rough0 < 0.08f && step > 1) ||
+                (c->lobe_channel == 2 && step > 1)) {
+                memcpy(&c->dst[idx * 4u], &c->src[idx * 4u], sizeof(float) * 4u);
+                continue;
+            }
+
             const float* col0 = &c->src[idx * 4u];
             float lum0 = dn_luma(col0[0], col0[1], col0[2]);
             float m1 = bk->moments[idx * 2u + 0u];
             float m2 = bk->moments[idx * 2u + 1u];
             float var = fmaxf(0.002f, m2 - m1 * m1);
-            float sigma_l = bk->cfg.phi_luma * sqrtf(var) + 0.08f;
+            float luma_scale = 1.0f;
+            float norm_exp = bk->cfg.phi_normal;
+            if (c->lobe_channel == 1) {
+                luma_scale = 0.45f + 0.55f * rough0;
+                norm_exp = bk->cfg.phi_normal * (2.0f - rough0);
+            } else if (c->lobe_channel == 2 || lobe0 == (uint8_t)SAGE_RT_LOBE_TRANSMISSION ||
+                       lobe0 == (uint8_t)SAGE_RT_LOBE_CLEARCOAT) {
+                luma_scale = 0.35f;
+                norm_exp = bk->cfg.phi_normal * 2.0f;
+            }
+            float sigma_l = bk->cfg.phi_luma * luma_scale * sqrtf(var) + (c->lobe_channel == 0 ? 0.08f : 0.03f);
 
             float acc[3] = { 0.0f, 0.0f, 0.0f };
             float wsum = 0.0f;
@@ -146,10 +172,13 @@ static void cpu_atrous_rows(uint32_t y0, uint32_t y1, uint32_t tid, void* raw) {
                     float depth1 = c->in->gbuf_albedo_depth[nidx * 4u + 3u];
                     if (depth1 <= 0.0f) continue;
 
+                    /* M18: strict lobe-boundary edge stop prevents glass/clearcoat/specular smear */
+                    if (lobes && lobes[nidx] != lobe0) continue;
+
                     const float* n1 = &c->in->gbuf_normal_rough[nidx * 4u];
                     const float* col1 = &c->src[nidx * 4u];
                     float ndot = fmaxf(0.0f, n0[0]*n1[0] + n0[1]*n1[1] + n0[2]*n1[2]);
-                    float wn = powf(ndot, bk->cfg.phi_normal);
+                    float wn = powf(ndot, norm_exp);
                     float dz = fabsf(depth0 - depth1) / (fmaxf(depth0, 0.25f) * 0.12f);
                     float wd = expf(-dz * bk->cfg.phi_depth);
                     float lum1 = dn_luma(col1[0], col1[1], col1[2]);
@@ -262,28 +291,90 @@ static SageResult cpu_svgf_denoise(void* impl,
     }
     bk->has_history = 1;
 
-    /* 2. Multi-pass à-trous edge-avoiding wavelet filter */
+    /* 2. Multi-pass à-trous edge-avoiding wavelet filter
+     * M18: If separated diffuse/specular/transmission demodulation guides are populated
+     * and enabled, filter each lobe with tailored edge-stopping and recombine! */
     uint32_t iters = bk->cfg.atrous_iterations ? bk->cfg.atrous_iterations : 3u;
-    float* cur_src = bk->ping_rgba;
-    float* cur_dst = bk->pong_rgba;
-    for (uint32_t it = 0u; it < iters; ++it) {
-        AtrousCtx ctx;
-        ctx.bk = bk;
-        ctx.in = input;
-        ctx.src = cur_src;
-        ctx.dst = cur_dst;
-        ctx.step = 1 << it;
-        if (bk->cfg.job_pool) {
-            sage_jobs_parallel_for(bk->cfg.job_pool, h, 4u, cpu_atrous_rows, &ctx);
-        } else {
-            cpu_atrous_rows(0u, h, 0u, &ctx);
+    int use_sep = 0;
+    if (bk->cfg.enable_separated_lobes &&
+        input->diffuse_radiance_rgba &&
+        input->specular_radiance_rgba &&
+        input->transmission_radiance_rgba) {
+        /* Verify guides carry signal matching noisy_radiance (not an unpopulated legacy copy) */
+        double guide_energy = 0.0;
+        size_t stride = n > 64u ? n / 64u : 1u;
+        for (size_t i = 0u; i < n; i += stride) {
+            guide_energy += (double)input->diffuse_radiance_rgba[i * 4u + 0u] +
+                            (double)input->specular_radiance_rgba[i * 4u + 0u] +
+                            (double)input->transmission_radiance_rgba[i * 4u + 0u];
         }
-        float* tmp = cur_src;
-        cur_src = cur_dst;
-        cur_dst = tmp;
+        if (guide_energy > 1e-3) use_sep = 1;
     }
 
-    memcpy(out_denoised_rgba, cur_src, n * 4u * sizeof(float));
+    if (use_sep) {
+        /* Pass A: Filter diffuse lobe (full iterations) */
+        memcpy(bk->ping_rgba, input->diffuse_radiance_rgba, n * 4u * sizeof(float));
+        float* cur_src = bk->ping_rgba;
+        float* cur_dst = bk->pong_rgba;
+        for (uint32_t it = 0u; it < iters; ++it) {
+            AtrousCtx ctx = { bk, input, cur_src, cur_dst, 1 << it, 0 };
+            if (bk->cfg.job_pool) sage_jobs_parallel_for(bk->cfg.job_pool, h, 4u, cpu_atrous_rows, &ctx);
+            else cpu_atrous_rows(0u, h, 0u, &ctx);
+            float* tmp = cur_src; cur_src = cur_dst; cur_dst = tmp;
+        }
+        memcpy(bk->aux_accum_rgba, cur_src, n * 4u * sizeof(float));
+
+        /* Pass B: Filter specular/clearcoat/sheen lobe (roughness-clamped 2 passes) */
+        memcpy(bk->ping_rgba, input->specular_radiance_rgba, n * 4u * sizeof(float));
+        cur_src = bk->ping_rgba; cur_dst = bk->pong_rgba;
+        uint32_t spec_iters = iters > 2u ? 2u : iters;
+        for (uint32_t it = 0u; it < spec_iters; ++it) {
+            AtrousCtx ctx = { bk, input, cur_src, cur_dst, 1 << it, 1 };
+            if (bk->cfg.job_pool) sage_jobs_parallel_for(bk->cfg.job_pool, h, 4u, cpu_atrous_rows, &ctx);
+            else cpu_atrous_rows(0u, h, 0u, &ctx);
+            float* tmp = cur_src; cur_src = cur_dst; cur_dst = tmp;
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            bk->aux_accum_rgba[i * 4u + 0u] += cur_src[i * 4u + 0u];
+            bk->aux_accum_rgba[i * 4u + 1u] += cur_src[i * 4u + 1u];
+            bk->aux_accum_rgba[i * 4u + 2u] += cur_src[i * 4u + 2u];
+        }
+
+        /* Pass C: Filter transmission/refraction lobe (1 crisp edge-preserving pass) */
+        memcpy(bk->ping_rgba, input->transmission_radiance_rgba, n * 4u * sizeof(float));
+        {
+            AtrousCtx ctx = { bk, input, bk->ping_rgba, bk->pong_rgba, 1, 2 };
+            if (bk->cfg.job_pool) sage_jobs_parallel_for(bk->cfg.job_pool, h, 4u, cpu_atrous_rows, &ctx);
+            else cpu_atrous_rows(0u, h, 0u, &ctx);
+        }
+        for (size_t i = 0u; i < n; ++i) {
+            out_denoised_rgba[i * 4u + 0u] = bk->aux_accum_rgba[i * 4u + 0u] + bk->pong_rgba[i * 4u + 0u];
+            out_denoised_rgba[i * 4u + 1u] = bk->aux_accum_rgba[i * 4u + 1u] + bk->pong_rgba[i * 4u + 1u];
+            out_denoised_rgba[i * 4u + 2u] = bk->aux_accum_rgba[i * 4u + 2u] + bk->pong_rgba[i * 4u + 2u];
+            out_denoised_rgba[i * 4u + 3u] = 1.0f;
+        }
+    } else {
+        float* cur_src = bk->ping_rgba;
+        float* cur_dst = bk->pong_rgba;
+        for (uint32_t it = 0u; it < iters; ++it) {
+            AtrousCtx ctx;
+            ctx.bk = bk;
+            ctx.in = input;
+            ctx.src = cur_src;
+            ctx.dst = cur_dst;
+            ctx.step = 1 << it;
+            ctx.lobe_channel = 0;
+            if (bk->cfg.job_pool) {
+                sage_jobs_parallel_for(bk->cfg.job_pool, h, 4u, cpu_atrous_rows, &ctx);
+            } else {
+                cpu_atrous_rows(0u, h, 0u, &ctx);
+            }
+            float* tmp = cur_src;
+            cur_src = cur_dst;
+            cur_dst = tmp;
+        }
+        memcpy(out_denoised_rgba, cur_src, n * 4u * sizeof(float));
+    }
     uint64_t t1 = dn_now_ns();
 
     if (out_stats) {
@@ -321,6 +412,8 @@ typedef struct VkSvgfBackend {
     SageGpuBuffer buf_gbuf_ad;
     SageGpuBuffer buf_prev_nd;
     SageGpuBuffer buf_motion;
+    SageGpuBuffer buf_lobe;
+    uint32_t* tmp_lobe_u32;
     int has_history;
     uint64_t gpu_bytes;
 } VkSvgfBackend;
@@ -339,8 +432,10 @@ static void vk_svgf_destroy(void* impl) {
         sage_gpu_buffer_destroy(bk->gpu, bk->buf_gbuf_ad);
         sage_gpu_buffer_destroy(bk->gpu, bk->buf_prev_nd);
         sage_gpu_buffer_destroy(bk->gpu, bk->buf_motion);
+        sage_gpu_buffer_destroy(bk->gpu, bk->buf_lobe);
     }
     SageAllocator alloc = bk->allocator;
+    sage_free(&alloc, bk->tmp_lobe_u32);
     sage_free(&alloc, bk);
 }
 
@@ -373,7 +468,7 @@ static void* vk_svgf_create(const SageDenoiserConfig* cfg, const SageAllocator* 
     memset(&pdesc, 0, sizeof(pdesc));
     pdesc.compute_shader = bk->shader;
     pdesc.push_constant_size = sizeof(VkSvgfParams);
-    pdesc.storage_buffer_count = 7u;
+    pdesc.storage_buffer_count = 8u; /* 0..6 + 7 lobe_id_mask */
     if (sage_gpu_compute_pipeline_create(bk->gpu, &pdesc, &bk->pipeline) != SAGE_OK) {
         vk_svgf_destroy(bk);
         return NULL;
@@ -403,6 +498,18 @@ static void* vk_svgf_create(const SageDenoiserConfig* cfg, const SageAllocator* 
         return NULL;
     }
     bk->gpu_bytes += bdesc.size_bytes;
+
+    bdesc.size_bytes = npix * sizeof(uint32_t);
+    if (sage_gpu_buffer_create(bk->gpu, &bdesc, &bk->buf_lobe) != SAGE_OK) {
+        vk_svgf_destroy(bk);
+        return NULL;
+    }
+    bk->gpu_bytes += bdesc.size_bytes;
+    bk->tmp_lobe_u32 = (uint32_t*)sage_calloc(alloc, (size_t)npix, sizeof(uint32_t));
+    if (!bk->tmp_lobe_u32) {
+        vk_svgf_destroy(bk);
+        return NULL;
+    }
     return bk;
 }
 
@@ -423,10 +530,16 @@ static SageResult vk_svgf_denoise(void* impl,
     uint64_t v4 = npix * 4u * sizeof(float);
     uint64_t v2 = npix * 2u * sizeof(float);
 
+    if (input->lobe_id_mask) {
+        for (uint64_t i = 0u; i < npix; ++i) bk->tmp_lobe_u32[i] = (uint32_t)input->lobe_id_mask[i];
+    } else {
+        memset(bk->tmp_lobe_u32, 0, (size_t)npix * sizeof(uint32_t));
+    }
     if (sage_gpu_buffer_upload(bk->gpu, bk->buf_src, 0u, input->noisy_radiance_rgba, v4) != SAGE_OK ||
         sage_gpu_buffer_upload(bk->gpu, bk->buf_gbuf_nr, 0u, input->gbuf_normal_rough, v4) != SAGE_OK ||
         sage_gpu_buffer_upload(bk->gpu, bk->buf_gbuf_ad, 0u, input->gbuf_albedo_depth, v4) != SAGE_OK ||
-        sage_gpu_buffer_upload(bk->gpu, bk->buf_motion, 0u, input->motion_vectors_xy, v2) != SAGE_OK) {
+        sage_gpu_buffer_upload(bk->gpu, bk->buf_motion, 0u, input->motion_vectors_xy, v2) != SAGE_OK ||
+        sage_gpu_buffer_upload(bk->gpu, bk->buf_lobe, 0u, bk->tmp_lobe_u32, npix * sizeof(uint32_t)) != SAGE_OK) {
         return SAGE_ERR_RENDER;
     }
 
@@ -453,6 +566,7 @@ static SageResult vk_svgf_denoise(void* impl,
     sage_gpu_cmd_bind_storage_buffer(bk->gpu, 4u, bk->buf_gbuf_ad);
     sage_gpu_cmd_bind_storage_buffer(bk->gpu, 5u, bk->buf_prev_nd);
     sage_gpu_cmd_bind_storage_buffer(bk->gpu, 6u, bk->buf_motion);
+    sage_gpu_cmd_bind_storage_buffer(bk->gpu, 7u, bk->buf_lobe);
     sage_gpu_cmd_push_constants(bk->gpu, &pc, sizeof(pc));
     sage_gpu_cmd_dispatch(bk->gpu, gx, gy, 1u);
     sage_gpu_cmd_memory_barrier(bk->gpu);
@@ -601,6 +715,7 @@ SageDenoiserConfig sage_denoise_config_default(void) {
     c.phi_depth = 1.5f;
     c.phi_luma = 2.5f;
     c.atrous_iterations = 3u;
+    c.enable_separated_lobes = 1;
     return c;
 }
 

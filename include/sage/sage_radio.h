@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE M8 Streaming Audio Bank Adapters (SAGEAUD1 QOA + miniaudio decoders)
  * and Data-Driven In-Vehicle Radio Station Scheduler (SAGEBIN1 + SageSky).

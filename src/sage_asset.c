@@ -40,6 +40,8 @@ const char* sage_asset_type_name(SageAssetType type) {
         case SAGE_ASSET_SCHEMA:     return "schema";
         case SAGE_ASSET_TEXSTORE:   return "texstore";
         case SAGE_ASSET_COLLIDER:   return "collider";
+        case SAGE_ASSET_MATERIAL:   return "material";
+        case SAGE_ASSET_IBL:        return "ibl";
         default:                    return "blob";
     }
 }
@@ -160,6 +162,10 @@ typedef struct AssetSlot {
     uint32_t mesh_lod0_vcount;
     uint32_t mesh_lod0_icount;
 
+    /* Cached decoded SAGEMTL1 descriptors so sage_asset_get_material returns borrowed views. */
+    SageMaterialDesc* materials;
+    uint32_t material_count;
+
     uint64_t content_hash; /* CRC32 for v1, XXH64 for v2 */
     int from_hot_vfs;
 } AssetSlot;
@@ -228,6 +234,7 @@ static void free_slot_payloads(SageAssetManager* mgr, AssetSlot* s) {
     sage_free(&mgr->allocator, s->phys_data);
     sage_free(&mgr->allocator, s->mesh_lod0_verts);
     sage_free(&mgr->allocator, s->mesh_lod0_indices);
+    sage_free(&mgr->allocator, s->materials);
     s->data = NULL;
     s->data_size = 0u;
     s->phys_data = NULL;
@@ -236,6 +243,8 @@ static void free_slot_payloads(SageAssetManager* mgr, AssetSlot* s) {
     s->mesh_lod0_indices = NULL;
     s->mesh_lod0_vcount = 0u;
     s->mesh_lod0_icount = 0u;
+    s->materials = NULL;
+    s->material_count = 0u;
 }
 
 /* =========================================================================
@@ -817,6 +826,225 @@ SageResult sage_asset_mount_subpack(SageAssetManager* mgr,
                                (uint64_t)ch->uncompressed_size, 0);
 }
 
+SageResult sage_asset_unmount_pack(SageAssetManager* mgr, const char* pack_path) {
+    int p;
+    if (!mgr || !pack_path || !pack_path[0]) return SAGE_ERR_ARGUMENT;
+    for (p = (int)mgr->pack_count - 1; p >= 0; --p) {
+        if (strcmp(mgr->packs[p].pack_path, pack_path) == 0) {
+            MountedPack* mp = &mgr->packs[p];
+            sage_free(&mgr->allocator, mp->v1_toc);
+            sage_free(&mgr->allocator, mp->v2_toc_buf);
+            if ((uint32_t)p + 1u < mgr->pack_count) {
+                memmove(&mgr->packs[p], &mgr->packs[p + 1],
+                        (size_t)(mgr->pack_count - (uint32_t)p - 1u) * sizeof(MountedPack));
+            }
+            mgr->pack_count--;
+            memset(&mgr->packs[mgr->pack_count], 0, sizeof(MountedPack));
+            return SAGE_OK;
+        }
+    }
+    return SAGE_ERR_NOT_FOUND;
+}
+
+static void fill_entry_guid(const char* path, uint64_t path_hash,
+                            uint64_t* out_lo, uint64_t* out_hi) {
+    *out_lo = path_hash;
+    if (path && path[0]) {
+        *out_hi = sage_xxh64(path, strlen(path), 0x5A6E67756964ull);
+    } else {
+        *out_hi = sage_xxh64(&path_hash, sizeof(path_hash), 0x5A6E67756964ull);
+    }
+}
+
+uint32_t sage_asset_pack_count(const SageAssetManager* mgr) {
+    return mgr ? mgr->pack_count : 0u;
+}
+
+SageResult sage_asset_pack_info(const SageAssetManager* mgr,
+                                uint32_t pack_index,
+                                SageAssetPackInfo* out_info) {
+    const MountedPack* mp;
+    if (!mgr || !out_info || pack_index >= mgr->pack_count) return SAGE_ERR_ARGUMENT;
+    mp = &mgr->packs[pack_index];
+    memset(out_info, 0, sizeof(*out_info));
+    memcpy(out_info->pack_path, mp->pack_path, sizeof(out_info->pack_path));
+    out_info->version = (uint32_t)mp->version;
+    out_info->is_subpack = (mp->slice_offset != 0u || mp->slice_size != 0u) ? 1 : 0;
+    if (mp->version == 2) {
+        out_info->entry_count = mp->v2_header.entry_count;
+        out_info->chunk_count = mp->v2_header.chunk_count;
+        out_info->flags = mp->v2_header.flags;
+        out_info->archive_id = mp->v2_header.archive_id;
+        out_info->total_size = mp->v2_header.total_size;
+        out_info->has_trailer =
+            ((mp->v2_header.flags & SAGE_PACK2_FLAG_HAS_TRAILER) && mp->v2_header.trailer_bytes > 0u) ? 1 : 0;
+    } else {
+        out_info->entry_count = mp->v1_entry_count;
+    }
+    return SAGE_OK;
+}
+
+static uint8_t* read_pack_v2_trailer(const SageAssetManager* mgr, const MountedPack* mp, size_t* out_sz) {
+    uint8_t* buf;
+    *out_sz = 0u;
+    if (!mgr || !mp || mp->version != 2) return NULL;
+    if (!(mp->v2_header.flags & SAGE_PACK2_FLAG_HAS_TRAILER) || mp->v2_header.trailer_bytes == 0u) {
+        return NULL;
+    }
+    buf = (uint8_t*)sage_alloc(&mgr->allocator, mp->v2_header.trailer_bytes);
+    if (!buf) return NULL;
+    if (vfs_read_slice(mp->vfs, mp->pack_path,
+                       mp->slice_offset + mp->v2_header.trailer_offset,
+                       buf, mp->v2_header.trailer_bytes) != SAGE_OK) {
+        sage_free(&mgr->allocator, buf);
+        return NULL;
+    }
+    *out_sz = (size_t)mp->v2_header.trailer_bytes;
+    return buf;
+}
+
+static void extract_v2_trailer_path(const uint8_t* trailer,
+                                    size_t trailer_sz,
+                                    uint32_t entry_count,
+                                    uint32_t entry_idx,
+                                    char out_path[SAGE_ASSET_PATH_CAPACITY]) {
+    size_t offs_bytes = (size_t)entry_count * sizeof(uint32_t);
+    uint32_t rel_off = 0u;
+    size_t pool_sz;
+    const char* pool;
+    size_t len = 0u;
+
+    out_path[0] = '\0';
+    if (!trailer || trailer_sz <= offs_bytes || entry_idx >= entry_count) return;
+    memcpy(&rel_off, trailer + (size_t)entry_idx * sizeof(uint32_t), sizeof(uint32_t));
+    pool = (const char*)(trailer + offs_bytes);
+    pool_sz = trailer_sz - offs_bytes;
+    if ((size_t)rel_off >= pool_sz) return;
+    while ((size_t)rel_off + len < pool_sz &&
+           len + 1u < SAGE_ASSET_PATH_CAPACITY &&
+           pool[rel_off + len] != '\0') {
+        out_path[len] = pool[rel_off + len];
+        len++;
+    }
+    out_path[len] = '\0';
+}
+
+uint32_t sage_asset_enumerate_entries(const SageAssetManager* mgr,
+                                      uint32_t pack_index,
+                                      SageAssetEnumCallback callback,
+                                      void* user_data) {
+    uint32_t p_start, p_end, p;
+    uint32_t count = 0u;
+    int stopped = 0;
+
+    if (!mgr) return 0u;
+    if (pack_index == UINT32_MAX) {
+        p_start = 0u;
+        p_end = mgr->pack_count;
+    } else if (pack_index < mgr->pack_count) {
+        p_start = pack_index;
+        p_end = pack_index + 1u;
+    } else {
+        return 0u;
+    }
+
+    for (p = p_start; p < p_end && !stopped; ++p) {
+        const MountedPack* mp = &mgr->packs[p];
+        if (mp->version == 2) {
+            size_t trailer_sz = 0u;
+            uint8_t* trailer = read_pack_v2_trailer(mgr, mp, &trailer_sz);
+            uint32_t i;
+            for (i = 0u; i < mp->v2_header.entry_count; ++i) {
+                const SagePack2Entry* e = &mp->v2_entries[i];
+                SageAssetPackEntryInfo info;
+                memset(&info, 0, sizeof(info));
+                extract_v2_trailer_path(trailer, trailer_sz, mp->v2_header.entry_count, i, info.path);
+                info.path_hash = mp->v2_hashes[i];
+                info.content_xxh64 = e->content_xxh64;
+                fill_entry_guid(info.path, info.path_hash, &info.asset_guid_lo, &info.asset_guid_hi);
+                info.asset_type = (SageAssetType)e->asset_type;
+                info.flags = e->flags;
+                info.virt_size = e->virt_size;
+                info.phys_size = e->phys_size;
+                info.pack_index = p;
+                count++;
+                if (callback && callback(&info, user_data) != 0) {
+                    stopped = 1;
+                    break;
+                }
+            }
+            sage_free(&mgr->allocator, trailer);
+        } else {
+            uint32_t i;
+            for (i = 0u; i < mp->v1_entry_count; ++i) {
+                const SagePackTocEntry* e = &mp->v1_toc[i];
+                SageAssetPackEntryInfo info;
+                memset(&info, 0, sizeof(info));
+                memcpy(info.path, e->path, sizeof(info.path) < sizeof(e->path) ? sizeof(info.path) : sizeof(e->path));
+                info.path[SAGE_ASSET_PATH_CAPACITY - 1u] = '\0';
+                info.path_hash = e->path_hash;
+                info.content_xxh64 = (uint64_t)e->crc32;
+                fill_entry_guid(info.path, info.path_hash, &info.asset_guid_lo, &info.asset_guid_hi);
+                info.asset_type = (SageAssetType)e->asset_type;
+                info.virt_size = e->uncompressed_size;
+                info.pack_index = p;
+                count++;
+                if (callback && callback(&info, user_data) != 0) {
+                    stopped = 1;
+                    break;
+                }
+            }
+        }
+    }
+    return count;
+}
+
+SageResult sage_asset_entry_info(const SageAssetManager* mgr,
+                                 const char* path,
+                                 SageAssetPackEntryInfo* out_info) {
+    const char* norm = normalize_asset_path(path);
+    const MountedPack* mp = NULL;
+    int idx = -1;
+    uint32_t p_idx = 0u;
+    uint32_t p;
+
+    if (!mgr || !norm || !out_info) return SAGE_ERR_ARGUMENT;
+    if (find_entry_in_packs(mgr, norm, sage_fnv1a64(norm), sage_xxh64_str(norm), &mp, &idx) != SAGE_OK) {
+        return SAGE_ERR_NOT_FOUND;
+    }
+    for (p = 0u; p < mgr->pack_count; ++p) {
+        if (&mgr->packs[p] == mp) { p_idx = p; break; }
+    }
+    memset(out_info, 0, sizeof(*out_info));
+    {
+        size_t nlen = strlen(norm);
+        if (nlen >= sizeof(out_info->path)) nlen = sizeof(out_info->path) - 1u;
+        memcpy(out_info->path, norm, nlen);
+        out_info->path[nlen] = '\0';
+    }
+    out_info->pack_index = p_idx;
+    if (mp->version == 2) {
+        const SagePack2Entry* e = &mp->v2_entries[idx];
+        out_info->path_hash = mp->v2_hashes[idx];
+        out_info->content_xxh64 = e->content_xxh64;
+        fill_entry_guid(out_info->path, out_info->path_hash,
+                        &out_info->asset_guid_lo, &out_info->asset_guid_hi);
+        out_info->asset_type = (SageAssetType)e->asset_type;
+        out_info->flags = e->flags;
+        out_info->virt_size = e->virt_size;
+        out_info->phys_size = e->phys_size;
+    } else {
+        const SagePackTocEntry* e = &mp->v1_toc[idx];
+        out_info->path_hash = e->path_hash;
+        out_info->content_xxh64 = (uint64_t)e->crc32;
+        fill_entry_guid(out_info->path, out_info->path_hash,
+                        &out_info->asset_guid_lo, &out_info->asset_guid_hi);
+        out_info->asset_type = (SageAssetType)e->asset_type;
+        out_info->virt_size = e->uncompressed_size;
+    }
+    return SAGE_OK;
+}
+
 void sage_asset_set_texture_mip_bias(SageAssetManager* mgr, uint32_t mip_bias) {
     if (!mgr) return;
     mgr->texture_mip_bias = mip_bias > 3u ? 3u : mip_bias;
@@ -858,6 +1086,36 @@ uint32_t sage_asset_check_hot_reload(SageAssetManager* mgr) {
         }
     }
     return reloaded;
+}
+
+SageResult sage_asset_reload(SageAssetManager* mgr, SageAssetHandle handle) {
+    AssetSlot* s = lookup_slot(mgr, handle);
+    uint8_t* vbuf = NULL;
+    size_t vsz = 0u;
+    uint8_t* pbuf = NULL;
+    size_t psz = 0u;
+    SageAssetType atype = SAGE_ASSET_BLOB;
+    uint64_t chash = 0u;
+    int from_hot = 0;
+    SageResult res;
+
+    if (!s) return SAGE_ERR_INVALID_ENTITY;
+    res = read_from_vfs_or_packs(mgr, s->path, s->type, 1,
+                                 &vbuf, &vsz, &pbuf, &psz,
+                                 &atype, &chash, &from_hot);
+    if (res != SAGE_OK) return res;
+
+    free_slot_payloads(mgr, s);
+    s->data = vbuf;
+    s->data_size = vsz;
+    s->phys_data = pbuf;
+    s->phys_size = psz;
+    s->type = atype;
+    s->content_hash = chash;
+    s->from_hot_vfs = from_hot;
+    s->state = SAGE_ASSET_STATE_READY;
+    s->reload_gen++;
+    return SAGE_OK;
 }
 
 /* =========================================================================
@@ -1332,7 +1590,7 @@ SageResult sage_asset_texture_get_mip(const SageTextureAssetView* view,
     }
     if (!base) return SAGE_ERR_NOT_FOUND;
 
-    if (format == SAGE_GPU_FORMAT_RGBA8_UNORM) {
+    if (format == view->rgba_format && format != SAGE_GPU_FORMAT_UNDEFINED) {
         off = m->rgba_offset;
         sz = m->rgba_size;
     } else if (format == view->astc_format && format != SAGE_GPU_FORMAT_UNDEFINED) {
@@ -1444,6 +1702,36 @@ SageResult sage_asset_get_mesh(const SageAssetManager* mgr,
         out_view->metallic = hdr.metallic;
         out_view->roughness = hdr.roughness;
         memcpy(out_view->lods, hdr.lods, sizeof(hdr.lods));
+        out_view->flags = hdr.flags;
+        if ((hdr.flags & SAGE_MSH2_FLAG_HAS_SUBMESHES) != 0u &&
+            s->data_size >= sizeof(SageMesh2Header) + sizeof(SageMesh2MaterialExt)) {
+            SageMesh2MaterialExt ext;
+            size_t sub_off = sizeof(SageMesh2Header) + sizeof(SageMesh2MaterialExt);
+            size_t sub_bytes;
+            memcpy(&ext, s->data + sizeof(SageMesh2Header), sizeof(ext));
+            sub_bytes = (size_t)ext.submesh_count * sizeof(SageMesh2Submesh);
+            if (sub_off + sub_bytes <= s->data_size) {
+                out_view->submesh_count = ext.submesh_count;
+                out_view->submeshes = (ext.submesh_count > 0u)
+                                          ? (const SageMesh2Submesh*)(s->data + sub_off)
+                                          : NULL;
+                out_view->material_count = ext.material_count;
+                if ((hdr.flags & SAGE_MSH2_FLAG_HAS_MATERIAL_REF) != 0u) {
+                    memcpy(out_view->material_asset_path, ext.material_asset_path,
+                           sizeof(out_view->material_asset_path));
+                    out_view->material_asset_path[SAGE_ASSET_PATH_CAPACITY - 1u] = '\0';
+                }
+                if ((hdr.flags & SAGE_MSH2_FLAG_HAS_TRI_MAT_IDS) != 0u &&
+                    ext.tri_mat_id_count > 0u && s->phys_data) {
+                    size_t ids_bytes = (size_t)ext.tri_mat_id_count * sizeof(uint16_t);
+                    if ((size_t)ext.tri_mat_id_offset + ids_bytes <= s->phys_size) {
+                        out_view->tri_material_id_count = ext.tri_mat_id_count;
+                        out_view->tri_material_ids =
+                            (const uint16_t*)(s->phys_data + ext.tri_mat_id_offset);
+                    }
+                }
+            }
+        }
         return SAGE_OK;
     }
 
@@ -1794,5 +2082,91 @@ SageResult sage_asset_get_collider(const SageAssetManager* mgr,
     memcpy(out_view->aabb_max, hdr.aabb_max, sizeof(hdr.aabb_max));
     out_view->blob_bytes = s->data;
     out_view->blob_size = s->data_size;
+    return SAGE_OK;
+}
+
+SageResult sage_asset_get_material(const SageAssetManager* mgr,
+                                   SageAssetHandle h,
+                                   SageMaterialAssetView* out_view) {
+    AssetSlot* s = lookup_slot(mgr, h);
+    if (!s || s->state != SAGE_ASSET_STATE_READY ||
+        s->type != SAGE_ASSET_MATERIAL || !out_view) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    if (!s->data || s->data_size < sizeof(SageMaterialBlobHeader)) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    if (!s->materials) {
+        SageMaterialDesc* decoded = NULL;
+        uint32_t count = 0u;
+        SageResult res = sage_material_deserialize(s->data, s->data_size,
+                                                   &mgr->allocator,
+                                                   &decoded, &count);
+        if (res != SAGE_OK || !decoded || count == 0u) {
+            sage_free(&mgr->allocator, decoded);
+            return (res != SAGE_OK) ? res : SAGE_ERR_ARGUMENT;
+        }
+        s->materials = decoded;
+        s->material_count = count;
+    }
+
+    memset(out_view, 0, sizeof(*out_view));
+    out_view->material_count = s->material_count;
+    out_view->materials = s->materials;
+    out_view->blob_bytes = s->data;
+    out_view->blob_size = s->data_size;
+    return SAGE_OK;
+}
+
+SageResult sage_asset_load_materials_into_lib(const SageAssetManager* mgr,
+                                              SageAssetHandle h,
+                                              SageMaterialLib* lib,
+                                              uint32_t* out_loaded_count) {
+    SageMaterialAssetView view;
+    SageResult res;
+    if (!lib) return SAGE_ERR_ARGUMENT;
+    res = sage_asset_get_material(mgr, h, &view);
+    if (res != SAGE_OK) return res;
+    return sage_material_lib_load_blob(lib, view.blob_bytes, view.blob_size, out_loaded_count);
+}
+
+SageResult sage_asset_get_ibl(const SageAssetManager* mgr,
+                              SageAssetHandle h,
+                              SageIblAssetView* out_view) {
+    AssetSlot* s = lookup_slot(mgr, h);
+    SageIblHeader hdr;
+    uint32_t m;
+    if (!s || s->state != SAGE_ASSET_STATE_READY ||
+        s->type != SAGE_ASSET_IBL || !out_view) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    if (!s->data || s->data_size < sizeof(hdr) ||
+        memcmp(s->data, SAGE_IBL1_MAGIC, 8u) != 0) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    memcpy(&hdr, s->data, sizeof(hdr));
+    if (hdr.version != SAGE_IBL1_VERSION ||
+        hdr.rad_mip_count == 0u || hdr.rad_mip_count > SAGE_IBL1_MAX_MIPS ||
+        (size_t)hdr.irr_offset + (size_t)hdr.irr_size > s->data_size) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    if (!s->phys_data) return SAGE_ERR_NOT_FOUND;
+    for (m = 0u; m < hdr.rad_mip_count; ++m) {
+        if ((size_t)hdr.rad_mips[m].data_offset + (size_t)hdr.rad_mips[m].data_size > s->phys_size) {
+            return SAGE_ERR_ARGUMENT;
+        }
+    }
+
+    memset(out_view, 0, sizeof(*out_view));
+    out_view->irr_width = hdr.irr_width;
+    out_view->irr_height = hdr.irr_height;
+    out_view->irr_rgba16f = (const uint16_t*)(s->data + hdr.irr_offset);
+    out_view->irr_bytes = hdr.irr_size;
+    out_view->rad_width = hdr.rad_width;
+    out_view->rad_height = hdr.rad_height;
+    out_view->rad_mip_count = hdr.rad_mip_count;
+    memcpy(out_view->rad_mips, hdr.rad_mips, sizeof(hdr.rad_mips));
+    out_view->physical_base = s->phys_data;
+    out_view->physical_size = s->phys_size;
     return SAGE_OK;
 }

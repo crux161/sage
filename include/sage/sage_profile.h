@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * Structured logging and fixed-ring-buffer CPU profiler for SAGE.
  * Pure C99, zero filesystem or OS headers; exports Chrome Trace JSON into a

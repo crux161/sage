@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * OS-independent C99 platform HAL, custom allocator contract, capability-safe
  * virtual file / blob I/O, input state + action/axis mapping, and the
