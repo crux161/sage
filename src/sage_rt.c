@@ -805,7 +805,7 @@ static int intersect_aabb(const float ro[3], const float inv_d[3],
 static int intersect_prim(const SageRtPrimitive* p,
                           const float ro[3], const float rd[3],
                           float t_min, float t_max,
-                          float* out_t, float out_n[3]) {
+                          float* out_t, float out_n[3], int* out_front) {
     SageRtPrimType type;
     float met;
     rt_unpack_meta(p->emissive_meta[3], &type, &met);
@@ -824,6 +824,7 @@ static int intersect_prim(const SageRtPrimitive* p,
         out_n[0] = (ro[0] + rd[0] * t - p->v0[0]) / r;
         out_n[1] = (ro[1] + rd[1] * t - p->v0[1]) / r;
         out_n[2] = (ro[2] + rd[2] * t - p->v0[2]) / r;
+        *out_front = rt_dot3(out_n, rd) < 0.0f;
         return 1;
     } else if (type == SAGE_RT_PRIM_BOX) {
         float inv_d[3] = {
@@ -864,6 +865,7 @@ static int intersect_prim(const SageRtPrimitive* p,
         *out_t = hit_t;
         out_n[0] = out_n[1] = out_n[2] = 0.0f;
         out_n[hit_axis] = hit_sign;
+        *out_front = rt_dot3(out_n, rd) < 0.0f;
         return 1;
     } else {
         /* Project along the dominant ray axis and test shared 2D edges.
@@ -895,6 +897,9 @@ static int intersect_prim(const SageRtPrimitive* p,
         float edge1[3],edge2[3];
         for(int i=0;i<3;++i) {edge1[i]=p->v1[i]-p->v0[i];edge2[i]=p->v2[i]-p->v0[i];}
         rt_cross3(edge1,edge2,out_n);rt_norm3(out_n);
+        /* Front = counter-clockwise (outward-wound) side. The normal is the geometric
+         * winding normal (not face-forwarded); sage_rt_hit_outward_normal() handles both. */
+        *out_front = rt_dot3(out_n, rd) < 0.0f;
         return 1;
     }
 }
@@ -925,6 +930,7 @@ int32_t sage_rt_scene_trace_ray(const SageRtScene* scene,
     stack[sp++] = 0u;
     float best_t = t_max;
     float best_n[3] = { 0.0f, 1.0f, 0.0f };
+    int best_front = 1;
     uint32_t best_prim = UINT32_MAX;
 
     while (sp > 0) {
@@ -933,7 +939,9 @@ int32_t sage_rt_scene_trace_ray(const SageRtScene* scene,
             for (uint32_t i = 0u; i < n->count; ++i) {
                 uint32_t pidx = n->left_or_first + i;
                 float t = 0.0f, nrm[3];
-                if (intersect_prim(&scene->prims[pidx], origin, dir, t_min, best_t, &t, nrm)) {
+                int front = 1;
+                if (intersect_prim(&scene->prims[pidx], origin, dir, t_min, best_t, &t, nrm, &front)) {
+                    best_front = front;
                     best_t = t;
                     memcpy(best_n, nrm, sizeof(best_n));
                     best_prim = pidx;
@@ -978,7 +986,20 @@ int32_t sage_rt_scene_trace_ray(const SageRtScene* scene,
     memcpy(out_hit->emissive, pr->emissive_meta, sizeof(float) * 3u);
     out_hit->primitive_index = best_prim;
     out_hit->material_index = (uint32_t)(pr->v2[3] + 0.5f);
+    out_hit->front_face = best_front;
     return 1;
+}
+
+void sage_rt_hit_outward_normal(const SageRtHit* hit, const float dir[3], float out_n[3]) {
+    float s;
+    if (!hit || !dir || !out_n) return;
+    /* Face-forward first, then flip back outward when the ray struck the inside.
+     * Works whether `normal` is the winding normal or face-forwarded. */
+    s = (rt_dot3(hit->normal, dir) > 0.0f) ? -1.0f : 1.0f;
+    if (!hit->front_face) s = -s;
+    out_n[0] = hit->normal[0] * s;
+    out_n[1] = hit->normal[1] * s;
+    out_n[2] = hit->normal[2] * s;
 }
 
 /* =========================================================================

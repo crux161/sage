@@ -225,6 +225,13 @@ typedef struct SageRtHit {
     float emissive[3];
     uint32_t primitive_index;
     uint32_t material_index; /* 0 = legacy inline material; 1..N = 1-based scene material slot */
+    /*
+     * 1 when the ray struck the primitive's outside: sphere/box from outside, or a
+     * triangle on its counter-clockwise (outward-wound) side. For triangles `normal` is
+     * the geometric winding normal (not face-forwarded); medium-tracking code should use
+     * sage_rt_hit_outward_normal(), which is correct for every primitive type.
+     */
+    int32_t front_face;
 } SageRtHit;
 
 int32_t sage_rt_scene_trace_ray(const SageRtScene* scene,
@@ -233,6 +240,8 @@ int32_t sage_rt_scene_trace_ray(const SageRtScene* scene,
                                 float t_min,
                                 float t_max,
                                 SageRtHit* out_hit);
+/* Outward (exterior-facing) surface normal of `hit`, for IOR-stack / random-walk medium tracking. */
+void sage_rt_hit_outward_normal(const SageRtHit* hit, const float dir[3], float out_n[3]);
 float sage_rt_sdf_sample(const SageRtSdfBrick* sdf, const float pos[3]);
 
 /* =========================================================================

@@ -676,13 +676,142 @@ Tracked in detail in [docs/MATERIALS_ROADMAP.md](MATERIALS_ROADMAP.md):
 - **M15 *(Complete)*:** Offline `SAGEMTL1` packing (`.mat.ini` + all 11 glTF 2.0 `KHR_materials_*` extensions), `SAGE_ASSET_MATERIAL = 11` with live hot reload, backwards-compatible `SAGEMSH2` per-submesh/per-triangle `material_id` streams, precomputed 32×32 `RGBA16F` GGX DFG + Charlie sheen LUT (`luts/bsdf_ggx_sheen`), and physically tagged Bistro `SAGEMTL1` baking/loading.
 - **M16 *(Complete)*:** Real-time raster Disney/OpenPBR uber-shader (anisotropic GGX, Kulla-Conty multiscattering LUT, F82 metals, clearcoat, Charlie sheen, Belcour-Barla iridescence) + lazy half-res Kawase BTDF transmission/dispersion pass in `sage_render3d`, folded with **single-source S2L shader transpiler** (`--s2l` → SPIR-V / GLSL 330 / ESSL 310), **convolved HDRI IBL** (`SAGEIBL1`, `SAGE_ASSET_IBL = 12`), **AP1 ACES Filmic** tonemapping, and Grade 1 Ink `sage_bsdf_eval()` parity (**26/26 CTests** + Apple M4 Pro Vulkan verified at 4.01 MiB VRAM).
 - **M17 *(Complete)*:** Two-tier BSSRDF subsurface scattering in `sage_render3d` — Desktop Separable Jimenez (2015) Christensen-Burley H+V SSSS with additive `ONE+ONE` crisp specular recombine + Mali-G610 zero-writeback Mobile On-Tile Pre-Integrated Burley Curvature LUT (`luts/bssrdf_preintegrated`, 32×32 `RGBA16F`, 8 KiB) + exact metric shadow-map thickness backlit translucency + interactive `sage_material_demo` (thin-eared bust, shader-ball torus, 20-preset gallery, live `sage_ui` inspector, white-furnace mode; **0.223 ms GPU @ 1280×720**, **27/27 CTests**).
-- **M18 *(Complete)*:** Full-spectrum BSDF/BTDF/random-walk BSSRDF ray tracing across Tier 0 CPU reference, native Tier 1 Vulkan Compute SW-RT, native Tier 2 `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`, native Tier 3 Apple Silicon Metal 3 HW RT, and Tier 4 CUDA (`SAGE_HAVE_CUDA` launcher + honest host fallback), plus lobe-separated **albedo/BSDF demodulation** in CPU SVGF, Vulkan SVGF, and RK3588 NPU INT8. Verified on Apple M4 Pro: **99.00 dB** coherent parity across all 6 lobes, **36.20 dB** (Metal 3 / CPU Ref), **44.31 dB** (Vulkan Compute / CPU Ref), and **36.88 dB** (Metal 3 / Vulkan Compute) at 128 SPP on the Cornell Box + 6 sculpted Suzanne exit scene, white-furnace / in-volume NEE / nested-volume / demodulation checks, **28/28 CTests**, and KUMO SDK cross-build. See [implementation evidence](MATERIALS_ROADMAP.md#m18-implementation-evidence-2026-12-07).
+- **M18 *(Complete)*:** Full-spectrum BSDF/BTDF/random-walk BSSRDF ray tracing across Tier 0 CPU reference, native Tier 1 Vulkan Compute SW-RT, native Tier 2 `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`, native Tier 3 Apple Silicon Metal 3 HW RT, and Tier 4 CUDA (`SAGE_HAVE_CUDA` launcher + honest host fallback), plus lobe-separated **albedo/BSDF demodulation** in CPU SVGF, Vulkan SVGF, and RK3588 NPU INT8. Verified on Apple M4 Pro: **99.00 dB** coherent parity across all 6 lobes, **36.20 dB** (Metal 3 / CPU Ref), **44.31 dB** (Vulkan Compute / CPU Ref), and **36.88 dB** (Metal 3 / Vulkan Compute) at 128 SPP on the Cornell Box + 6 sculpted Suzanne exit scene, white-furnace / in-volume NEE / nested-volume / demodulation checks, **29/29 CTests**, and KUMO SDK cross-build. The C99 `sage_m18_cornell_test` (anisotropic gold, velvet, clearcoat, dispersive glass, closed jade/wax busts) additionally gates front-face/IOR-stack and dispersion regressions. See [implementation evidence](MATERIALS_ROADMAP.md#m18-implementation-evidence-2026-12-07).
 - **M19 *(Stretch R&D)*:** Unified render-mesh collision exploration (exact closed-mesh inertia, per-triangle materials, exact-source convex decomposition, shared `SAGESDF1` dual-mesh contacts, and direct BVH tri-vs-tri benchmarks for dynamic concave piles like Suzanne).
 - **M20:** Three-tier fluid & volumetric simulation (`sage_fluid`): Tier 1 SPlisHSPlasH (MIT) / spatial-hash PBF-SPH (inspired by The Fluid Toy, MIT), Tier 2 NVIDIA PhysX Flow (`NvFlow`, BSD-3-Clause) Vulkan gameplay fire/smoke, and Tier 3 cinematic VDB playback (`SAGEVDB1` open core + optional `ZibraVDB` plugin).
 
 ---
 
-## SAGE-Lab / Mochibu (餅部) Engine Prerequisites (`S0`–`S6`)
+### M21–M25 — Cinematic & Scalable Rendering
+
+**Goal:** cut-scenes with cinematic polish and gameplay that looks good while
+staying fast. Both come from one renderer that scales features down rather
+than forking. `sage_render3d` already has the M16 PBR uber-shader, the M17 SSS
+tiers, `SAGEIBL1` IBL, bloom / exposure / ACES·AgX / LUT post, GTAO, SSR,
+`sage_sky` fog and CSM. It lacks a temporal pipeline, cinematic camera
+effects, indirect lighting beyond IBL, authored decals, and one switch that
+scales everything together. Each milestone below adds a tier per feature and
+plugs it into the M21 profile; nothing is mandatory on KUMO.
+
+| Milestone | Scope | Why it matters |
+| --- | --- | --- |
+| **M21** | Render quality profiles & dynamic resolution | The single scale-down mechanism; lets a cut-scene switch to cinematic quality |
+| **M22** | Motion vectors, TAA & temporal upscaling | Largest win for both speed (render below output res on Mali) and polish; feeds M23 and RT denoising |
+| **M23** | Physical camera, depth of field, motion blur & offline shot export | Cinematic look for `sage_seq` cut-scenes |
+| **M24** | Baked probe GI & local reflection probes (+ desktop dynamic tier) | Interiors stop looking flat under IBL-only lighting |
+| **M25** | Projected PBR decals | Authored surface detail without extra geometry or a G-buffer |
+
+Later candidates (not scheduled): hair and cloth shading models, volumetric
+local lights, and virtualized geometry beyond M9 LOD/HLOD.
+
+#### M21 — Render Quality Profiles & Dynamic Resolution
+
+- [ ] **`SageR3dQualityProfile` ([sage_render3d.h](../include/sage/sage_render3d.h)):**
+      one versioned struct selecting every per-feature tier — shadow cascades,
+      resolution and PCF taps; GTAO and SSR on/off and resolution; SSS tier
+      (folds in today's `SageSssTier`); transmission resolution; bloom; cloud
+      resolution; `sage_rt` tier (off / hybrid / full); and the M22–M25 tiers
+      as they land.
+- [ ] **Presets:** `KUMO_G610` (gameplay, 128 MiB), `DESKTOP`, `CINEMATIC`
+      (cut-scenes), `AUTHORING` (SAGE-Lab previews, `SAGE_BUDGET_AUTHORING`).
+- [ ] **Hitch-free switching:** every pipeline variant a profile can select is
+      prebuilt into the `VkPipelineCache` at load; the switch happens at a frame
+      boundary and reallocates transient targets inside the active budget.
+- [ ] **`sage_seq` profile cue track:** a cut-scene requests `CINEMATIC` on entry
+      and restores the gameplay profile on exit.
+- [ ] **Dynamic resolution:** optional internal-resolution controller driven
+      by `sage_profile` GPU frame time, bounded per profile. It reaches full
+      quality once M22 upscaling lands.
+
+**Exit:** Bistro flythrough renders under every preset; `KUMO_G610` stays
+inside the 128 MiB budget on Vulkan and Ink; switching profiles in the middle
+of a `sage_seq` shot produces no frame longer than 2× the median frame time.
+
+#### M22 — Temporal Foundation: Motion Vectors, TAA & Temporal Upscaling
+
+- [ ] **Motion vectors:** camera motion reconstructed from depth for static
+      geometry (no extra writeback — the Mali tier). Per-object vectors for
+      moving and skinned meshes come from the ECS shadow-transform pool's
+      previous transforms and the previous frame's skinning palette, written as
+      an `RG16F` target only when the profile enables it.
+- [ ] **TAA:** Halton sub-pixel jitter, YCoCg variance clipping, depth and
+      motion disocclusion rejection, and a sharpening pass folded into the
+      existing combined HDR post pass.
+- [ ] **Temporal upscaling:** render at 50–77 % internal resolution and
+      reconstruct to output. Evaluate AMD FidelityFX FSR 2 (MIT) against an
+      in-house TAAU, and keep whichever passes the Mali budget; both fit
+      guiding constraint 2.
+- [ ] **Shared history:** reuse the TAA history and motion buffers as SVGF
+      (`sage_denoise`) reprojection inputs for hybrid RT effects.
+- [ ] **Ink reference path** for deterministic golden-image tests.
+
+**Exit:** a static Bistro camera path at 67 % internal resolution with
+upscaling reaches ≥ 30 dB against a 16× supersampled native-resolution
+reference; a moving-vehicle test scene stays below the test's
+ghosting-error threshold; and the `KUMO_G610` profile runs at lower GPU
+time than native-resolution rendering without TAA.
+
+#### M23 — Physical Camera, Cinematic Post & Offline Shot Export
+
+- [ ] **Physical camera in `SageCamera3D`:** focal length, sensor size,
+      f-stop, focus distance, shutter angle and per-shot exposure, all keyable
+      on `sage_seq` camera tracks (rack focus, dolly zoom).
+- [ ] **Depth of field:** gather-based bokeh with near/far separation; off in
+      `KUMO_G610` gameplay, half resolution in `DESKTOP`, full in `CINEMATIC`.
+- [ ] **Per-object motion blur** from M22 vectors (tile-max / neighbor-max
+      reconstruction).
+- [ ] **Lens & framing:** vignette, chromatic aberration, film grain and
+      letterbox, folded into the combined post pass to avoid extra passes on
+      tile-based GPUs.
+- [ ] **Offline shot export:** `sage_seq` plays a shot deterministically and
+      writes frames. Optional N-subframe accumulation gives reference motion
+      blur and DoF; an optional `sage_rt` path-traced output serves trailers.
+
+**Exit:** a scripted Bistro cut-scene with rack focus and a moving vehicle
+plays in real time under `CINEMATIC`; the same shot exported with 64-subframe
+accumulation is the reference, and the real-time frames reach ≥ 28 dB against
+it.
+
+#### M24 — Indirect Lighting: Baked Probe GI & Reflection Probes
+
+- [ ] **Irradiance probe volumes** baked offline in `sage_pack` with the
+      `sage_rt` CPU / Vulkan Compute tiers (reusing the M18 BSDF table), stored
+      as a new `SAGEPRB1` asset with per-probe validity plus octahedral depth
+      to stop light leaking through walls.
+- [ ] **Time of day:** store sky visibility and the sun-bounce term separately
+      per probe, so `sage_sky`'s current sky and sun relight the bake at
+      runtime instead of baking a fixed time.
+- [ ] **Streaming:** probe bricks travel with `sage_stream` cells and MLO
+      interiors.
+- [ ] **Local reflection probes:** parallax-corrected box cubemaps prefiltered
+      like `SAGEIBL1`, blended with SSR and IBL as fallbacks.
+- [ ] **Dynamic tier (desktop / Immortalis-G720 / Metal 3):** a DDGI-style probe
+      update that traces a bounded number of probes per frame through
+      `sage_rt_hw`; off in `KUMO_G610`.
+
+**Exit:** the Bistro interior at day and at night reaches ≥ 30 dB against a
+`sage_rt` path-traced reference of indirect light; a wall-adjacent probe test
+shows no light leaking through walls; and the baked tier adds no ray tracing at runtime.
+
+#### M25 — Projected PBR Decals
+
+- [ ] **Clustered decals:** box-projected decals evaluated inside the
+      Forward+ pass from per-cluster decal lists (reusing the light clusters),
+      sampling a `SAGETEX1` atlas of albedo / normal / ORM with angle fade,
+      priority sorting and a layer mask (e.g. never on characters). No G-buffer
+      and no extra pass on Mali.
+- [ ] **Migrate `sage_vfx` decals:** skid, impact and puddle decals move from
+      flat `unit_box` quads to this path.
+- [ ] **Authored decals:** a `SAGEMTL1` decal flag so decals can be authored
+      as materials (SAGE-Lab E5).
+
+**Exit:** 512 decals in Bistro render with no added render pass; the
+measured cost is recorded under each M21 profile; and `sage_vfx` decals
+conform to surface curvature.
+
+---
+
+## SAGE-Lab / Mochibu (餅部) Engine Prerequisites (`S0`–`S7`)
 
 > **Parallel track — land ahead of / alongside M15–M20** (retrofitting GUIDs,
 > reflective schemas, and incremental packing after M20 is expensive).
@@ -708,6 +837,7 @@ Tracked in detail in [docs/MATERIALS_ROADMAP.md](MATERIALS_ROADMAP.md):
 | **S4** | Editor-reflective `SAGEBIN1` schemas (`SCHM` + strippable `META` chunk + writer) | **E3** (reflective inspector) | Before **M17** | Required for E3 |
 | **S5** | PIE sim/render split, unified tick snapshots/replay scrubbing & live asset reload | **E4** (PIE + timeline) | Alongside **M17–M18** | Required for E4 |
 | **S6** | `SageConsoleOps` platform vtable & permissive standalone `sage_player` template | **E6** (export + console plugins) | Before E6 (M20 adds `SAGEVDB1`) | Required for E6 |
+| **S7** | Host-only authoring kernel library (`libsage_author`): sculpt, paint, vector & bake kernels, authoring source formats, editor pick pass | **E7–E9** (sculpt, paint, vector) | After **S3**; before E7 | Required for E7–E9 |
 
 ### S0 — Permissive Licensing, Boundary Gate & Versioned `sage-sdk` Install Pack  *(Complete — Unblocks E0)*
 
@@ -996,6 +1126,82 @@ NDA-gated console backends out-of-tree without forking SAGE or SAGE-Lab.
 **Exit:** `sage_console_ops_test` validates versioned registration, lifecycle,
 and save-data dispatch against the reference stub; `sage_player` boots a packed
 scene and renders a golden frame while passing `sage_boundary_check`.
+
+### S7 — Host-Only Authoring Kernel Library (`libsage_author`)  *(Unblocks E7–E9)*
+
+The compute half of in-editor sculpting, painting and vector authoring. SAGE-Lab
+(MPL-2.0) owns all interaction — modes, brush UI, pen and tablet input, stroke
+smoothing, layer panels and the undo journal. The kernels that turn a
+stroke into data, and data into SAGE runtime formats, live here under Apache-2.0.
+That way they ship versioned in the SDK zip, offline CLI tools can use them, and
+console partners' internal tooling can use them under NDA without touching MPL
+code.
+
+- [ ] **Library boundary:**
+      - New host-scope target `sage_author` (like `sage_pack`: desktop hosts
+        only, never KUMO runtime), shipped as `libsage_author_shared` in
+        `sage-sdk/` with `has_author: true` and an ABI version in
+        `sage-sdk.json`.
+      - Versioned C99 ABI (`abi_version`, `struct_size`, opaque handles); no
+        SDL, Vulkan or C++ types in its headers.
+      - `sage_boundary_check` fails if `sage_player`, any runtime archive, or
+        an exported game references `sage_author` symbols.
+- [ ] **Authoring source formats (edited assets are sources, not runtime outputs):**
+      - `SAGEMSH2` is meshopt-encoded, multi-LOD and meshletized, and
+        `SAGETEX1` is 8-bit RGBA plus ASTC/BC7 mips. Neither is editable.
+      - Add a dense authoring mesh with adjacency and a per-vertex mask
+        channel, plus a sparse tiled layered canvas (256² tiles, 16-bit or
+        float channels, per-layer blend mode and mask).
+      - `libsage_pack` (S2) rebuilds only the touched `SAGEMSH2` / `SAGETEX1`
+        and patches `SAGEPAK2` incrementally; LOD generation and
+        compression stay in `sage_pack`.
+- [ ] **Sculpt kernels:** a dynamic BVH with 64–256-triangle leaves, refitting
+      only dirty leaves. `sage_rt`'s flat SAH BVH is built once per scene, so
+      this is new code, but it shares the node layout and traversal. Brush
+      kernels (draw, grab, inflate, crease, smooth, pinch) run on `sage_jobs`,
+      followed by normal recalculation on dirty triangles, mirrored-ray
+      symmetry and mask-aware falloff.
+- [ ] **Paint kernels:** tile allocation on touch, brush stamping, layer
+      compositing (blend modes, opacity, masks) on `sage_jobs` with an
+      optional `sage_gpu` compute path, and flattening to the canvas'
+      export channels (albedo, roughness, metallic, height, normal).
+- [ ] **Vector kernels:** quadratic and cubic Bézier paths stored in flat
+      arrays, flattening, boolean operations (union / subtract / intersect),
+      and fill and stroke tessellation. Output rasterizes into a canvas layer
+      or extrudes into an authoring mesh.
+- [ ] **Bake kernels:** high-to-low normal and AO baking through the `sage_rt`
+      BVH and the M18 material table.
+- [ ] **Editor pick pass in `sage_render3d`:** `sage_render3d` is Forward+
+      with no G-buffer, so 3D projection painting gets an opt-in
+      triangle-ID + barycentric target. It is available only under
+      `SAGE_BUDGET_AUTHORING` and is never compiled into runtime profiles.
+- [ ] **Undo contract:** every mutating call returns a compact delta
+      (sparse `(vertex_id, old_position)` runs, or touched-tile snapshots) for
+      SAGE-Lab's command journal to store and replay; the library keeps no
+      history of its own.
+
+**Exit:** a 1M-triangle authoring mesh takes a grab stroke with only dirty
+leaves refit, and the median stroke update fits a 60 Hz frame on the
+reference desktop host. A paint stroke on an 8K canvas allocates only the
+touched tiles. A sculpted and painted prop round-trips through
+`libsage_pack` into `SAGEPAK2` and renders in `sage_player`, while
+`sage_boundary_check` proves that no runtime archive references `sage_author`.
+
+> **Relation to the 2026-12 "Unified Graphics & Authoring Architecture"
+> proposal** (`resources/SAGE Graphics & SAGE·Lab Authoring Proposal.pdf`):
+> S7 adopts its sculpt, paint and vector kernels and its rule against runtime
+> regressions, with these corrections.
+>
+> - Real-time rendering is `sage_gpu` + `sage_render3d` + `sage_sky` +
+>   `sage_rt`, not Eshi or libsumi. Eshi backs `sage_renderer` and the Ink
+>   fallback; libsumi is math.
+> - The proposed "Graphics Core" already exists as `sage_gpu` (S1 interop,
+>   budgets and multi-swapchain), `sage_jobs` and `sage_platform`.
+> - Pen and tablet input belongs to SAGE-Lab, not the engine.
+> - Editing works on source formats, not `SAGEMSH2` / `SAGETEX1`.
+> - 3D painting uses the pick pass above, not a G-buffer.
+> - SAGE-Lab loads `libsage_author` from the SDK zip at runtime; it never
+>   links it at compile time.
 
 ---
 

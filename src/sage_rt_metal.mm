@@ -37,6 +37,7 @@ typedef struct MetalRtParams {
     uint32_t pt_meta[4];  /* x=total_spp, y=sample_offset, z=chunk_spp, w=flags(1=stoch,2=rw_sss,4=final) */
 } MetalRtParams;
 
+/* Embedded verbatim from shaders/sage_rt_metal.metal at configure time (see CMakeLists.txt). */
 #include "sage_rt_metal_source.h"
 
 static uint64_t metal_now_ns(void) {

@@ -326,12 +326,13 @@ static inline float3 trace_refract_mtl(
     float ior_stack[4] = { 1.0f, max(ior_c, 1.0f), 1.0f, 1.0f };
     int sp = thin_entry ? 0 : 1;
     float3 throughput = float3(1.0f);
-    float3 cur_atten_col = atten_col;
-    float cur_atten_dist = atten_dist;
-    float3 atten_stack[4];
-    float dist_stack[4];
-    atten_stack[0] = float3(1.0f); dist_stack[0] = 0.0f;
-    atten_stack[1] = atten_col; dist_stack[1] = atten_dist;
+    /* Beer-Lambert parameters per medium, pushed/popped with ior_stack (nested dielectrics). */
+    float3 atten_col_stack[4];
+    float atten_dist_stack[4];
+    atten_col_stack[0] = float3(1.0f); atten_col_stack[1] = atten_col;
+    atten_col_stack[2] = float3(1.0f); atten_col_stack[3] = float3(1.0f);
+    atten_dist_stack[0] = 0.0f; atten_dist_stack[1] = atten_dist;
+    atten_dist_stack[2] = 0.0f; atten_dist_stack[3] = 0.0f;
 
     intersector<triangle_data, instancing> inter;
     inter.assume_geometry_type(geometry_type::triangle);
@@ -346,8 +347,8 @@ static inline float3 trace_refract_mtl(
         auto h = inter.intersect(r, tlas, 0xFFu);
         if (h.type == intersection_type::none) return eval_sky(P, cur_dir) * throughput;
 
-        if (sp > 0 && cur_atten_dist > 1e-4f) {
-            throughput *= beer_lambert(cur_atten_col, cur_atten_dist, h.distance);
+        if (sp > 0 && atten_dist_stack[sp] > 1e-4f) {
+            throughput *= beer_lambert(atten_col_stack[sp], atten_dist_stack[sp], h.distance);
         }
         uint htri = min(h.primitive_id, P.counts.x - 1u);
         TriMeta hm_t = meta[htri];
@@ -356,7 +357,7 @@ static inline float3 trace_refract_mtl(
         uint hmi = uint(hm_t.normal_mat.w + 0.5f);
         bool is_trans = false;
         float hit_ior = 1.0f;
-        float3 nac = cur_atten_col; float nad = cur_atten_dist;
+        float3 nac = float3(1.0f); float nad = 0.0f;
         if (hmi > 0u && hmi <= P.mat_meta.x && materials[hmi - 1u].sheen_trans.z > 0.1f) {
             is_trans = true;
             hit_ior = wavelength_nm>0.0f ? cauchy_ior(materials[hmi-1u].spec_tint_ior.w,materials[hmi-1u].emissive_disp.w,wavelength_nm) : max(materials[hmi - 1u].spec_tint_ior.w, 1.0f);
@@ -375,8 +376,8 @@ static inline float3 trace_refract_mtl(
         float eta_t = exiting ? ior_stack[sp - 1] : hit_ior;
         float3 next_dir = refract(cur_dir, face_n, ior_stack[sp] / max(eta_t, 1.0f));
         if (dot(next_dir, next_dir) > 1e-6f) {
-            if (exiting) { if (sp > 0) sp--; cur_atten_col = atten_stack[sp]; cur_atten_dist = dist_stack[sp]; }
-            else { if (sp == 3) return float3(0.0f); ior_stack[++sp] = hit_ior; cur_atten_col = nac; cur_atten_dist = nad; atten_stack[sp] = nac; dist_stack[sp] = nad; }
+            if (exiting) { if (sp > 0) sp--; }
+            else if (sp < 3) { ++sp; ior_stack[sp] = hit_ior; atten_col_stack[sp] = nac; atten_dist_stack[sp] = nad; }
             cur_dir = normalize(next_dir);
             cur_pos = hpos - face_n * 0.012f;
         } else {
