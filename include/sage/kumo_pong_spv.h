@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Auto-generated SPIR-V for shaders/kumo_pong.vert & shaders/kumo_pong.frag. */
 #ifndef SAGE_KUMO_PONG_SPV_H
 #define SAGE_KUMO_PONG_SPV_H

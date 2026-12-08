@@ -10,8 +10,12 @@ typedef struct Sdl3Backend {
     SageAllocator allocator;
     SageSdl3VideoMode video_mode;
     SDL_Window* window;
+    int window_owned;
+    int video_subsystem_owned;
+    int external_event_loop;
     SDL_Renderer* renderer;
     SDL_GLContext gl_context;
+    int gl_context_owned;
     int vk_library_loaded;
     SDL_Texture* texture;
     int32_t tex_w;
@@ -108,6 +112,7 @@ static SageResult sdl3_poll_events(void* raw,
     Sdl3Backend* sdl = (Sdl3Backend*)raw;
     SDL_Event ev;
 
+    if (sdl->external_event_loop) return SAGE_OK;
     while (SDL_PollEvent(&ev)) {
         switch (ev.type) {
             case SDL_EVENT_QUIT:
@@ -437,11 +442,13 @@ static void sdl3_destroy(void* raw) {
     if (sdl->gamepad) SDL_CloseGamepad(sdl->gamepad);
     if (sdl->texture) SDL_DestroyTexture(sdl->texture);
     if (sdl->renderer) SDL_DestroyRenderer(sdl->renderer);
-    if (sdl->gl_context) SDL_GL_DestroyContext(sdl->gl_context);
-    if (sdl->window) SDL_DestroyWindow(sdl->window);
+    if (sdl->gl_context && sdl->gl_context_owned) SDL_GL_DestroyContext(sdl->gl_context);
+    if (sdl->window && sdl->window_owned) SDL_DestroyWindow(sdl->window);
     if (sdl->vk_library_loaded) SDL_Vulkan_UnloadLibrary();
-    SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
-    if (SDL_WasInit(0) == 0) SDL_Quit();
+    if (sdl->video_subsystem_owned) {
+        SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
+        if (SDL_WasInit(0) == 0) SDL_Quit();
+    }
     sage_free(&alloc, sdl);
 }
 
@@ -469,6 +476,7 @@ static const SagePlatformOps kSdl3Ops = {
 
 SageSdl3Config sage_platform_sdl3_config_default(void) {
     SageSdl3Config cfg;
+    memset(&cfg, 0, sizeof(cfg));
     cfg.title = "SAGE";
     cfg.width = 960;
     cfg.height = 540;
@@ -487,81 +495,110 @@ SagePlatform* sage_platform_sdl3_create(const SageSdl3Config* input_config,
     SagePlatform* platform;
     SDL_WindowFlags flags = 0;
 
-    if (cfg.width <= 0 || cfg.height <= 0) return NULL;
-    if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
-        sage_logf(SAGE_LOG_ERROR, "sdl3", "SDL_InitSubSystem(VIDEO) failed: %s", SDL_GetError());
-        return NULL;
+    if (!cfg.external_window && (cfg.width <= 0 || cfg.height <= 0)) return NULL;
+    if (!cfg.external_window) {
+        if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+            sage_logf(SAGE_LOG_ERROR, "sdl3", "SDL_InitSubSystem(VIDEO) failed: %s", SDL_GetError());
+            return NULL;
+        }
+        SDL_InitSubSystem(SDL_INIT_GAMEPAD); /* Optional; ignore failure if unavailable. */
     }
-    SDL_InitSubSystem(SDL_INIT_GAMEPAD); /* Optional; ignore failure if unavailable. */
 
     sdl = (Sdl3Backend*)sage_calloc(allocator, 1u, sizeof(*sdl));
     if (!sdl) {
-        SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
+        if (!cfg.external_window) SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD);
         return NULL;
     }
     sdl->allocator = allocator ? *allocator : sage_allocator_default();
     if (!sdl->allocator.alloc || !sdl->allocator.realloc || !sdl->allocator.free)
         sdl->allocator = sage_allocator_default();
     sdl->video_mode = cfg.video_mode;
+    sdl->window_owned = cfg.external_window ? 0 : 1;
+    sdl->video_subsystem_owned = cfg.external_window ? 0 : 1;
+    sdl->external_event_loop = cfg.external_event_loop ? 1 : 0;
 
-    if (cfg.resizable) flags |= SDL_WINDOW_RESIZABLE;
-    if (cfg.high_pixel_density) flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    if (cfg.hidden) flags |= SDL_WINDOW_HIDDEN;
-
-    if (cfg.video_mode == SAGE_SDL3_VIDEO_VULKAN) {
-        int vk_loaded = SDL_Vulkan_LoadLibrary(NULL);
+    if (cfg.external_window) {
+        sdl->window = (SDL_Window*)cfg.external_window;
+        if (cfg.video_mode == SAGE_SDL3_VIDEO_VULKAN) {
+            int vk_loaded = SDL_Vulkan_LoadLibrary(NULL);
 #if defined(__APPLE__)
-        if (!vk_loaded) vk_loaded = SDL_Vulkan_LoadLibrary("/opt/homebrew/lib/libvulkan.1.dylib");
-        if (!vk_loaded) vk_loaded = SDL_Vulkan_LoadLibrary("/usr/local/lib/libvulkan.1.dylib");
-        if (!vk_loaded) vk_loaded = SDL_Vulkan_LoadLibrary("/opt/homebrew/lib/libMoltenVK.dylib");
-        if (!vk_loaded) vk_loaded = SDL_Vulkan_LoadLibrary("/usr/local/lib/libMoltenVK.dylib");
+            if (!vk_loaded) vk_loaded = SDL_Vulkan_LoadLibrary("/opt/homebrew/lib/libvulkan.1.dylib");
+            if (!vk_loaded) vk_loaded = SDL_Vulkan_LoadLibrary("/usr/local/lib/libvulkan.1.dylib");
+            if (!vk_loaded) vk_loaded = SDL_Vulkan_LoadLibrary("/opt/homebrew/lib/libMoltenVK.dylib");
+            if (!vk_loaded) vk_loaded = SDL_Vulkan_LoadLibrary("/usr/local/lib/libMoltenVK.dylib");
 #endif
-        if (!vk_loaded) {
-            sage_logf(SAGE_LOG_ERROR, "sdl3", "SDL_Vulkan_LoadLibrary failed: %s", SDL_GetError());
-            sdl3_destroy(sdl);
-            return NULL;
+            if (vk_loaded) sdl->vk_library_loaded = 1;
+        } else if (cfg.video_mode == SAGE_SDL3_VIDEO_OPENGL) {
+            if (cfg.external_gl_context) {
+                sdl->gl_context = (SDL_GLContext)cfg.external_gl_context;
+                sdl->gl_context_owned = 0;
+            } else {
+                sdl->gl_context = SDL_GL_CreateContext(sdl->window);
+                sdl->gl_context_owned = sdl->gl_context ? 1 : 0;
+            }
+            if (sdl->gl_context) SDL_GL_MakeCurrent(sdl->window, sdl->gl_context);
         }
-        sdl->vk_library_loaded = 1;
-        flags |= SDL_WINDOW_VULKAN;
-        sdl->window = SDL_CreateWindow(cfg.title ? cfg.title : "SAGE", cfg.width, cfg.height, flags);
-        if (!sdl->window) {
-            sage_logf(SAGE_LOG_ERROR, "sdl3", "SDL_CreateWindow(VULKAN) failed: %s", SDL_GetError());
-            sdl3_destroy(sdl);
-            return NULL;
-        }
-    } else if (cfg.video_mode == SAGE_SDL3_VIDEO_OPENGL) {
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
-        flags |= SDL_WINDOW_OPENGL;
-        sdl->window = SDL_CreateWindow(cfg.title ? cfg.title : "SAGE", cfg.width, cfg.height, flags);
-        if (!sdl->window) {
-            sage_logf(SAGE_LOG_ERROR, "sdl3", "SDL_CreateWindow(OPENGL) failed: %s", SDL_GetError());
-            sdl3_destroy(sdl);
-            return NULL;
-        }
-        sdl->gl_context = SDL_GL_CreateContext(sdl->window);
-        if (!sdl->gl_context) {
-            sage_logf(SAGE_LOG_ERROR, "sdl3", "SDL_GL_CreateContext failed: %s", SDL_GetError());
-            sdl3_destroy(sdl);
-            return NULL;
-        }
-        SDL_GL_MakeCurrent(sdl->window, sdl->gl_context);
     } else {
-        if (!SDL_CreateWindowAndRenderer(cfg.title ? cfg.title : "SAGE",
-                                         cfg.width, cfg.height, flags,
-                                         &sdl->window, &sdl->renderer)) {
-            sage_logf(SAGE_LOG_ERROR, "sdl3", "SDL_CreateWindowAndRenderer failed: %s", SDL_GetError());
-            sdl3_destroy(sdl);
-            return NULL;
+        if (cfg.resizable) flags |= SDL_WINDOW_RESIZABLE;
+        if (cfg.high_pixel_density) flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        if (cfg.hidden) flags |= SDL_WINDOW_HIDDEN;
+
+        if (cfg.video_mode == SAGE_SDL3_VIDEO_VULKAN) {
+            int vk_loaded = SDL_Vulkan_LoadLibrary(NULL);
+#if defined(__APPLE__)
+            if (!vk_loaded) vk_loaded = SDL_Vulkan_LoadLibrary("/opt/homebrew/lib/libvulkan.1.dylib");
+            if (!vk_loaded) vk_loaded = SDL_Vulkan_LoadLibrary("/usr/local/lib/libvulkan.1.dylib");
+            if (!vk_loaded) vk_loaded = SDL_Vulkan_LoadLibrary("/opt/homebrew/lib/libMoltenVK.dylib");
+            if (!vk_loaded) vk_loaded = SDL_Vulkan_LoadLibrary("/usr/local/lib/libMoltenVK.dylib");
+#endif
+            if (!vk_loaded) {
+                sage_logf(SAGE_LOG_ERROR, "sdl3", "SDL_Vulkan_LoadLibrary failed: %s", SDL_GetError());
+                sdl3_destroy(sdl);
+                return NULL;
+            }
+            sdl->vk_library_loaded = 1;
+            flags |= SDL_WINDOW_VULKAN;
+            sdl->window = SDL_CreateWindow(cfg.title ? cfg.title : "SAGE", cfg.width, cfg.height, flags);
+            if (!sdl->window) {
+                sage_logf(SAGE_LOG_ERROR, "sdl3", "SDL_CreateWindow(VULKAN) failed: %s", SDL_GetError());
+                sdl3_destroy(sdl);
+                return NULL;
+            }
+        } else if (cfg.video_mode == SAGE_SDL3_VIDEO_OPENGL) {
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+            SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+            flags |= SDL_WINDOW_OPENGL;
+            sdl->window = SDL_CreateWindow(cfg.title ? cfg.title : "SAGE", cfg.width, cfg.height, flags);
+            if (!sdl->window) {
+                sage_logf(SAGE_LOG_ERROR, "sdl3", "SDL_CreateWindow(OPENGL) failed: %s", SDL_GetError());
+                sdl3_destroy(sdl);
+                return NULL;
+            }
+            sdl->gl_context = SDL_GL_CreateContext(sdl->window);
+            if (!sdl->gl_context) {
+                sage_logf(SAGE_LOG_ERROR, "sdl3", "SDL_GL_CreateContext failed: %s", SDL_GetError());
+                sdl3_destroy(sdl);
+                return NULL;
+            }
+            sdl->gl_context_owned = 1;
+            SDL_GL_MakeCurrent(sdl->window, sdl->gl_context);
+        } else {
+            if (!SDL_CreateWindowAndRenderer(cfg.title ? cfg.title : "SAGE",
+                                             cfg.width, cfg.height, flags,
+                                             &sdl->window, &sdl->renderer)) {
+                sage_logf(SAGE_LOG_ERROR, "sdl3", "SDL_CreateWindowAndRenderer failed: %s", SDL_GetError());
+                sdl3_destroy(sdl);
+                return NULL;
+            }
         }
     }
 
     sdl->start_counter = SDL_GetPerformanceCounter();
     sdl->counter_freq = SDL_GetPerformanceFrequency();
     sdl3_set_vsync(sdl, cfg.vsync);
-    open_first_gamepad_if_none(sdl);
+    if (!cfg.external_window) open_first_gamepad_if_none(sdl);
 
     platform = sage_platform_create(&kSdl3Ops, sdl, allocator);
     if (!platform) {
@@ -569,4 +606,59 @@ SagePlatform* sage_platform_sdl3_create(const SageSdl3Config* input_config,
         return NULL;
     }
     return platform;
+}
+
+static SageResult sdl3_ext_create_vk_surface(void* raw, void* vk_instance, uint64_t* out_surface) {
+    SDL_Window* win = (SDL_Window*)raw;
+    VkSurfaceKHR surf = 0;
+    if (!win || !vk_instance || !out_surface) return SAGE_ERR_ARGUMENT;
+    if (!SDL_Vulkan_CreateSurface(win, (VkInstance)vk_instance, NULL, &surf)) {
+        return SAGE_ERR_RENDER;
+    }
+    *out_surface = (uint64_t)(uintptr_t)surf;
+    return SAGE_OK;
+}
+
+static void sdl3_ext_get_drawable_size(void* raw, int32_t* out_w, int32_t* out_h) {
+    SDL_Window* win = (SDL_Window*)raw;
+    int w = 1, h = 1;
+    if (win) SDL_GetWindowSizeInPixels(win, &w, &h);
+    if (out_w) *out_w = (int32_t)w;
+    if (out_h) *out_h = (int32_t)h;
+}
+
+static SageResult sdl3_ext_gl_swap_buffers(void* raw) {
+    SDL_Window* win = (SDL_Window*)raw;
+    return (win && SDL_GL_SwapWindow(win)) ? SAGE_OK : SAGE_ERR_RENDER;
+}
+
+SagePlatform* sage_platform_sdl3_attach_window(void* sdl_window,
+                                               SageSdl3VideoMode video_mode,
+                                               const SageAllocator* allocator) {
+    SageSdl3Config cfg;
+    if (!sdl_window) return NULL;
+    cfg = sage_platform_sdl3_config_default();
+    cfg.video_mode = video_mode;
+    cfg.external_window = sdl_window;
+    cfg.external_event_loop = 1;
+    return sage_platform_sdl3_create(&cfg, allocator);
+}
+
+SageResult sage_platform_sdl3_fill_gpu_hooks(void* sdl_window,
+                                             SageSdl3VideoMode video_mode,
+                                             SageGpuHostHooks* out_hooks) {
+    if (!sdl_window || !out_hooks) return SAGE_ERR_ARGUMENT;
+    memset(out_hooks, 0, sizeof(*out_hooks));
+    out_hooks->user_data = sdl_window;
+    out_hooks->get_drawable_size = sdl3_ext_get_drawable_size;
+    if (video_mode == SAGE_SDL3_VIDEO_VULKAN) {
+        out_hooks->get_vk_proc_addr = (SageGpuProcAddress (*)(void*, void*, const char*))sdl3_get_vk_proc_addr;
+        out_hooks->get_vk_instance_extensions = sdl3_get_vk_instance_extensions;
+        out_hooks->create_vk_surface = sdl3_ext_create_vk_surface;
+        out_hooks->destroy_vk_surface = sdl3_destroy_vk_surface;
+    } else if (video_mode == SAGE_SDL3_VIDEO_OPENGL) {
+        out_hooks->get_gl_proc_addr = (SageGpuProcAddress (*)(void*, const char*))sdl3_get_gl_proc_addr;
+        out_hooks->gl_swap_buffers = sdl3_ext_gl_swap_buffers;
+    }
+    return SAGE_OK;
 }

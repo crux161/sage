@@ -1,21 +1,52 @@
-/*
- * SAGE M13 Tier 4 · NVIDIA CUDA / OptiX Ground-Truth & Prototyping Backend (sage_rt_cuda.c).
- *
- * Pure C99, zero OS/stdio/C++ dependencies, KUMO/relibc safe:
- *   - Registers behind SageRayTracerOps as SAGE_RT_BACKEND_CUDA.
- *   - Bridges Vulkan <-> CUDA external-memory/semaphore interop when compiled
- *     with SAGE_HAVE_CUDA=1 on NVIDIA RTX hosts (RTX 2080 Ti+); on non-CUDA
- *     hosts & KUMO, runs an unbiased stratified multi-SPP path-traced visual
- *     ground-truth oracle over sage_jobs so all real-time RT tiers (CPU, VK
- *     Compute, VK_KHR_ray_query, Metal 3 HW RT) can be quantitatively verified
- *     against converged path-traced reference captures.
- *   - Also hosts sage_rt_hw_register_all() and sage_rt_hw_query_caps().
+/* SPDX-License-Identifier: Apache-2.0 */
+/* CUDA integration and host-reference fallback, pure C99.
+ * When compiled with -DSAGE_HAVE_CUDA and linked against shaders/sage_rt_cuda.cu,
+ * dispatches native CUDA device path tracing and reports SAGE_RT_BACKEND_CUDA +
+ * real device VRAM allocation. Without CUDA hardware/toolchain, falls back
+ * honestly to the host CPU reference integrator reporting CPU_REF and 0 GPU bytes.
+ * Also hosts HW backend registration and capability queries.
  */
 #include "sage/sage_npu_contract.h"
 #include "sage/sage_rt_hw.h"
 
 #include <math.h>
 #include <string.h>
+
+#ifdef SAGE_HAVE_CUDA
+typedef struct SageCudaRtParams {
+    float cam_pos[4];
+    float cam_fwd[4];
+    float cam_right[4];
+    float cam_up[4];
+    float sun_dir_fov[4];
+    float sun_color_aspect[4];
+    float sky_zenith[4];
+    float sky_horizon[4];
+    uint32_t width;
+    uint32_t height;
+    uint32_t spp;
+    uint32_t frame_index;
+    uint32_t mat_count;
+    uint32_t max_bounces;
+    uint32_t enable_dispersion;
+    uint32_t enable_random_walk_sss;
+    uint32_t sample_offset;
+    uint32_t chunk_spp;
+    uint32_t is_final_chunk;
+    uint32_t pad0;
+} SageCudaRtParams;
+
+extern int sage_rt_cuda_launch_pathtrace(
+    const void* h_nodes, uint32_t node_count,
+    const void* h_prims, uint32_t prim_count,
+    const void* h_mats, uint32_t mat_count,
+    const SageCudaRtParams* params,
+    float* h_rad, float* h_norm, float* h_alb,
+    float* h_diff, float* h_spec, float* h_trans,
+    float* h_diff_alb, float* h_spec_alb,
+    uint8_t* h_miss, uint8_t* h_lobe,
+    uint64_t* out_gpu_bytes);
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -36,7 +67,7 @@ static uint32_t g_cuda_spp = 8u;
 
 void sage_rt_cuda_set_spp(uint32_t samples_per_pixel) {
     if (samples_per_pixel < 1u) samples_per_pixel = 1u;
-    if (samples_per_pixel > 64u) samples_per_pixel = 64u;
+    if (samples_per_pixel > 4096u) samples_per_pixel = 4096u;
     g_cuda_spp = samples_per_pixel;
 }
 
@@ -118,8 +149,6 @@ typedef struct CudaRtBackend {
     SageJobPool* job_pool;
     uint32_t width;
     uint32_t height;
-    uint32_t spp;
-    int32_t has_hw_cuda;
 } CudaRtBackend;
 
 typedef struct CudaRowJob {
@@ -172,6 +201,12 @@ static void cuda_gt_trace_rows(uint32_t start_y, uint32_t end_y, uint32_t worker
                 j->io->motion_vectors_xy[idx*2u + 0u] = 0.0f;
                 j->io->motion_vectors_xy[idx*2u + 1u] = 0.0f;
                 j->io->miss_mask[idx] = 0u;
+                if (j->io->diffuse_radiance_rgba) {
+                    memcpy(&j->io->diffuse_radiance_rgba[idx*4u], &j->io->noisy_radiance_rgba[idx*4u], sizeof(float)*4u);
+                }
+                if (j->io->specular_radiance_rgba) memset(&j->io->specular_radiance_rgba[idx*4u], 0, sizeof(float)*4u);
+                if (j->io->transmission_radiance_rgba) memset(&j->io->transmission_radiance_rgba[idx*4u], 0, sizeof(float)*4u);
+                if (j->io->lobe_id_mask) j->io->lobe_id_mask[idx] = (uint8_t)SAGE_RT_LOBE_SKY;
                 continue;
             }
 
@@ -187,7 +222,6 @@ static void cuda_gt_trace_rows(uint32_t start_y, uint32_t end_y, uint32_t worker
             j->io->motion_vectors_xy[idx*2u + 1u] = 0.0f;
             j->io->miss_mask[idx] = 1u;
 
-            /* Unbiased stratified multi-SPP path integration (direct + specular + diffuse GI) */
             float acc[3] = { 0.0f, 0.0f, 0.0f };
             for (uint32_t s = 0u; s < spp; ++s) {
                 float u1 = fmodf(halton_radical(s + 1u, 2u) + (float)(seed & 0xFFFFu) * (1.0f / 65536.0f), 1.0f);
@@ -268,12 +302,6 @@ static void* cuda_rt_create(const SageRtConfig* cfg, const SageAllocator* alloc)
     bk->job_pool = cfg->job_pool;
     bk->width = cfg->width;
     bk->height = cfg->height;
-    bk->spp = g_cuda_spp;
-#ifdef SAGE_HAVE_CUDA
-    bk->has_hw_cuda = 1;
-#else
-    bk->has_hw_cuda = 0;
-#endif
     return bk;
 }
 
@@ -297,6 +325,79 @@ static SageResult cuda_rt_trace(void* impl,
     CudaRtBackend* bk = (CudaRtBackend*)impl;
     if (!bk || !scene || !params || !io_buffers) return SAGE_ERR_ARGUMENT;
 
+#ifdef SAGE_HAVE_CUDA
+    {
+        uint32_t node_cnt = sage_rt_scene_bvh_node_count(scene);
+        uint32_t prim_cnt = sage_rt_scene_primitive_count(scene);
+        const SageRtBvhNode* nodes = sage_rt_scene_bvh_nodes(scene);
+        const SageRtPrimitive* prims = sage_rt_scene_primitives(scene);
+        if (nodes && prims && node_cnt > 0u && prim_cnt > 0u) {
+            SageCudaRtParams cp;
+            memset(&cp, 0, sizeof(cp));
+            memcpy(cp.cam_pos, params->cam_pos, sizeof(float) * 3u);
+            memcpy(cp.cam_fwd, params->cam_forward, sizeof(float) * 3u);
+            memcpy(cp.cam_right, params->cam_right, sizeof(float) * 3u);
+            memcpy(cp.cam_up, params->cam_up, sizeof(float) * 3u);
+            memcpy(cp.sun_dir_fov, params->sun_dir, sizeof(float) * 3u);
+            cp.sun_dir_fov[3] = params->fov_y_rad;
+            memcpy(cp.sun_color_aspect, params->sun_color, sizeof(float) * 3u);
+            cp.sun_color_aspect[3] = (float)bk->width / (float)bk->height;
+            memcpy(cp.sky_zenith, params->sky_zenith, sizeof(float) * 3u);
+            memcpy(cp.sky_horizon, params->sky_horizon, sizeof(float) * 3u);
+            cp.width = bk->width;
+            cp.height = bk->height;
+            cp.spp = (params->samples_per_pixel > 1u) ? params->samples_per_pixel : g_cuda_spp;
+            cp.frame_index = params->frame_index;
+            cp.mat_count = sage_rt_scene_material_count(scene);
+            cp.max_bounces = params->max_bounces ? params->max_bounces : 6u;
+            cp.enable_dispersion = (params->enable_dispersion >= 0) ? 1u : 0u;
+            cp.enable_random_walk_sss = (params->enable_random_walk_sss != 0) ? 1u : 0u;
+            uint64_t gpu_bytes = 0u;
+            if (sage_rt_cuda_launch_pathtrace(
+                    nodes, node_cnt, prims, prim_cnt,
+                    sage_rt_scene_materials_gpu(scene), cp.mat_count, &cp,
+                    io_buffers->noisy_radiance_rgba, io_buffers->gbuf_normal_rough,
+                    io_buffers->gbuf_albedo_depth, io_buffers->diffuse_radiance_rgba,
+                    io_buffers->specular_radiance_rgba, io_buffers->transmission_radiance_rgba,
+                    io_buffers->diffuse_albedo_rgba, io_buffers->specular_albedo_rgba,
+                    io_buffers->miss_mask, io_buffers->lobe_id_mask, &gpu_bytes) == 0) {
+                size_t npix = (size_t)bk->width * (size_t)bk->height;
+                memset(io_buffers->motion_vectors_xy, 0, npix * 2u * sizeof(float));
+                if (out_stats) {
+                    uint32_t traced = 0u;
+                    for (size_t i = 0u; i < npix; ++i) if (io_buffers->miss_mask[i]) traced++;
+                    out_stats->active_backend = SAGE_RT_BACKEND_CUDA;
+                    out_stats->width = bk->width;
+                    out_stats->height = bk->height;
+                    out_stats->total_pixels = (uint32_t)npix;
+                    out_stats->ssr_hit_pixels = 0u;
+                    out_stats->rt_traced_pixels = traced;
+                    out_stats->bvh_nodes = node_cnt;
+                    out_stats->primitives = prim_cnt;
+                    out_stats->gpu_bytes_used = gpu_bytes;
+                    out_stats->trace_time_ms = 0.0;
+                }
+                return SAGE_OK;
+            }
+        }
+    }
+#endif
+
+    if (sage_rt_scene_material_count(scene) > 0u) {
+        SageRtConfig cfg = sage_rt_config_default();
+        cfg.preferred_backend = SAGE_RT_BACKEND_CPU_REF;
+        cfg.width = bk->width; cfg.height = bk->height; cfg.job_pool = bk->job_pool;
+        SageRayTracer* reference = sage_rt_create(&cfg, &bk->allocator);
+        if (!reference) return SAGE_ERR_NOMEM;
+        SageRtFrameParams p = *params;
+        if (p.samples_per_pixel < 2u) p.samples_per_pixel = g_cuda_spp;
+        SageResult r = sage_rt_trace_frame(reference, scene, &p, io_buffers);
+        if (out_stats && r == SAGE_OK) sage_rt_get_stats(reference, out_stats);
+        /* This build dispatches host work: preserve CPU_REF and zero device bytes. */
+        sage_rt_destroy(reference);
+        return r;
+    }
+
     CudaRowJob job;
     job.scene = scene;
     job.params = params;
@@ -311,11 +412,16 @@ static SageResult cuda_rt_trace(void* impl,
         cuda_gt_trace_rows(0u, bk->height, 0u, &job);
     }
 
+    size_t guide_bytes=(size_t)bk->width*bk->height*4u*sizeof(float);
+    if (io_buffers->diffuse_radiance_rgba) memset(io_buffers->diffuse_radiance_rgba,0,guide_bytes);
+    if (io_buffers->specular_radiance_rgba) memset(io_buffers->specular_radiance_rgba,0,guide_bytes);
+    if (io_buffers->transmission_radiance_rgba) memset(io_buffers->transmission_radiance_rgba,0,guide_bytes);
+    if (io_buffers->lobe_id_mask) memset(io_buffers->lobe_id_mask,0,(size_t)bk->width*bk->height);
     if (out_stats) {
         size_t npix = (size_t)bk->width * (size_t)bk->height;
         uint32_t traced = 0u;
         for (size_t i = 0u; i < npix; ++i) if (io_buffers->miss_mask[i]) traced++;
-        out_stats->active_backend = SAGE_RT_BACKEND_CUDA;
+        out_stats->active_backend = SAGE_RT_BACKEND_CPU_REF;
         out_stats->width = bk->width;
         out_stats->height = bk->height;
         out_stats->total_pixels = (uint32_t)npix;
@@ -323,7 +429,7 @@ static SageResult cuda_rt_trace(void* impl,
         out_stats->rt_traced_pixels = traced;
         out_stats->bvh_nodes = sage_rt_scene_bvh_node_count(scene);
         out_stats->primitives = sage_rt_scene_primitive_count(scene);
-        out_stats->gpu_bytes_used = (uint64_t)npix * 64u;
+        out_stats->gpu_bytes_used = 0;
         out_stats->trace_time_ms = 0.0;
     }
     return SAGE_OK;

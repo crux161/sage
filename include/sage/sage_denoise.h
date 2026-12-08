@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE M8.5 Unified Spatio-Temporal Reconstruction & Denoiser (sage_denoise, pure C99).
  *
@@ -45,6 +46,8 @@ typedef struct SageDenoiserConfig {
     SageGpuDevice* gpu;         /* Optional for SVGF_VK_COMP */
     SageJobPool* job_pool;      /* Parallelizes SVGF_CPU */
     const SageShaderAssetView* compute_shader; /* Optional SPIR-V (shaders/rt_svgf) */
+    int32_t enable_separated_lobes;     /* M18: 1 = denoise diffuse/specular/transmission separately when guides present */
+    int32_t enable_albedo_demodulation; /* M18: 1 = demodulate diffuse/specular by BSDF albedo guides before filtering */
 } SageDenoiserConfig;
 
 typedef struct SageDenoiserStats {

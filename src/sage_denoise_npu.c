@@ -16,6 +16,7 @@
 #include "sage/sage_rt_hw.h"
 
 #include <math.h>
+#include "sage_denoise_internal.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -32,6 +33,12 @@ typedef struct NpuDenoiserImpl {
     int32_t history_valid;
     int8_t* prev_rgb_i8; /* Previous frame denoised INT8 [W*H*3] for temporal MAC */
     int8_t* prev_depth_i8;
+    uint8_t* prev_lobes;
+    float* lobe_output;
+    float* accumulation;
+    uint8_t* history_accept;
+    int separated_enabled;
+    int demod_enabled;
 } NpuDenoiserImpl;
 
 static void copy_str_npu(char* dst, size_t cap, const char* src) {
@@ -60,6 +67,9 @@ typedef struct NpuInt8Job {
     const int8_t* in_8ch;
     const int8_t* prev_rgb;
     const int8_t* prev_depth;
+    const uint8_t* prev_lobes;
+    const uint8_t* lobe_mask; /* M18 optional dominant lobe ID for edge-stopping */
+    uint8_t* history_accept;
     int8_t* out_3ch;
     uint32_t width;
     uint32_t height;
@@ -83,12 +93,16 @@ static void npu_int8_infer_rows(uint32_t y0, uint32_t y1, uint32_t worker_id, vo
     for (int32_t y = (int32_t)y0; y < (int32_t)y1; ++y) {
         for (int32_t x = 0; x < w; ++x) {
             size_t cidx = (size_t)y * (size_t)w + (size_t)x;
+            j->history_accept[cidx] = 0;
             const int8_t* c = &j->in_8ch[cidx * 8u];
             int32_t c_nx = (int32_t)c[3];
             int32_t c_ny = (int32_t)c[4];
             int32_t c_d  = (int32_t)c[5];
+            uint8_t c_lobe = j->lobe_mask ? j->lobe_mask[cidx] : 0u;
+            int32_t sharp_lobe = (c_lobe == (uint8_t)SAGE_RT_LOBE_TRANSMISSION ||
+                                  c_lobe == (uint8_t)SAGE_RT_LOBE_CLEARCOAT) ? 1 : 0;
 
-            /* Edge-preserving 5x5 INT8 MAC spatial filter */
+            /* Edge-preserving 5x5 INT8 MAC spatial filter with M18 lobe-boundary stop */
             int32_t sum_r = 0, sum_g = 0, sum_b = 0, sum_w = 0;
             for (int32_t dy = -2; dy <= 2; ++dy) {
                 int32_t ny = y + dy;
@@ -97,13 +111,16 @@ static void npu_int8_infer_rows(uint32_t y0, uint32_t y1, uint32_t worker_id, vo
                 for (int32_t dx = -2; dx <= 2; ++dx) {
                     int32_t nx = x + dx;
                     if (nx < 0) nx = 0; else if (nx >= w) nx = w - 1;
-                    const int8_t* s = &j->in_8ch[((size_t)ny * (size_t)w + (size_t)nx) * 8u];
+                    size_t nidx = (size_t)ny * (size_t)w + (size_t)nx;
+                    if (j->lobe_mask && j->lobe_mask[nidx] != c_lobe) continue;
+                    const int8_t* s = &j->in_8ch[nidx * 8u];
                     int32_t dn = abs((int32_t)s[3] - c_nx) + abs((int32_t)s[4] - c_ny);
                     int32_t dd = abs((int32_t)s[5] - c_d);
                     /* Fast INT8 edge-stop gate (no floating point inside NPU MAC loop!) */
-                    int32_t w_edge = 64 - dn * 2 - dd * 4;
+                    int32_t w_edge = sharp_lobe ? (64 - dn * 4 - dd * 8) : (64 - dn * 2 - dd * 4);
                     if (w_edge < 0) w_edge = 0;
                     int32_t wt = (wy * kGauss[dx + 2] * w_edge) >> 4;
+                    if (sharp_lobe && dx == 0 && dy == 0) wt *= 3;
                     if (wt <= 0 && dx == 0 && dy == 0) wt = 16;
                     sum_r += (int32_t)s[0] * wt;
                     sum_g += (int32_t)s[1] * wt;
@@ -119,14 +136,13 @@ static void npu_int8_infer_rows(uint32_t y0, uint32_t y1, uint32_t worker_id, vo
             /* Motion-vector reprojected INT8 temporal accumulation */
             if (j->history_valid && j->prev_rgb && j->prev_depth) {
                 /* Motion encoded as mv * 4.0 * 127 -> convert back to pixel delta */
-                int32_t px_off_x = ((int32_t)c[6] * w) / (2 * 4 * 127);
-                int32_t px_off_y = -((int32_t)c[7] * h) / (2 * 4 * 127);
-                int32_t rx = x - px_off_x;
-                int32_t ry = y - px_off_y;
+                int32_t rx = (int32_t)floorf((float)x + 0.5f + (float)c[6]*(float)w/(4.0f*127.0f));
+                int32_t ry = (int32_t)floorf((float)y + 0.5f + (float)c[7]*(float)h/(4.0f*127.0f));
                 if (rx >= 0 && rx < w && ry >= 0 && ry < h) {
                     size_t ridx = (size_t)ry * (size_t)w + (size_t)rx;
                     int32_t pd = (int32_t)j->prev_depth[ridx];
-                    if (abs(pd - c_d) <= 6) {
+                    if (abs(pd - c_d) <= 6 && (!j->lobe_mask || j->lobe_mask[cidx] == j->prev_lobes[ridx])) {
+                        j->history_accept[cidx] = 1;
                         int32_t a = j->temporal_q8;
                         int32_t ia = 256 - a;
                         sr = (sr * a + (int32_t)j->prev_rgb[ridx * 3u + 0u] * ia) >> 8;
@@ -152,6 +168,8 @@ static void* npu_dn_create(const SageDenoiserConfig* cfg, const SageAllocator* a
     if (!impl) return NULL;
     impl->allocator = *alloc;
     impl->job_pool = cfg->job_pool;
+    impl->separated_enabled = cfg->enable_separated_lobes;
+    impl->demod_enabled = cfg->enable_albedo_demodulation != 0;
     impl->width = cfg->width;
     impl->height = cfg->height;
     impl->temporal_alpha = cfg->temporal_alpha > 0.01f ? cfg->temporal_alpha : 0.16f;
@@ -177,9 +195,13 @@ static void* npu_dn_create(const SageDenoiserConfig* cfg, const SageAllocator* a
         }
         total_dma += (uint64_t)(in_b + out_b);
     }
-    impl->prev_rgb_i8 = (int8_t*)sage_calloc(alloc, out_b, 1u);
+    impl->prev_rgb_i8 = (int8_t*)sage_calloc(alloc, out_b * 3u, 1u);
     impl->prev_depth_i8 = (int8_t*)sage_calloc(alloc, npix, 1u);
-    if (!impl->prev_rgb_i8 || !impl->prev_depth_i8) goto fail;
+    impl->prev_lobes = (uint8_t*)sage_calloc(alloc,npix,1u);
+    impl->lobe_output = (float*)sage_calloc(alloc,npix*4u,sizeof(float));
+    impl->accumulation = (float*)sage_calloc(alloc,npix*4u,sizeof(float));
+    impl->history_accept = (uint8_t*)sage_calloc(alloc,npix,1u);
+    if (!impl->prev_rgb_i8 || !impl->prev_depth_i8 || !impl->prev_lobes || !impl->lobe_output || !impl->accumulation || !impl->history_accept) goto fail;
     impl->session.total_dma_vmo_bytes = total_dma;
     return impl;
 
@@ -188,6 +210,10 @@ fail:
         sage_free(alloc, impl->ring[s].mapped_in);
         sage_free(alloc, impl->ring[s].mapped_out);
     }
+    sage_free(alloc, impl->prev_lobes);
+    sage_free(alloc, impl->lobe_output);
+    sage_free(alloc, impl->accumulation);
+    sage_free(alloc, impl->history_accept);
     sage_free(alloc, impl->prev_rgb_i8);
     sage_free(alloc, impl->prev_depth_i8);
     sage_free(alloc, impl);
@@ -202,6 +228,10 @@ static void npu_dn_destroy(void* ptr) {
         sage_free(&alloc, impl->ring[s].mapped_in);
         sage_free(&alloc, impl->ring[s].mapped_out);
     }
+    sage_free(&alloc, impl->prev_lobes);
+    sage_free(&alloc, impl->lobe_output);
+    sage_free(&alloc, impl->accumulation);
+    sage_free(&alloc, impl->history_accept);
     sage_free(&alloc, impl->prev_rgb_i8);
     sage_free(&alloc, impl->prev_depth_i8);
     sage_free(&alloc, impl);
@@ -245,48 +275,66 @@ static SageResult npu_dn_run(void* ptr,
     impl->write_slot = (impl->write_slot + 1u) % SAGE_NPU_RING_SLOTS;
     SageNpuDmaVmo* vmo = &impl->ring[slot];
 
-    /* 1. Pack sparse noisy RT + G-Buffer into 8-byte/pixel INT8 DMA VMO tensor */
-    sage_denoise_pack_npu_tensor_i8(input, vmo->mapped_in);
-    impl->session.jobs_submitted++;
-    vmo->fence_seq = impl->session.jobs_submitted;
-
-    /* 2. Run RK3588 NPU INT8 inference (hardware <nimbus/npu.h> / RKNN / bit-accurate INT8 oracle) */
-    NpuInt8Job job;
-    job.in_8ch = vmo->mapped_in;
-    job.prev_rgb = impl->prev_rgb_i8;
-    job.prev_depth = impl->prev_depth_i8;
-    job.out_3ch = vmo->mapped_out;
-    job.width = impl->width;
-    job.height = impl->height;
-    job.history_valid = impl->history_valid;
-    int32_t tq = (int32_t)(impl->temporal_alpha * 256.0f + 0.5f);
-    if (tq < 16) tq = 16; else if (tq > 240) tq = 240;
-    job.temporal_q8 = tq;
-
-    if (impl->job_pool) {
-        (void)sage_jobs_parallel_for(impl->job_pool, impl->height, 8u, npu_int8_infer_rows, &job);
-    } else {
-        npu_int8_infer_rows(0u, impl->height, 0u, &job);
+    size_t npix = (size_t)impl->width * impl->height;
+    int separated = impl->separated_enabled && dn_valid_separated_guides(input);
+    int history_ok = impl->history_valid == (separated ? 2 : 1);
+    const float* guides[3] = { input->diffuse_radiance_rgba,input->specular_radiance_rgba,input->transmission_radiance_rgba };
+    memset(impl->accumulation,0,npix*4u*sizeof(float));
+    float input_variance = calc_luma_var(input->noisy_radiance_rgba,impl->width,impl->height);
+    for (int channel=0;channel<(separated ? 3 : 1);++channel) {
+        /* Reuse the compact 8-channel ABI for each radiance lobe. Each stream
+         * has independent temporal history; depth and lobe IDs stay immutable
+         * until all streams finish. No change to the RK3588 tensor contract. */
+        SageRtFrameBuffers view = *input;
+        const float* src_stream = separated ? guides[channel] : input->noisy_radiance_rgba;
+        if (impl->demod_enabled) {
+            for (size_t i = 0; i < npix; ++i) {
+                float df[3];
+                dn_get_demod_factor(input, channel, separated, 1, 0.10f, i, df);
+                impl->lobe_output[4u * i + 0u] = src_stream[4u * i + 0u] / df[0];
+                impl->lobe_output[4u * i + 1u] = src_stream[4u * i + 1u] / df[1];
+                impl->lobe_output[4u * i + 2u] = src_stream[4u * i + 2u] / df[2];
+                impl->lobe_output[4u * i + 3u] = 1.0f;
+            }
+            view.noisy_radiance_rgba = impl->lobe_output;
+        } else if (separated) {
+            view.noisy_radiance_rgba = (float*)guides[channel];
+        }
+        sage_denoise_pack_npu_tensor_i8(&view,vmo->mapped_in);
+        vmo->fence_seq = ++impl->session.jobs_submitted;
+        NpuInt8Job job;
+        job.in_8ch=vmo->mapped_in; job.prev_rgb=impl->prev_rgb_i8+(size_t)channel*npix*3u;
+        job.prev_depth=impl->prev_depth_i8;job.prev_lobes=impl->prev_lobes;job.lobe_mask=input->lobe_id_mask;
+        job.history_accept=impl->history_accept;job.out_3ch=vmo->mapped_out;job.width=impl->width;job.height=impl->height;job.history_valid=history_ok;
+        int32_t tq=(int32_t)(impl->temporal_alpha*256.0f+0.5f);
+        job.temporal_q8=tq<16 ? 16 : (tq>240 ? 240 : tq);
+        if (impl->job_pool) sage_jobs_parallel_for(impl->job_pool,impl->height,8u,npu_int8_infer_rows,&job);
+        else npu_int8_infer_rows(0,impl->height,0,&job);
+        ++impl->session.jobs_completed;
+        memcpy(impl->prev_rgb_i8+(size_t)channel*npix*3u,vmo->mapped_out,npix*3u);
+        sage_denoise_unpack_npu_rgb_i8(vmo->mapped_out,impl->width,impl->height,impl->lobe_output);
+        for(size_t i=0;i<npix;++i) {
+            float df[3];
+            dn_get_demod_factor(input, channel, separated, impl->demod_enabled, 0.10f, i, df);
+            for(int k=0;k<3;++k) impl->accumulation[4*i+k]+=impl->lobe_output[4*i+k]*df[k];
+        }
     }
-    impl->session.jobs_completed++;
-
-    /* Save INT8 history for next frame's temporal MAC */
-    size_t npix = (size_t)impl->width * (size_t)impl->height;
-    memcpy(impl->prev_rgb_i8, vmo->mapped_out, npix * 3u);
-    for (size_t i = 0u; i < npix; ++i) {
-        impl->prev_depth_i8[i] = vmo->mapped_in[i * 8u + 5u];
+    for(size_t i=0;i<npix;++i) {
+        impl->prev_depth_i8[i]=vmo->mapped_in[8*i+5];
+        impl->prev_lobes[i]=input->lobe_id_mask ? input->lobe_id_mask[i] : 0;
+        impl->accumulation[4*i+3]=1;
     }
-    impl->history_valid = 1;
-
-    /* 3. Unpack denoised INT8 RGB tensor back into HDR float RGBA */
-    sage_denoise_unpack_npu_rgb_i8(vmo->mapped_out, impl->width, impl->height, out_denoised_rgba);
+    impl->history_valid=separated ? 2 : 1;
+    memcpy(out_denoised_rgba,impl->accumulation,npix*4u*sizeof(float));
 
     if (out_stats) {
         out_stats->active_backend = SAGE_DENOISER_NPU_RK3588;
         out_stats->width = impl->width;
         out_stats->height = impl->height;
-        out_stats->temporal_accept_ratio = impl->history_valid ? 0.92f : 0.0f;
-        out_stats->input_variance = calc_luma_var(input->noisy_radiance_rgba, impl->width, impl->height);
+        size_t accepted=0;
+        for(size_t i=0;i<npix;++i) accepted+=impl->history_accept[i];
+        out_stats->temporal_accept_ratio = npix ? (float)accepted/(float)npix : 0;
+        out_stats->input_variance = input_variance;
         out_stats->output_variance = calc_luma_var(out_denoised_rgba, impl->width, impl->height);
         out_stats->gpu_bytes_used = impl->session.total_dma_vmo_bytes;
         out_stats->denoise_time_ms = 0.0;

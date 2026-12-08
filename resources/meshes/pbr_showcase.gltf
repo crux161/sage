@@ -1,0 +1,163 @@
+{
+  "asset": {
+    "version": "2.0",
+    "generator": "SAGE M15"
+  },
+  "extensionsUsed": [
+    "KHR_materials_ior",
+    "KHR_materials_specular",
+    "KHR_materials_transmission",
+    "KHR_materials_volume",
+    "KHR_materials_clearcoat",
+    "KHR_materials_sheen",
+    "KHR_materials_iridescence",
+    "KHR_materials_anisotropy",
+    "KHR_materials_dispersion",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_unlit"
+  ],
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [0]
+    }
+  ],
+  "nodes": [
+    {
+      "mesh": 0,
+      "name": "PbrShowcaseMultiMat"
+    }
+  ],
+  "materials": [
+    {
+      "name": "ShowcaseGlassPrism",
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [0.95, 0.98, 1.0, 1.0],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.06
+      },
+      "extensions": {
+        "KHR_materials_ior": {
+          "ior": 1.55
+        },
+        "KHR_materials_specular": {
+          "specularFactor": 0.9,
+          "specularColorFactor": [0.95, 0.98, 1.0]
+        },
+        "KHR_materials_transmission": {
+          "transmissionFactor": 0.94
+        },
+        "KHR_materials_volume": {
+          "thicknessFactor": 0.4,
+          "attenuationColor": [0.85, 0.96, 0.92],
+          "attenuationDistance": 0.5
+        },
+        "KHR_materials_clearcoat": {
+          "clearcoatFactor": 0.5,
+          "clearcoatRoughnessFactor": 0.08
+        },
+        "KHR_materials_iridescence": {
+          "iridescenceFactor": 0.65,
+          "iridescenceIor": 1.38,
+          "iridescenceThicknessMinimum": 200.0,
+          "iridescenceThicknessMaximum": 520.0
+        },
+        "KHR_materials_dispersion": {
+          "dispersion": 0.045
+        }
+      }
+    },
+    {
+      "name": "ShowcaseVelvetAniso",
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [0.55, 0.14, 0.18, 1.0],
+        "metallicFactor": 0.15,
+        "roughnessFactor": 0.42
+      },
+      "emissiveFactor": [0.2, 0.6, 1.0],
+      "extensions": {
+        "KHR_materials_sheen": {
+          "sheenColorFactor": [0.82, 0.25, 0.35],
+          "sheenRoughnessFactor": 0.38
+        },
+        "KHR_materials_anisotropy": {
+          "anisotropyStrength": 0.72,
+          "anisotropyRotation": 0.5
+        },
+        "KHR_materials_emissive_strength": {
+          "emissiveStrength": 3.5
+        }
+      }
+    },
+    {
+      "name": "ShowcaseUnlitSign",
+      "doubleSided": true,
+      "alphaMode": "MASK",
+      "alphaCutoff": 0.45,
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [1.0, 0.92, 0.75, 1.0],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 1.0
+      },
+      "extensions": {
+        "KHR_materials_unlit": {}
+      }
+    }
+  ],
+  "meshes": [
+    {
+      "name": "PbrShowcaseMultiMat",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 3,
+          "material": 0
+        },
+        {
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 4,
+          "material": 1
+        },
+        {
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 5,
+          "material": 2
+        }
+      ]
+    }
+  ],
+  "buffers": [
+    {
+      "uri": "data:application/octet-stream;base64,AAAAvwAAAL8AAAA/AAAAPwAAAL8AAAA/AAAAPwAAAD8AAAA/AAAAvwAAAD8AAAA/AAAAPwAAAL8AAAC/AAAAvwAAAL8AAAC/AAAAvwAAAD8AAAC/AAAAPwAAAD8AAAC/AAAAvwAAAD8AAAA/AAAAPwAAAD8AAAA/AAAAPwAAAD8AAAC/AAAAvwAAAD8AAAC/AAAAvwAAAL8AAAC/AAAAPwAAAL8AAAC/AAAAPwAAAL8AAAA/AAAAvwAAAL8AAAA/AAAAPwAAAL8AAAA/AAAAPwAAAL8AAAC/AAAAPwAAAD8AAAC/AAAAPwAAAD8AAAA/AAAAvwAAAL8AAAC/AAAAvwAAAL8AAAA/AAAAvwAAAD8AAAA/AAAAvwAAAD8AAAC/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIC/AAAAAAAAAAAAAIC/AAAAAAAAAAAAAIC/AAAAAAAAAAAAAIC/AAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgL8AAAAAAAAAAAAAgL8AAAAAAAAAAAAAgL8AAAAAAAAAAAAAgL8AAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAACAvwAAAAAAAAAAAACAvwAAAAAAAAAAAACAvwAAAAAAAAAAAACAvwAAAAAAAAAAAAAAAAAAAAAAAIA/AAAAAAAAgD8AAIA/AAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAACAPwAAgD8AAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAIA/AACAPwAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAgD8AAIA/AAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAACAPwAAgD8AAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAIA/AACAPwAAAAAAAIA/AAABAAIAAAACAAMABAAFAAYABAAGAAcACAAJAAoACAAKAAsADAANAA4ADAAOAA8AEAARABIAEAASABMAFAAVABYAFAAWABcA",
+      "byteLength": 840
+    }
+  ],
+  "bufferViews": [
+    { "buffer": 0, "byteOffset": 0,   "byteLength": 288, "target": 34962 },
+    { "buffer": 0, "byteOffset": 288, "byteLength": 288, "target": 34962 },
+    { "buffer": 0, "byteOffset": 576, "byteLength": 192, "target": 34962 },
+    { "buffer": 0, "byteOffset": 768, "byteLength": 24,  "target": 34963 },
+    { "buffer": 0, "byteOffset": 792, "byteLength": 24,  "target": 34963 },
+    { "buffer": 0, "byteOffset": 816, "byteLength": 24,  "target": 34963 }
+  ],
+  "accessors": [
+    { "bufferView": 0, "componentType": 5126, "count": 24, "type": "VEC3", "min": [-0.5, -0.5, -0.5], "max": [0.5, 0.5, 0.5] },
+    { "bufferView": 1, "componentType": 5126, "count": 24, "type": "VEC3" },
+    { "bufferView": 2, "componentType": 5126, "count": 24, "type": "VEC2" },
+    { "bufferView": 3, "componentType": 5123, "count": 12, "type": "SCALAR" },
+    { "bufferView": 4, "componentType": 5123, "count": 12, "type": "SCALAR" },
+    { "bufferView": 5, "componentType": 5123, "count": 12, "type": "SCALAR" }
+  ]
+}

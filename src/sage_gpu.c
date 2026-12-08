@@ -68,8 +68,15 @@ SageGpuDevice* sage_gpu_device_create(const SageGpuDeviceConfig* input_config) {
     void* impl = NULL;
     SageGpuDevice* dev;
 
-    if (cfg.memory_budget_bytes == 0u)
-        cfg.memory_budget_bytes = SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES;
+    if (cfg.memory_budget_bytes == 0u) {
+        if (cfg.budget_profile == SAGE_BUDGET_UNLIMITED) {
+            cfg.memory_budget_bytes = SAGE_GPU_MEMORY_BUDGET_UNLIMITED;
+        } else if (cfg.budget_profile == SAGE_BUDGET_AUTHORING) {
+            cfg.memory_budget_bytes = SAGE_GPU_AUTHORING_DEFAULT_MEMORY_BUDGET_BYTES;
+        } else {
+            cfg.memory_budget_bytes = SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES;
+        }
+    }
 
     switch (cfg.preferred_backend) {
         case SAGE_GPU_BACKEND_VULKAN:
@@ -124,6 +131,82 @@ SageResult sage_gpu_swapchain_resize(SageGpuDevice* device, int32_t w, int32_t h
     return device->ops->swapchain_resize(device->impl, w, h, vsync);
 }
 
+SageResult sage_gpu_swapchain_create(SageGpuDevice* device,
+                                     const SageGpuSwapchainDesc* desc,
+                                     SageGpuSwapchain* out_swapchain) {
+    if (!device || !desc || !out_swapchain) return SAGE_ERR_ARGUMENT;
+    *out_swapchain = SAGE_GPU_INVALID_HANDLE;
+    if (!device->ops->swapchain_create) return SAGE_ERR_NOT_FOUND;
+    return device->ops->swapchain_create(device->impl, desc, out_swapchain);
+}
+
+SageResult sage_gpu_swapchain_resize_handle(SageGpuDevice* device,
+                                            SageGpuSwapchain swapchain,
+                                            int32_t width,
+                                            int32_t height,
+                                            int32_t vsync) {
+    if (!device || swapchain == SAGE_GPU_INVALID_HANDLE || width <= 0 || height <= 0)
+        return SAGE_ERR_ARGUMENT;
+    if (!device->ops->swapchain_resize_handle) return SAGE_ERR_NOT_FOUND;
+    return device->ops->swapchain_resize_handle(device->impl, swapchain, width, height, vsync);
+}
+
+void sage_gpu_swapchain_destroy(SageGpuDevice* device, SageGpuSwapchain swapchain) {
+    if (device && swapchain != SAGE_GPU_INVALID_HANDLE && device->ops->swapchain_destroy) {
+        device->ops->swapchain_destroy(device->impl, swapchain);
+    }
+}
+
+SageResult sage_gpu_swapchain_get_size(const SageGpuDevice* device,
+                                       SageGpuSwapchain swapchain,
+                                       int32_t* out_width,
+                                       int32_t* out_height) {
+    if (!device || swapchain == SAGE_GPU_INVALID_HANDLE) return SAGE_ERR_ARGUMENT;
+    if (!device->ops->swapchain_get_size) return SAGE_ERR_NOT_FOUND;
+    return device->ops->swapchain_get_size(device->impl, swapchain, out_width, out_height);
+}
+
+SageResult sage_gpu_vk_get_interop_info(const SageGpuDevice* device,
+                                        SageGpuVkInteropInfo* out_info) {
+    if (!device || !out_info) return SAGE_ERR_ARGUMENT;
+    memset(out_info, 0, sizeof(*out_info));
+    if (!device->ops->vk_get_interop_info) return SAGE_ERR_NOT_FOUND;
+    return device->ops->vk_get_interop_info(device->impl, out_info);
+}
+
+SageResult sage_gpu_vk_get_texture_interop(const SageGpuDevice* device,
+                                           SageGpuTexture texture,
+                                           SageGpuVkTextureInteropInfo* out_info) {
+    if (!device || texture == SAGE_GPU_INVALID_HANDLE || !out_info) return SAGE_ERR_ARGUMENT;
+    memset(out_info, 0, sizeof(*out_info));
+    if (!device->ops->vk_get_texture_interop) return SAGE_ERR_NOT_FOUND;
+    return device->ops->vk_get_texture_interop(device->impl, texture, out_info);
+}
+
+SageResult sage_gpu_vk_get_sampler_interop(const SageGpuDevice* device,
+                                           SageGpuSampler sampler,
+                                           SageGpuVkSamplerInteropInfo* out_info) {
+    if (!device || sampler == SAGE_GPU_INVALID_HANDLE || !out_info) return SAGE_ERR_ARGUMENT;
+    memset(out_info, 0, sizeof(*out_info));
+    if (!device->ops->vk_get_sampler_interop) return SAGE_ERR_NOT_FOUND;
+    return device->ops->vk_get_sampler_interop(device->impl, sampler, out_info);
+}
+
+SageResult sage_gpu_texture_transition_for_sampling(SageGpuDevice* device,
+                                                    SageGpuTexture texture) {
+    if (!device || texture == SAGE_GPU_INVALID_HANDLE) return SAGE_ERR_ARGUMENT;
+    if (!device->ops->texture_transition_for_sampling) return SAGE_OK;
+    return device->ops->texture_transition_for_sampling(device->impl, texture);
+}
+
+SageResult sage_gpu_cmd_invoke_native_pass_hook(SageGpuDevice* device,
+                                                SageGpuNativePassHookFn hook,
+                                                void* user_data) {
+    if (!device || !hook) return SAGE_ERR_ARGUMENT;
+    if (!device->ops->cmd_invoke_native_pass_hook) return SAGE_ERR_NOT_FOUND;
+    return device->ops->cmd_invoke_native_pass_hook(device->impl, device, hook, user_data);
+}
+
 SageResult sage_gpu_buffer_create(SageGpuDevice* d, const SageGpuBufferDesc* desc, SageGpuBuffer* out) {
     return d ? d->ops->buffer_create(d->impl, desc, out) : SAGE_ERR_ARGUMENT;
 }
@@ -145,6 +228,11 @@ void sage_gpu_texture_destroy(SageGpuDevice* d, SageGpuTexture t) {
 }
 SageResult sage_gpu_texture_upload(SageGpuDevice* d, SageGpuTexture t, const void* data, size_t sz) {
     return d ? d->ops->texture_upload(d->impl, t, data, sz) : SAGE_ERR_ARGUMENT;
+}
+SageResult sage_gpu_texture_upload_mip(SageGpuDevice* d, SageGpuTexture t, uint32_t mip_level, const void* data, size_t sz) {
+    if (!d) return SAGE_ERR_ARGUMENT;
+    if (d->ops->texture_upload_mip) return d->ops->texture_upload_mip(d->impl, t, mip_level, data, sz);
+    return (mip_level == 0u) ? d->ops->texture_upload(d->impl, t, data, sz) : SAGE_OK;
 }
 SageResult sage_gpu_texture_readback_rgba8(SageGpuDevice* d, SageGpuTexture t, uint8_t* out, int32_t stride) {
     return d ? d->ops->texture_readback_rgba8(d->impl, t, out, stride) : SAGE_ERR_ARGUMENT;
@@ -232,6 +320,31 @@ SageResult sage_gpu_cmd_dispatch(SageGpuDevice* d, uint32_t gx, uint32_t gy, uin
 SageResult sage_gpu_cmd_memory_barrier(SageGpuDevice* d) {
     if (!d) return SAGE_ERR_ARGUMENT;
     return d->ops->cmd_memory_barrier ? d->ops->cmd_memory_barrier(d->impl) : SAGE_OK;
+}
+SageResult sage_gpu_tlas_build_triangles(SageGpuDevice* d,
+                                         SageGpuBuffer vertex_buffer,
+                                         uint32_t vertex_count,
+                                         uint32_t vertex_stride_bytes,
+                                         SageGpuBuffer index_buffer,
+                                         uint32_t triangle_count,
+                                         SageGpuAccelStruct* out_tlas,
+                                         uint64_t* out_gpu_bytes) {
+    if (!d || !out_tlas) return SAGE_ERR_ARGUMENT;
+    *out_tlas = SAGE_GPU_INVALID_HANDLE;
+    if (out_gpu_bytes) *out_gpu_bytes = 0u;
+    if (!d->ops->tlas_build_triangles) return SAGE_ERR_NOT_FOUND;
+    return d->ops->tlas_build_triangles(d->impl, vertex_buffer, vertex_count, vertex_stride_bytes,
+                                        index_buffer, triangle_count, out_tlas, out_gpu_bytes);
+}
+void sage_gpu_tlas_destroy(SageGpuDevice* d, SageGpuAccelStruct tlas) {
+    if (d && tlas && d->ops->tlas_destroy) d->ops->tlas_destroy(d->impl, tlas);
+}
+SageResult sage_gpu_cmd_bind_accel_struct(SageGpuDevice* d,
+                                          uint32_t binding,
+                                          SageGpuAccelStruct tlas) {
+    if (!d) return SAGE_ERR_ARGUMENT;
+    if (!d->ops->cmd_bind_accel_struct) return SAGE_ERR_NOT_FOUND;
+    return d->ops->cmd_bind_accel_struct(d->impl, binding, tlas);
 }
 SageResult sage_gpu_frame_end(SageGpuDevice* d) {
     return d ? d->ops->frame_end(d->impl) : SAGE_ERR_ARGUMENT;

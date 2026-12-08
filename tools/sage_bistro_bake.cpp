@@ -21,6 +21,7 @@
 
 #include "sage/sage_asset.h"
 #include "sage/sage_bistro_format.h"
+#include "sage/sage_material.h"
 
 #include <algorithm>
 #include <cctype>
@@ -689,6 +690,7 @@ int main(int argc, char** argv) {
 
     fs::path input_path = argv[1];
     fs::path output_path = argv[2];
+    fs::path materials_out_path;
     uint32_t max_tex_dim = 512u;
     float forced_scale = 0.0f;
 
@@ -700,6 +702,8 @@ int main(int argc, char** argv) {
             if (max_tex_dim > 2048u) max_tex_dim = 2048u;
         } else if (arg.rfind("--scale=", 0) == 0) {
             forced_scale = static_cast<float>(std::strtod(arg.c_str() + 8, nullptr));
+        } else if (arg.rfind("--materials-out=", 0) == 0) {
+            materials_out_path = arg.substr(16);
         }
     }
 
@@ -762,7 +766,10 @@ int main(int argc, char** argv) {
     hdr.aabb_max[0] = hdr.aabb_max[1] = hdr.aabb_max[2] = -1e30f;
 
     std::vector<SageBistroMeshEntry> mesh_entries;
+    std::vector<SageMaterialDesc> phys_materials;
     std::vector<std::vector<uint8_t>> mesh_vb_blobs;
+    uint32_t tag_glass = 0u, tag_metal = 0u, tag_fabric = 0u, tag_foliage = 0u;
+    uint32_t tag_wax = 0u, tag_stone = 0u, tag_wood = 0u, tag_emissive = 0u;
     std::vector<std::vector<uint8_t>> mesh_ib_blobs;
 
     uint32_t mapped_albedo_count = 0u;
@@ -940,6 +947,131 @@ int main(int argc, char** argv) {
 
         hdr.total_vertices += me.vertex_count;
         hdr.total_triangles += me.index_count / 3u;
+
+        /* M15: Build physically tagged SAGEMTL1 descriptor for this Bistro material bucket */
+        {
+            SageMaterialDesc md = sage_material_desc_default();
+            if (contains_ci(b.name, "wax") || contains_ci(b.name, "candle")) {
+                md = sage_material_preset(SAGE_MAT_PRESET_WAX);
+                tag_wax++;
+            } else if ((is_clear_glass_material(b.name) || contains_ci(b.name, "wine") ||
+                        contains_ci(b.name, "window") || contains_ci(b.name, "bottle")) &&
+                       !is_lamp_material(b.name)) {
+                md = sage_material_preset(SAGE_MAT_PRESET_CLEAR_GLASS);
+                if (contains_ci(b.name, "wine") || contains_ci(b.name, "bottle") ||
+                    contains_ci(b.name, "glassware") || contains_ci(b.name, "goblet")) {
+                    md.dispersion = 0.04f;
+                    md.attenuation_distance_m = 0.25f;
+                    md.shading_flags &= ~SAGE_MAT_FLAG_THIN_WALLED;
+                } else {
+                    /* Architectural storefront window glass */
+                    md.shading_flags |= SAGE_MAT_FLAG_THIN_WALLED;
+                    md.attenuation_color[0] = 0.86f;
+                    md.attenuation_color[1] = 0.94f;
+                    md.attenuation_color[2] = 0.92f;
+                }
+                tag_glass++;
+            } else if (is_foliage_or_cutout_material(b.name) || contains_ci(b.name, "plant") ||
+                       contains_ci(b.name, "shrub") || contains_ci(b.name, "hedge") ||
+                       contains_ci(b.name, "tree")) {
+                md = sage_material_desc_default();
+                md.shading_flags |= SAGE_MAT_FLAG_THIN_WALLED | SAGE_MAT_FLAG_DOUBLE_SIDED;
+                md.subsurface_weight = 0.55f;
+                md.subsurface_color[0] = 0.42f;
+                md.subsurface_color[1] = 0.68f;
+                md.subsurface_color[2] = 0.18f;
+                md.subsurface_radius_m[0] = 0.008f;
+                md.subsurface_radius_m[1] = 0.015f;
+                md.subsurface_radius_m[2] = 0.004f;
+                md.diffuse_roughness = 0.45f;
+                md.wetness_porosity = 0.35f;
+                tag_foliage++;
+            } else if (contains_ci(b.name, "awning") || contains_ci(b.name, "fabric") ||
+                       contains_ci(b.name, "cloth") || contains_ci(b.name, "curtain") ||
+                       contains_ci(b.name, "napkin") || contains_ci(b.name, "linen") ||
+                       contains_ci(b.name, "umbrella") || contains_ci(b.name, "banner") ||
+                       contains_ci(b.name, "cushion") || contains_ci(b.name, "velvet")) {
+                md = sage_material_preset(SAGE_MAT_PRESET_VELVET);
+                md.sheen_weight = 0.85f;
+                md.sheen_roughness = 0.42f;
+                md.diffuse_roughness = 0.72f;
+                md.wetness_porosity = 0.80f;
+                tag_fabric++;
+            } else if (contains_ci(b.name, "brass") || contains_ci(b.name, "gold")) {
+                md = sage_material_preset(SAGE_MAT_PRESET_POLISHED_GOLD);
+                md.anisotropy = 0.25f;
+                tag_metal++;
+            } else if (contains_ci(b.name, "copper") || contains_ci(b.name, "bronze")) {
+                md = sage_material_preset(SAGE_MAT_PRESET_COPPER);
+                md.anisotropy = 0.20f;
+                tag_metal++;
+            } else if (contains_ci(b.name, "chrome") || contains_ci(b.name, "steel") ||
+                       contains_ci(b.name, "silver") || contains_ci(b.name, "cutlery")) {
+                md = sage_material_preset(SAGE_MAT_PRESET_CHROME);
+                md.anisotropy = 0.15f;
+                tag_metal++;
+            } else if (contains_ci(b.name, "metal") || contains_ci(b.name, "iron") ||
+                       contains_ci(b.name, "aluminum") || contains_ci(b.name, "tin")) {
+                md = sage_material_preset(SAGE_MAT_PRESET_BRUSHED_ALUMINUM);
+                tag_metal++;
+            } else if (contains_ci(b.name, "vespa") || contains_ci(b.name, "car_paint") ||
+                       contains_ci(b.name, "lacquer")) {
+                md = sage_material_preset(SAGE_MAT_PRESET_CAR_PAINT);
+                tag_metal++;
+            } else if (contains_ci(b.name, "cobblestone") || contains_ci(b.name, "pavement") ||
+                       contains_ci(b.name, "curb") || contains_ci(b.name, "road") ||
+                       contains_ci(b.name, "asphalt")) {
+                md = sage_material_preset(SAGE_MAT_PRESET_COBBLESTONE);
+                md.wetness_porosity = 0.90f;
+                tag_stone++;
+            } else if (contains_ci(b.name, "plaster") || contains_ci(b.name, "stucco") ||
+                       contains_ci(b.name, "brick") || contains_ci(b.name, "stone") ||
+                       contains_ci(b.name, "concrete") || contains_ci(b.name, "wall") ||
+                       contains_ci(b.name, "facade") || contains_ci(b.name, "terracotta")) {
+                md = sage_material_preset(SAGE_MAT_PRESET_PLASTER);
+                md.wetness_porosity = 0.78f;
+                tag_stone++;
+            } else if (contains_ci(b.name, "wood") || contains_ci(b.name, "oak") ||
+                       contains_ci(b.name, "barrel") || contains_ci(b.name, "door") ||
+                       contains_ci(b.name, "table") || contains_ci(b.name, "chair") ||
+                       contains_ci(b.name, "bar") || contains_ci(b.name, "floor")) {
+                md = sage_material_preset(SAGE_MAT_PRESET_OAK_WOOD);
+                if (contains_ci(b.name, "table") || contains_ci(b.name, "bar")) {
+                    md.coat_weight = 0.45f;
+                    md.coat_roughness = 0.14f;
+                }
+                tag_wood++;
+            }
+
+            std::snprintf(md.name, sizeof(md.name), "%s", me.name);
+            md.base_color[0] = me.base_color[0];
+            md.base_color[1] = me.base_color[1];
+            md.base_color[2] = me.base_color[2];
+            md.opacity = me.base_color[3];
+            if (orm_idx >= 0) {
+                md.metallic = me.metallic;
+                md.roughness = me.roughness;
+            }
+            md.ao = me.ao;
+            if (me.alpha_cutoff > 0.01f) {
+                md.alpha_cutoff = me.alpha_cutoff;
+                md.shading_flags |= SAGE_MAT_FLAG_ALPHA_CUTOUT;
+            }
+            if (me.emissive > 0.01f) {
+                md.emissive_color[0] = me.base_color[0];
+                md.emissive_color[1] = me.base_color[1];
+                md.emissive_color[2] = me.base_color[2];
+                md.emissive_strength = me.emissive;
+                tag_emissive++;
+            }
+            /* Store 1-based texture indices so runtime maps directly to loaded textures[]. */
+            md.albedo_tex = (albedo_idx >= 0) ? static_cast<uint32_t>(albedo_idx + 1) : 0u;
+            md.orm_tex = (orm_idx >= 0) ? static_cast<uint32_t>(orm_idx + 1) : 0u;
+            md.normal_tex = (norm_idx >= 0) ? static_cast<uint32_t>(norm_idx + 1) : 0u;
+            sage_material_sanitize(&md);
+            phys_materials.push_back(md);
+        }
+
         mesh_entries.push_back(me);
     }
 
@@ -1095,13 +1227,45 @@ int main(int argc, char** argv) {
         }
     }
 
-    /* Compute data offsets and serialize binary SAGEBST1 file. */
+    /* M15: Serialize physically tagged SAGEMTL1 table and compress with LZ4-HC. */
+    std::vector<uint8_t> mat_blob_comp;
+    if (!phys_materials.empty()) {
+        uint8_t* raw_mtl = nullptr;
+        size_t raw_mtl_sz = 0u;
+        if (sage_material_serialize(phys_materials.data(),
+                                    static_cast<uint32_t>(phys_materials.size()),
+                                    nullptr, &raw_mtl, &raw_mtl_sz) == SAGE_OK && raw_mtl) {
+            hdr.mat_count = static_cast<uint32_t>(phys_materials.size());
+            hdr.mat_uncompressed_size = static_cast<uint32_t>(raw_mtl_sz);
+            mat_blob_comp = lz4_compress_buf(raw_mtl, raw_mtl_sz);
+            hdr.mat_compressed_size = static_cast<uint32_t>(mat_blob_comp.size());
+            if (!materials_out_path.empty()) {
+                if (materials_out_path.has_parent_path()) {
+                    fs::create_directories(materials_out_path.parent_path());
+                }
+                std::ofstream mout(materials_out_path, std::ios::binary);
+                if (mout) {
+                    mout.write(reinterpret_cast<const char*>(raw_mtl),
+                               static_cast<std::streamsize>(raw_mtl_sz));
+                    std::printf("[sage_bistro_bake] Wrote standalone SAGEMTL1 '%s' (%u materials, %zu B)\n",
+                                materials_out_path.c_str(), hdr.mat_count, raw_mtl_sz);
+                }
+            }
+            sage_free(nullptr, raw_mtl);
+        }
+    }
+
+    /* Compute data offsets and serialize binary SAGEBST1 (v3) file. */
     uint64_t cursor = sizeof(SageBistroHeader) +
                       static_cast<uint64_t>(tex_entries.size()) * sizeof(SageBistroTextureEntry) +
                       static_cast<uint64_t>(mesh_entries.size()) * sizeof(SageBistroMeshEntry);
     if (!env_blob.empty()) {
         hdr.env_data_offset = cursor;
         cursor += env_blob.size();
+    }
+    if (!mat_blob_comp.empty()) {
+        hdr.mat_data_offset = cursor;
+        cursor += mat_blob_comp.size();
     }
     for (size_t i = 0; i < tex_entries.size(); ++i) {
         tex_entries[i].data_offset = cursor;
@@ -1135,6 +1299,9 @@ int main(int argc, char** argv) {
     if (!env_blob.empty()) {
         out.write(reinterpret_cast<const char*>(env_blob.data()), static_cast<std::streamsize>(env_blob.size()));
     }
+    if (!mat_blob_comp.empty()) {
+        out.write(reinterpret_cast<const char*>(mat_blob_comp.data()), static_cast<std::streamsize>(mat_blob_comp.size()));
+    }
     for (const auto& tb : tex_blobs) {
         out.write(reinterpret_cast<const char*>(tb.data()), static_cast<std::streamsize>(tb.size()));
     }
@@ -1159,5 +1326,10 @@ int main(int argc, char** argv) {
                 static_cast<double>(total_tex_comp) / (1024.0 * 1024.0));
     std::printf("  Lights:    %u extracted streetlamp point lights | %u cameras\n",
                 hdr.light_count, hdr.camera_count);
+    std::printf("  SAGEMTL1:  %u materials (%.1f KiB raw -> %.1f KiB LZ4) [glass=%u metal=%u fabric/sheen=%u foliage/thin=%u wax/sss=%u stone=%u wood=%u emissive=%u]\n",
+                hdr.mat_count,
+                static_cast<double>(hdr.mat_uncompressed_size) / 1024.0,
+                static_cast<double>(hdr.mat_compressed_size) / 1024.0,
+                tag_glass, tag_metal, tag_fabric, tag_foliage, tag_wax, tag_stone, tag_wood, tag_emissive);
     return 0;
 }

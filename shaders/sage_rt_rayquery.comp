@@ -1,20 +1,43 @@
 #version 460
 #extension GL_EXT_ray_query : require
 /*
- * SAGE M13 Arm Immortalis-G720 & Desktop Vulkan Hardware RT Compute Shader.
+ * SAGE M13/M18 Arm Immortalis-G720 & Desktop Vulkan Hardware RT Compute Shader.
  *
  * Uses VK_KHR_ray_query inline ray tracing directly inside an 8x8 compute
- * workgroup (optimal for Arm TBDR hardware RTUs without SBT overhead):
- *   - Traces primary, shadow, and specular/GI rays against hardware TLAS/BLAS
- *   - Outputs identical SageRtFrameBuffers (noisy radiance, G-Buffer, motion
- *     vectors, SSR miss mask) to M8.5 sage_rt_trace.comp & sage_rt_cpu.
+ * workgroup reading the shared 256-byte SageMaterialGpu[] SSBO (binding 7):
+ *   - Full-spectrum coherent & stochastic multi-SPP BSDF/BTDF/random-walk BSSRDF
+ *     matching Tier 0 CPU, Tier 1 VK Compute, and Tier 3 Apple Silicon Metal 3 HW RT.
+ *   - Emits per-lobe radiance guides (diffuse/specular/transmission) and
+ *     physical BSDF demodulation albedos for SVGF & RK3588 NPU INT8 denoising.
  */
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+const float PI = 3.14159265359;
+
 struct TriMeta {
-    vec4 normal_prim;    /* xyz = normal, w = primitive_index */
+    vec4 normal_mat;     /* xyz = normal, w = 1-based material_index (0 = legacy) */
     vec4 albedo_rough;   /* rgb = albedo, w = roughness */
     vec4 emissive_meta;  /* rgb = emissive, w = metallic */
+    vec4 sphere_geo;     /* xyz = sphere center, w = radius (>0 => analytic smooth normal) */
+};
+
+struct MaterialGpu {
+    vec4 base_color_metallic;
+    vec4 rough_aniso;
+    vec4 spec_tint_ior;
+    vec4 f82_spec_level;
+    vec4 coat_tint_weight;
+    vec4 coat_irid;
+    vec4 sheen_col_weight;
+    vec4 sheen_trans;
+    vec4 atten_col_dist;
+    vec4 sss_col_weight;
+    vec4 sss_rad_aniso;
+    vec4 emissive_disp;
+    vec4 alpha_wet_norm;
+    vec4 uv_xform;
+    vec4 phys_acoustic;
+    uvec4 flags_meta;
 };
 
 layout(set = 0, binding = 0) uniform accelerationStructureEXT u_tlas;
@@ -29,19 +52,43 @@ layout(std430, set = 0, binding = 2) readonly buffer ParamsBuf {
     vec4 sky_zenith;
     vec4 sky_horizon;
     mat4 prev_vp;
-    uvec4 dims; /* x=w, y=h, z=frame_idx, w=flags */
+    uvec4 dims;     /* x=w, y=h, z=frame_idx, w=flags */
+    uvec4 mat_meta; /* x=mat_count, y=max_bounces, z=enable_dispersion, w=scene_has_dispersion */
+    uvec4 pt_meta;  /* x=total_spp, y=sample_offset, z=chunk_spp, w=flags(1=stoch,2=rw_sss,4=final) */
 } P;
 
-layout(std430, set = 0, binding = 3) writeonly buffer OutRad    { vec4 out_radiance[]; };
-layout(std430, set = 0, binding = 4) writeonly buffer OutNorm   { vec4 out_normal_rough[]; };
-layout(std430, set = 0, binding = 5) writeonly buffer OutAlbedo { vec4 out_albedo_depth[]; };
-layout(std430, set = 0, binding = 6) writeonly buffer OutMotion { vec4 out_motion_miss[]; };
+layout(std430, set = 0, binding = 3)  buffer          OutRad            { vec4 out_radiance[]; };
+layout(std430, set = 0, binding = 4)  writeonly buffer OutNorm          { vec4 out_normal_rough[]; };
+layout(std430, set = 0, binding = 5)  writeonly buffer OutAlbedo        { vec4 out_albedo_depth[]; };
+layout(std430, set = 0, binding = 6)  writeonly buffer OutMotion        { vec4 out_motion_miss[]; };
+layout(std430, set = 0, binding = 7)  readonly  buffer MatsBuf          { MaterialGpu materials[]; };
+layout(std430, set = 0, binding = 8)  buffer          DiffuseGuide      { vec4 out_diffuse[]; };
+layout(std430, set = 0, binding = 9)  buffer          SpecularGuide     { vec4 out_specular[]; };
+layout(std430, set = 0, binding = 10) buffer          TransmissionGuide { vec4 out_transmission[]; };
+layout(std430, set = 0, binding = 11) writeonly buffer OutDiffAlbedo    { vec4 out_diff_albedo[]; };
+layout(std430, set = 0, binding = 12) writeonly buffer OutSpecAlbedo    { vec4 out_spec_albedo[]; };
 
 vec3 eval_sky(vec3 d) {
     float t = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
     vec3 col = mix(P.sky_horizon.rgb, P.sky_zenith.rgb, t);
     float sd = max(0.0, dot(d, P.sun_dir_fov.xyz));
     return col + P.sun_color_aspect.rgb * (pow(sd, 64.0) * 2.5);
+}
+
+vec3 smooth_hit_normal(TriMeta m, vec3 pos) {
+    if (m.sphere_geo.w > 0.0) {
+        return normalize(pos - m.sphere_geo.xyz);
+    }
+    return normalize(m.normal_mat.xyz);
+}
+
+uint classify_lobe(MaterialGpu m) {
+    if (m.sheen_trans.z > 0.15) return 4u;
+    if (m.coat_tint_weight.w > 0.15) return 3u;
+    if (m.sss_col_weight.w > 0.15) return 5u;
+    if (m.sheen_col_weight.w > 0.15) return 6u;
+    if (m.base_color_metallic.w > 0.5 || m.rough_aniso.x < 0.25) return 2u;
+    return 1u;
 }
 
 bool trace_hw(vec3 ro, vec3 rd, float tmin, float tmax, out float out_t, out uint out_tri) {
@@ -58,13 +105,1065 @@ bool trace_hw(vec3 ro, vec3 rd, float tmin, float tmax, out float out_t, out uin
     return false;
 }
 
-bool trace_shadow_hw(vec3 ro, vec3 rd, float tmin, float tmax) {
-    rayQueryEXT rq;
-    rayQueryInitializeEXT(rq, u_tlas,
-                          gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-                          0xFFu, ro, tmin, rd, tmax);
-    while (rayQueryProceedEXT(rq)) { }
-    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+float pow5(float x) {
+    float m = clamp(1.0 - x, 0.0, 1.0);
+    float m2 = m * m;
+    return m2 * m2 * m;
+}
+
+float cauchy_ior(float ior_d, float disp, float lam_nm) {
+    if (disp <= 1e-6) return max(ior_d, 1.0);
+    const float inv_c2 = 1.0 / (656.3 * 656.3);
+    const float inv_d2 = 1.0 / (587.6 * 587.6);
+    const float inv_f2 = 1.0 / (486.1 * 486.1);
+    float nd = max(ior_d, 1.0);
+    float dn = (nd - 1.0) * (disp / 20.0);
+    float B = dn / (inv_f2 - inv_c2);
+    return max(1.0, nd + B * (1.0 / (lam_nm * lam_nm) - inv_d2));
+}
+
+vec3 beer_lambert(vec3 atten_col, float atten_dist, float dist) {
+    if (atten_dist <= 1e-4 || dist <= 0.0) return vec3(1.0);
+    vec3 sigma_a = -log(clamp(atten_col, vec3(1e-5), vec3(1.0))) / atten_dist;
+    return clamp(exp(-sigma_a * dist), 0.0, 1.0);
+}
+
+void build_onb(vec3 n, float aniso_rot, out vec3 T, out vec3 B) {
+    float s = (n.z >= 0.0) ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float b = n.x * n.y * a;
+    vec3 t0 = vec3(1.0 + s * n.x * n.x * a, s * b, -s * n.x);
+    vec3 b0 = vec3(b, s + n.y * n.y * a, -n.y);
+    if (abs(aniso_rot) > 1e-4) {
+        float cr = cos(aniso_rot), sr = sin(aniso_rot);
+        T = t0 * cr + b0 * sr;
+        B = -t0 * sr + b0 * cr;
+    } else {
+        T = t0; B = b0;
+    }
+}
+
+float ggx_g2_aniso(vec3 v, vec3 l, vec3 T, vec3 B, vec3 N, float ax, float ay) {
+    float nv = max(dot(N, v), 1e-4);
+    float nl = max(dot(N, l), 1e-4);
+    float tv = dot(T, v), bv = dot(B, v);
+    float tl = dot(T, l), bl = dot(B, l);
+    float lv = nl * sqrt(ax * ax * tv * tv + ay * ay * bv * bv + nv * nv);
+    float ll = nv * sqrt(ax * ax * tl * tl + ay * ay * bl * bl + nl * nl);
+    return (2.0 * nl * nv) / max(lv + ll, 1e-5);
+}
+
+vec3 fresnel_f82(float cos_t, vec3 f0, vec3 f82) {
+    const float mu_bar = 1.0 / 7.0;
+    const float om_bar = 6.0 / 7.0;
+    const float p5_bar = om_bar * om_bar * om_bar * om_bar * om_bar;
+    const float denom = mu_bar * p5_bar * om_bar;
+    float mu = clamp(cos_t, 0.0, 1.0);
+    float om = 1.0 - mu;
+    float om5 = om * om * om * om * om;
+    float om6 = om5 * om;
+    vec3 r0 = clamp(f0, 0.0, 1.0);
+    vec3 t82 = clamp(f82, 0.0, 1.0);
+    vec3 f_bar = r0 + (1.0 - r0) * p5_bar;
+    vec3 b = f_bar * (1.0 - t82) / denom;
+    return clamp(r0 + (1.0 - r0) * om5 - b * mu * om6, 0.0, 1.0);
+}
+
+void eval_direct_hw(vec3 pos, vec3 nrm, vec3 view_dir, uint mat_idx,
+                    vec3 fallback_alb, vec3 fallback_em, bool do_shadow,
+                    out vec3 out_diff, out vec3 out_spec) {
+    out_diff = vec3(0.0);
+    out_spec = vec3(0.0);
+    vec3 L = (P.sun_dir_fov.xyz / max(length(P.sun_dir_fov.xyz), 1e-8));
+    vec3 V = -view_dir;
+    float ndl = max(0.0, dot(nrm, L));
+    float ndv = max(1e-4, dot(nrm, V));
+
+    float vis = 1.0;
+    if (do_shadow && ndl > 0.001) {
+        float st; uint stri;
+        if (trace_hw(pos + nrm * 0.015, L, 0.008, 120.0, st, stri)) {
+            uint smi = uint(meta[stri].normal_mat.w + 0.5);
+            if (smi > 0u && smi <= P.mat_meta.x) {
+                vis = materials[smi - 1u].sheen_trans.z * 0.75;
+            } else {
+                vis = 0.0;
+            }
+        }
+    }
+
+    if (mat_idx == 0u || mat_idx > P.mat_meta.x) {
+        out_diff = fallback_em + fallback_alb * (P.sun_color_aspect.rgb * ndl * vis + 0.16 * P.sky_horizon.rgb);
+        return;
+    }
+
+    MaterialGpu m = materials[mat_idx - 1u];
+    vec3 base_col = m.base_color_metallic.rgb;
+    float metallic = m.base_color_metallic.w;
+    float rough = clamp(m.rough_aniso.x, 0.04, 1.0);
+    float diff_rough = m.rough_aniso.y;
+    float aniso = m.rough_aniso.z;
+    float ior = max(m.spec_tint_ior.w, 1.0);
+    float spec_level = m.f82_spec_level.w;
+    float coat_w = m.coat_tint_weight.w;
+    float coat_rough = clamp(m.coat_irid.x, 0.04, 1.0);
+    float coat_ior = max(m.coat_irid.y, 1.0);
+    float irid = m.coat_irid.z;
+    float irid_thick = m.coat_irid.w;
+    float irid_ior = max(m.sheen_trans.y, 1.0);
+    float sheen_w = m.sheen_col_weight.w;
+    float sheen_rough = clamp(m.sheen_trans.x, 0.04, 1.0);
+    float trans = m.sheen_trans.z;
+    float sss_w = m.sss_col_weight.w;
+
+    vec3 T, B;
+    build_onb(nrm, m.rough_aniso.w, T, B);
+    float aspect_a = sqrt(max(0.01, 1.0 - 0.9 * abs(aniso)));
+    float a = rough * rough;
+    float ax = clamp((aniso >= 0.0) ? (a / aspect_a) : (a * aspect_a), 0.002, 1.0);
+    float ay = clamp((aniso >= 0.0) ? (a * aspect_a) : (a / aspect_a), 0.002, 1.0);
+
+    vec3 H = ((V + L) / max(length(V + L), 1e-8));
+    float ndh = max(dot(nrm, H), 1e-4);
+    float vdh = max(dot(V, H), 1e-4);
+
+    float f0_s = (ior - 1.0) / (ior + 1.0);
+    f0_s = f0_s * f0_s * spec_level;
+    vec3 f0_d = min(vec3(f0_s) * m.spec_tint_ior.rgb, vec3(1.0));
+    float p5_h = pow5(vdh);
+    vec3 F_d = f0_d + (1.0 - f0_d) * p5_h;
+    vec3 F_base = mix(F_d, fresnel_f82(vdh, base_col, m.f82_spec_level.rgb), metallic);
+    if (irid > 0.001 && irid_thick > 1.0) {
+        float eta_r = 1.0 / irid_ior;
+        float sin2_t = eta_r * eta_r * max(0.0, 1.0 - vdh * vdh);
+        float cos_t2 = sqrt(max(0.0, 1.0 - sin2_t));
+        float opd = 2.0 * irid_ior * irid_thick * cos_t2;
+        vec3 ic = 0.5 + 0.5 * cos(2.0 * PI * opd / vec3(650.0, 510.0, 475.0));
+        F_base = mix(F_base, clamp(F_base * 0.35 + ic * 0.75, 0.0, 1.0), irid);
+    }
+
+    float hx = dot(H, T) / ax;
+    float hy = dot(H, B) / ay;
+    float e_ggx = hx * hx + hy * hy + ndh * ndh;
+    float D_ggx = 1.0 / max(PI * ax * ay * e_ggx * e_ggx, 1e-6);
+    float G2 = ggx_g2_aniso(V, L, T, B, nrm, ax, ay);
+    float kc_scale = (1.0 / max(1.0 - 0.35 * rough * (1.0 - ndv), 0.25) - 1.0) * 0.35;
+
+    float A_on = 1.0 / (PI + (0.5 * PI - 2.0 / 3.0) * diff_rough);
+    float s_on = dot(L, V) - ndl * ndv;
+    float on_f = A_on + (diff_rough * A_on) * (s_on / max((s_on > 0.0) ? max(ndl, ndv) : 1.0, 1e-4));
+    float diff_weight = (1.0 - metallic) * (1.0 - trans) * (1.0 - max(F_d.r, max(F_d.g, F_d.b)));
+
+    float f0_c = (coat_ior - 1.0) / (coat_ior + 1.0); f0_c *= f0_c;
+    float F_coat = f0_c + (1.0 - f0_c) * p5_h;
+    float ac = coat_rough * coat_rough;
+    float ec = ndh * ndh * (ac * ac - 1.0) + 1.0;
+    float coat_spec = (coat_w > 0.001 && ndl > 0.0)
+        ? (coat_w * F_coat * ((ac * ac) / max(PI * ec * ec, 1e-6)) * ggx_g2_aniso(V, L, T, B, nrm, ac, ac) / max(4.0 * ndv * ndl, 1e-4)) : 0.0;
+
+    float sheen_f = 0.0;
+    if (sheen_w > 0.001 && ndl > 0.0) {
+        float inv_r = 1.0 / max(sheen_rough * sheen_rough, 0.04);
+        sheen_f = sheen_w * ((2.0 + inv_r) * pow(max(1.0 - ndh * ndh, 1e-5), 0.5 * inv_r) / (2.0 * PI)) * 0.25 / max(ndv + ndl - ndv * ndl, 0.15);
+    }
+    vec3 sky_amb = 0.20 * P.sky_horizon.rgb + 0.10 * P.sky_zenith.rgb;
+    vec3 coat_att = mix(vec3(1.0), m.coat_tint_weight.rgb * (1.0 - F_coat), coat_w);
+    vec3 d_tot = (base_col * diff_weight * on_f * P.sun_color_aspect.rgb * ndl * vis * PI + base_col * diff_weight * sky_amb) *
+                 (1.0 - sheen_w * 0.35 * (1.0 - ndv) * (1.0 - ndv));
+
+    if (sss_w > 0.001) {
+        float tt; uint ttri;
+        float thick = (do_shadow && trace_hw(pos - nrm * 0.015, L, 0.005, 4.0, tt, ttri)) ? tt : 0.18;
+        float g = clamp(m.sss_rad_aniso.w, -0.9, 0.9);
+        float dhg = max(1.0 + g * g + 2.0 * g * dot(V, L), 0.05);
+        float hg = (1.0 - g * g) / (4.0 * PI * dhg * sqrt(dhg));
+        vec3 backlit = m.sss_col_weight.rgb * exp(-vec3(thick) / max(m.sss_rad_aniso.xyz * 4.0, vec3(0.004))) * (0.35 + hg * 1.4) * P.sun_color_aspect.rgb * 0.75;
+        vec3 wrap = clamp(m.sss_rad_aniso.xyz * 18.0, vec3(0.06), vec3(0.75));
+        vec3 ndl_w = clamp((vec3(dot(nrm, L)) + wrap) / ((1.0 + wrap) * (1.0 + wrap)), 0.0, 1.0);
+        vec3 s_dir = m.sss_col_weight.rgb * (1.0 - metallic) * (1.0 - trans) *
+                     (P.sun_color_aspect.rgb * ndl_w * (0.28 + 0.72 * vis) + sky_amb * 1.15) + backlit;
+        d_tot = mix(d_tot, s_dir, sss_w);
+    }
+
+    vec3 s_base = (ndl > 0.0) ? (F_base * (1.0 + F_base * kc_scale) * D_ggx * G2 / max(4.0 * ndv * ndl, 1e-4)) * P.sun_color_aspect.rgb * ndl * vis : vec3(0.0);
+    vec3 s_sheen = (ndl > 0.0) ? (sheen_f * m.sheen_col_weight.rgb * P.sun_color_aspect.rgb * ndl * vis) : vec3(0.0);
+    out_diff = m.emissive_disp.rgb + d_tot * coat_att;
+    out_spec = s_base * coat_att + s_sheen * coat_att + vec3(coat_spec) * P.sun_color_aspect.rgb * ndl * vis;
+}
+
+vec3 trace_refract_hw(vec3 entry_pos, vec3 entry_rd, vec3 entry_nrm,
+                      float ior_c, vec3 atten_col, float atten_dist, bool thin_entry, float wavelength_nm, int max_steps) {
+    vec3 cur_dir = thin_entry ? entry_rd : refract(entry_rd, entry_nrm, 1.0 / max(ior_c, 1.0));
+    if (dot(cur_dir, cur_dir) < 1e-6) return eval_sky(entry_rd);
+    cur_dir = normalize(cur_dir);
+    vec3 cur_pos = entry_pos - entry_nrm * 0.012;
+    float ior_stack[4] = float[4](1.0, max(ior_c, 1.0), 1.0, 1.0);
+    vec3 atten_stack[4]; float dist_stack[4];
+    atten_stack[0] = vec3(1.0); dist_stack[0] = 0.0;
+    atten_stack[1] = atten_col; dist_stack[1] = atten_dist;
+    int sp = thin_entry ? 0 : 1;
+    vec3 throughput = vec3(1.0);
+    vec3 cur_atten_col = atten_col;
+    float cur_atten_dist = atten_dist;
+
+    for (int step = 0; step < max_steps; ++step) {
+        float ht; uint htri;
+        if (!trace_hw(cur_pos, cur_dir, 0.006, 160.0, ht, htri)) return eval_sky(cur_dir) * throughput;
+        if (sp > 0 && cur_atten_dist > 1e-4) throughput *= beer_lambert(cur_atten_col, cur_atten_dist, ht);
+        TriMeta hm_t = meta[htri];
+        vec3 hpos = cur_pos + cur_dir * ht;
+        vec3 hnrm = smooth_hit_normal(hm_t, hpos);
+        uint hmi = uint(hm_t.normal_mat.w + 0.5);
+        bool is_trans = false;
+        float hit_ior = 1.0;
+        vec3 nac = cur_atten_col; float nad = cur_atten_dist;
+        if (hmi > 0u && hmi <= P.mat_meta.x && materials[hmi - 1u].sheen_trans.z > 0.1) {
+            is_trans = true;
+            hit_ior = wavelength_nm > 0.0 ? cauchy_ior(materials[hmi - 1u].spec_tint_ior.w, materials[hmi - 1u].emissive_disp.w, wavelength_nm)
+                                          : max(materials[hmi - 1u].spec_tint_ior.w, 1.0);
+            nac = materials[hmi - 1u].atten_col_dist.rgb;
+            nad = materials[hmi - 1u].atten_col_dist.w;
+        }
+        if (!is_trans) {
+            vec3 fn = (dot(hnrm, cur_dir) > 0.0) ? -hnrm : hnrm;
+            vec3 dd, ds;
+            eval_direct_hw(hpos, fn, cur_dir, hmi, hm_t.albedo_rough.rgb, hm_t.emissive_meta.rgb, false, dd, ds);
+            return (dd + ds) * throughput;
+        }
+        if ((materials[hmi - 1u].flags_meta.y & 2u) != 0u) { cur_pos = hpos + cur_dir * 0.012; continue; }
+        bool exiting = (dot(hnrm, cur_dir) > 0.0 && sp > 0);
+        vec3 face_n = exiting ? -hnrm : hnrm;
+        float eta_t = exiting ? ior_stack[sp - 1] : hit_ior;
+        vec3 next_dir = refract(cur_dir, face_n, ior_stack[sp] / max(eta_t, 1.0));
+        if (dot(next_dir, next_dir) > 1e-6) {
+            if (exiting) { if (sp > 0) sp--; cur_atten_col = atten_stack[sp]; cur_atten_dist = dist_stack[sp]; }
+            else { if (sp == 3) return vec3(0.0); ior_stack[++sp] = hit_ior; cur_atten_col = nac; cur_atten_dist = nad; atten_stack[sp] = nac; dist_stack[sp] = nad; }
+            cur_dir = normalize(next_dir);
+            cur_pos = hpos - face_n * 0.012;
+        } else {
+            cur_dir = normalize(reflect(cur_dir, face_n));
+            cur_pos = hpos + face_n * 0.012;
+        }
+    }
+    return eval_sky(cur_dir) * throughput;
+}
+
+/* =========================================================================
+ * M18 Native Vulkan RayQuery Stochastic Multi-SPP BSDF / BTDF / RW-BSSRDF
+ * =========================================================================*/
+const float PT_INV_PI = 0.31830988618;
+const float PT_TWO_PI = 6.28318530718;
+const float PT_INV_4PI = 0.07957747155;
+const float PT_DELTA_ALPHA = 0.0015;
+
+float pt_rng(inout uint s) {
+    s ^= s << 13u; s ^= s >> 17u; s ^= s << 5u;
+    return float(s & 0xFFFFFFu) * (1.0 / 16777216.0);
+}
+float pt_mis_power(float a, float b) {
+    float a2 = max(a, 0.0); a2 *= a2;
+    float b2 = max(b, 0.0); b2 *= b2;
+    return (a2 + b2 > 0.0) ? (a2 / (a2 + b2)) : 0.0;
+}
+float pt_luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+float pt_fresnel_dielectric(float cos_i, float eta_i, float eta_t) {
+    float ci = clamp(abs(cos_i), 0.0, 1.0);
+    float ei = max(eta_i, 1e-4), et = max(eta_t, 1e-4);
+    float eta = ei / et;
+    float sin2_t = eta * eta * max(0.0, 1.0 - ci * ci);
+    if (sin2_t >= 1.0) return 1.0;
+    float ct = sqrt(max(0.0, 1.0 - sin2_t));
+    float rp = (et * ci - ei * ct) / max(et * ci + ei * ct, 1e-8);
+    float rs = (ei * ci - et * ct) / max(ei * ci + et * ct, 1e-8);
+    return clamp(0.5 * (rp * rp + rs * rs), 0.0, 1.0);
+}
+
+void pt_rough_to_alpha(float rough, float aniso, out float ax, out float ay) {
+    float r = clamp(rough, 0.0, 1.0);
+    float a = r * r;
+    float an = clamp(aniso, -0.99, 0.99);
+    float asp = sqrt(max(0.01, 1.0 - 0.9 * abs(an)));
+    ax = clamp(an >= 0.0 ? a / asp : a * asp, 1e-4, 1.0);
+    ay = clamp(an >= 0.0 ? a * asp : a / asp, 1e-4, 1.0);
+}
+
+float pt_ggx_d(vec3 h, float ax, float ay) {
+    if (h.z <= 0.0) return 0.0;
+    float hx = h.x / ax, hy = h.y / ay;
+    float e = hx * hx + hy * hy + h.z * h.z;
+    return 1.0 / max(PI * ax * ay * e * e, 1e-20);
+}
+float pt_ggx_lambda(vec3 w, float ax, float ay) {
+    float az = abs(w.z);
+    if (az <= 1e-6) return 1e6;
+    float a2t2 = (ax * ax * w.x * w.x + ay * ay * w.y * w.y) / (az * az);
+    return 0.5 * (-1.0 + sqrt(1.0 + max(0.0, a2t2)));
+}
+float pt_ggx_g1(vec3 w, float ax, float ay) { return 1.0 / (1.0 + pt_ggx_lambda(w, ax, ay)); }
+float pt_ggx_g2(vec3 wo, vec3 wi, float ax, float ay) {
+    return 1.0 / (1.0 + pt_ggx_lambda(wo, ax, ay) + pt_ggx_lambda(wi, ax, ay));
+}
+
+vec3 pt_ggx_sample_vndf(vec3 wo_in, float ax, float ay, float u1, float u2) {
+    vec3 v = (wo_in.z < 0.0) ? -wo_in : wo_in;
+    vec3 vh = normalize(vec3(ax * v.x, ay * v.y, max(v.z, 1e-6)));
+    float lensq = vh.x * vh.x + vh.y * vh.y;
+    vec3 t1v = (lensq > 1e-12) ? vec3(-vh.y, vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+    vec3 t2v = cross(vh, t1v);
+    float r = sqrt(clamp(u1, 0.0, 0.999999));
+    float phi = PT_TWO_PI * clamp(u2, 0.0, 0.999999);
+    float t1 = r * cos(phi), t2 = r * sin(phi);
+    float s = 0.5 * (1.0 + vh.z);
+    t2 = (1.0 - s) * sqrt(max(0.0, 1.0 - t1 * t1)) + s * t2;
+    float tz = sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2));
+    vec3 nh = t1 * t1v + t2 * t2v + tz * vh;
+    vec3 h = vec3(ax * nh.x, ay * nh.y, max(0.0, nh.z));
+    float l = length(h);
+    return (l > 1e-6) ? (h / l) : vec3(0.0, 0.0, 1.0);
+}
+float pt_ggx_pdf_vndf(vec3 wo, vec3 h, float ax, float ay) {
+    float az = abs(wo.z);
+    if (h.z <= 0.0 || az <= 1e-6) return 0.0;
+    float vdh = (wo.z >= 0.0) ? dot(wo, h) : -dot(wo, h);
+    if (vdh <= 0.0) return 0.0;
+    return pt_ggx_g1(wo, ax, ay) * vdh * pt_ggx_d(h, ax, ay) / az;
+}
+
+const float kPtGgxE[25] = float[25](
+    1.00000, 1.00000, 1.00000, 1.00000, 1.00000,
+    0.99347, 0.95654, 0.98624, 0.99237, 0.99433,
+    0.99512, 0.82737, 0.83630, 0.86949, 0.88995,
+    0.99151, 0.70897, 0.61299, 0.56990, 0.55517,
+    0.98742, 0.58450, 0.43675, 0.35126, 0.30685
+);
+const float kPtGgxEAvg[5] = float[5](1.00000, 0.98411, 0.85820, 0.60451, 0.40950);
+
+float pt_ggx_dir_albedo(float mu, float rough) {
+    float fx = clamp(abs(mu), 0.0, 1.0) * 4.0, fy = clamp(rough, 0.0, 1.0) * 4.0;
+    int x0 = min(int(fx), 3), y0 = min(int(fy), 3);
+    float tx = fx - float(x0), ty = fy - float(y0);
+    float e0 = mix(kPtGgxE[y0 * 5 + x0], kPtGgxE[y0 * 5 + x0 + 1], tx);
+    float e1 = mix(kPtGgxE[(y0 + 1) * 5 + x0], kPtGgxE[(y0 + 1) * 5 + x0 + 1], tx);
+    return clamp(mix(e0, e1, ty), 0.0, 1.0);
+}
+float pt_ggx_avg_albedo(float rough) {
+    float fy = clamp(rough, 0.0, 1.0) * 4.0; int y0 = min(int(fy), 3);
+    return clamp(mix(kPtGgxEAvg[y0], kPtGgxEAvg[y0 + 1], fy - float(y0)), 0.0, 1.0);
+}
+float pt_ggx_ms_geo(float mo, float mi, float rough) {
+    float eo = pt_ggx_dir_albedo(mo, rough), ei = pt_ggx_dir_albedo(mi, rough);
+    float eavg = pt_ggx_avg_albedo(rough), d = 1.0 - eavg;
+    return (d > 1e-5) ? max(0.0, ((1.0 - eo) * (1.0 - ei)) / (PI * d)) : 0.0;
+}
+float pt_fresnel_ms(float favg, float eavg) {
+    float d = 1.0 - favg * (1.0 - eavg);
+    return (d > 1e-5) ? clamp((favg * favg * eavg) / d, 0.0, 1.0) : favg;
+}
+float pt_oren_nayar(vec3 wo, vec3 wi, float sig) {
+    if (wo.z <= 0.0 || wi.z <= 0.0) return 0.0;
+    sig = clamp(sig, 0.0, 1.0);
+    if (sig <= 1e-5) return PT_INV_PI;
+    float mo = max(wo.z, 1e-5), mi = max(wi.z, 1e-5);
+    float A = 1.0 / (1.0 + 0.295 * sig);
+    float s = dot(wo, wi) - mo * mi;
+    float t = (s > 0.0) ? max(mo, mi) : 1.0;
+    return max(0.0, PT_INV_PI * (A + sig * A * (s / t)));
+}
+float pt_sheen_l(float x, float ag) {
+    float p = (1.0 - ag) * (1.0 - ag);
+    return mix(21.5473, 25.3245, p) / (1.0 + mix(3.82987, 3.32435, p) * pow(max(x, 1e-4), mix(0.19823, 0.16801, p)))
+         + mix(-1.97760, -1.27393, p) * x + mix(-4.32054, -4.85967, p);
+}
+float pt_sheen_lambda(float ct, float ag) {
+    ct = clamp(ct, 0.0, 1.0);
+    float lam = (ct < 0.5) ? exp(pt_sheen_l(ct, ag)) : exp(2.0 * pt_sheen_l(0.5, ag) - pt_sheen_l(1.0 - ct, ag));
+    return pow(lam, 1.0 + 2.0 * pow(1.0 - ct, 8.0));
+}
+float pt_charlie_sheen(vec3 wo, vec3 wi, float sr) {
+    if (wo.z <= 0.0 || wi.z <= 0.0) return 0.0;
+    vec3 hr = wo + wi; float hl = length(hr);
+    if (hl <= 1e-6) return 0.0;
+    vec3 h = hr / hl; if (h.z <= 0.0) return 0.0;
+    float r = clamp(sr, 0.07, 1.0), ag = clamp(r * r, 0.0049, 1.0), ia = 1.0 / ag;
+    float D = (2.0 + ia) * pow(max(sqrt(max(0.0, 1.0 - h.z * h.z)), 1e-5), ia) / PT_TWO_PI;
+    float G = 1.0 / (1.0 + pt_sheen_lambda(wo.z, ag) + pt_sheen_lambda(wi.z, ag));
+    return max(0.0, (D * G) / max(4.0 * wo.z * wi.z, 1e-4));
+}
+float pt_sheen_albedo(float ct, float sr) {
+    float m = 1.0 - clamp(ct, 0.0, 1.0), r = clamp(sr, 0.07, 1.0);
+    return clamp(mix(0.08, 0.42, r) + mix(0.75, 0.48, r) * (m * m * m), 0.0, 0.95);
+}
+bool pt_refract_local(vec3 wo, vec3 h, float eta_o, float eta_i, out vec3 wi) {
+    float co = dot(wo, h); vec3 hn = h;
+    if (co < 0.0) { hn = -h; co = -co; }
+    float eta = max(eta_o, 1e-4) / max(eta_i, 1e-4);
+    float s2 = eta * eta * max(0.0, 1.0 - co * co);
+    if (s2 >= 1.0) { wi = vec3(0.0); return false; }
+    wi = normalize(-eta * wo + (eta * co - sqrt(max(0.0, 1.0 - s2))) * hn);
+    return true;
+}
+vec3 pt_eval_diel_fresnel(MaterialGpu m, float cos_oh, float eta_o, float eta_i) {
+    float fb = pt_fresnel_dielectric(cos_oh, eta_o, eta_i);
+    if (fb >= 0.999999) return vec3(1.0);
+    return clamp(vec3(fb * m.f82_spec_level.w) * m.spec_tint_ior.rgb, 0.0, 1.0);
+}
+float pt_coat_t1(MaterialGpu m, float mu, float coat_ior) {
+    return (m.coat_tint_weight.w <= 1e-5) ? 1.0 : (1.0 - m.coat_tint_weight.w * pt_fresnel_dielectric(mu, 1.0, coat_ior));
+}
+float pt_sheen_t1(MaterialGpu m, float mu) {
+    float sc = max(m.sheen_col_weight.r, max(m.sheen_col_weight.g, m.sheen_col_weight.b));
+    return (m.sheen_col_weight.w <= 1e-5) ? 1.0 : (1.0 - m.sheen_col_weight.w * sc * pt_sheen_albedo(mu, m.sheen_trans.x));
+}
+
+struct PtLobeProbs {
+    float p_coat, p_metal, p_glass, p_spec, p_trans, p_cos;
+    bool linked_glass, thin_walled, exiting_solid;
+    float ax, ay, ax_t, ay_t, a_coat, rough_t, eta_o, eta_i, ior_rel, coat_ior_rel;
+};
+
+PtLobeProbs pt_lobe_probs(MaterialGpu m, float ext_ior, vec3 wo) {
+    PtLobeProbs lp;
+    lp.p_coat = 0.0; lp.p_metal = 0.0; lp.p_glass = 0.0; lp.p_spec = 0.0; lp.p_trans = 0.0; lp.p_cos = 0.0;
+    lp.linked_glass = false;
+    lp.thin_walled = (m.flags_meta.y & 2u) != 0u;
+    lp.ior_rel = max(m.spec_tint_ior.w, 1.0) / max(ext_ior, 1.0);
+    lp.coat_ior_rel = max(m.coat_irid.y, 1.0) / max(ext_ior, 1.0);
+    lp.rough_t = (m.sheen_trans.w < 0.0) ? m.rough_aniso.x : m.sheen_trans.w;
+    pt_rough_to_alpha(m.rough_aniso.x, m.rough_aniso.z, lp.ax, lp.ay);
+    pt_rough_to_alpha(lp.rough_t, m.rough_aniso.z, lp.ax_t, lp.ay_t);
+    lp.a_coat = clamp(m.coat_irid.x * m.coat_irid.x, 1e-4, 1.0);
+    float mu_o = clamp(abs(wo.z), 1e-5, 1.0);
+    float diel = 1.0 - m.base_color_metallic.w;
+    bool ms_on = (m.flags_meta.y & 16u) != 0u;
+
+    if (lp.thin_walled) {
+        lp.eta_o = 1.0; lp.eta_i = 1.0; lp.exiting_solid = false;
+    } else if (wo.z < 0.0) {
+        lp.eta_o = lp.ior_rel; lp.eta_i = 1.0; lp.exiting_solid = true;
+        if (diel > 1e-4 && m.sheen_trans.z > 1e-4) {
+            lp.linked_glass = (abs(lp.rough_t - m.rough_aniso.x) <= 1e-4);
+            if (lp.linked_glass) lp.p_glass = 1.0;
+            else {
+                float fe = pt_fresnel_dielectric(mu_o, lp.eta_o, lp.eta_i);
+                float pr = (max(lp.ax_t, lp.ay_t) <= PT_DELTA_ALPHA) ? fe : clamp(fe, 0.1, 0.9);
+                lp.p_spec = pr; lp.p_trans = 1.0 - pr;
+            }
+        }
+        return lp;
+    } else {
+        lp.eta_o = 1.0; lp.eta_i = lp.ior_rel; lp.exiting_solid = false;
+    }
+
+    float w_coat = 0.0, w_metal = 0.0, w_glass = 0.0, w_spec = 0.0, w_trans = 0.0, w_cos = 0.0;
+    float ts = pt_sheen_t1(m, mu_o), tc = pt_coat_t1(m, mu_o, lp.coat_ior_rel);
+    float fc = m.coat_tint_weight.w * pt_fresnel_dielectric(mu_o, 1.0, lp.coat_ior_rel);
+    if (m.sheen_col_weight.w > 1e-4) {
+        float sc = max(m.sheen_col_weight.r, max(m.sheen_col_weight.g, m.sheen_col_weight.b));
+        w_cos += m.sheen_col_weight.w * sc * pt_sheen_albedo(mu_o, m.sheen_trans.x);
+    }
+    if (m.coat_tint_weight.w > 1e-4) {
+        w_coat = ts * max(fc, 0.04 * m.coat_tint_weight.w);
+        if (ms_on && lp.a_coat > PT_DELTA_ALPHA)
+            w_cos += ts * m.coat_tint_weight.w * 0.05 * (1.0 - pt_ggx_dir_albedo(mu_o, m.coat_irid.x));
+    }
+    if (m.base_color_metallic.w > 1e-4) {
+        float em = pt_ggx_dir_albedo(mu_o, m.rough_aniso.x);
+        float bl = max(0.05, pt_luma(m.base_color_metallic.rgb));
+        w_metal = ts * tc * m.base_color_metallic.w * bl * em;
+        if (ms_on && max(lp.ax, lp.ay) > PT_DELTA_ALPHA) w_cos += ts * tc * m.base_color_metallic.w * bl * (1.0 - em);
+    }
+    if (diel > 1e-4) {
+        vec3 fd = pt_eval_diel_fresnel(m, mu_o, 1.0, lp.ior_rel);
+        float fdl = max(fd.r, max(fd.g, fd.b));
+        if (!lp.thin_walled && m.sheen_trans.z >= 0.999 &&
+            abs(lp.rough_t - m.rough_aniso.x) <= 1e-4 && abs(lp.ior_rel - 1.0) > 1e-4) {
+            lp.linked_glass = true; w_glass = ts * tc * diel;
+        } else {
+            if (fdl > 1e-5 || abs(lp.ior_rel - 1.0) > 1e-4 || m.coat_irid.z > 1e-4)
+                w_spec = ts * tc * diel * max(fdl, 0.04 * m.f82_spec_level.w);
+            if (m.sheen_trans.z > 1e-4) w_trans = ts * tc * diel * m.sheen_trans.z * max(1.0 - fdl, 0.05);
+            if (1.0 - m.sheen_trans.z > 1e-4) {
+                float da = mix(pt_luma(m.base_color_metallic.rgb), pt_luma(m.sss_col_weight.rgb), m.sss_col_weight.w);
+                w_cos += ts * tc * diel * (1.0 - m.sheen_trans.z) * (1.0 - fdl) * max(da, 0.02);
+            }
+            if (ms_on && (1.0 - m.sheen_trans.z) > 1e-4 && max(lp.ax, lp.ay) > PT_DELTA_ALPHA)
+                w_cos += ts * tc * diel * (1.0 - m.sheen_trans.z) * fdl * (1.0 - pt_ggx_dir_albedo(mu_o, m.rough_aniso.x));
+        }
+    }
+    float sum = w_coat + w_metal + w_glass + w_spec + w_trans + w_cos;
+    if (sum > 1e-8) {
+        lp.p_coat = w_coat / sum; lp.p_metal = w_metal / sum; lp.p_glass = w_glass / sum;
+        lp.p_spec = w_spec / sum; lp.p_trans = w_trans / sum; lp.p_cos = w_cos / sum;
+    }
+    return lp;
+}
+
+vec3 pt_bsdf_eval(MaterialGpu m, float ext_ior, vec3 wo, vec3 wi) {
+    if (abs(wo.z) <= 1e-6 || abs(wi.z) <= 1e-6 || (m.flags_meta.y & 8u) != 0u) return vec3(0.0);
+    bool thin = (m.flags_meta.y & 2u) != 0u, dbl = (m.flags_meta.y & 1u) != 0u, ms_on = (m.flags_meta.y & 16u) != 0u;
+    float ior = max(m.spec_tint_ior.w, 1.0) / max(ext_ior, 1.0);
+    float cior = max(m.coat_irid.y, 1.0) / max(ext_ior, 1.0);
+    float rt = (m.sheen_trans.w < 0.0) ? m.rough_aniso.x : m.sheen_trans.w;
+    float ax, ay, ax_t, ay_t;
+    pt_rough_to_alpha(m.rough_aniso.x, m.rough_aniso.z, ax, ay);
+    pt_rough_to_alpha(rt, m.rough_aniso.z, ax_t, ay_t);
+    float ac = clamp(m.coat_irid.x * m.coat_irid.x, 1e-4, 1.0);
+    if ((thin || (dbl && m.sheen_trans.z <= 1e-4)) && wo.z < 0.0) { wo.z = -wo.z; wi.z = -wi.z; }
+    float diel = 1.0 - m.base_color_metallic.w;
+
+    if (wo.z < 0.0 && wi.z < 0.0) {
+        if (diel > 1e-4 && m.sheen_trans.z > 1e-4 && max(ax, ay) > PT_DELTA_ALPHA) {
+            vec3 hr = -(wo + wi); float hl = length(hr);
+            if (hl > 1e-6) {
+                vec3 h = hr / hl;
+                if (h.z > 0.0) {
+                    float F = pt_fresnel_dielectric(abs(dot(wo, h)), ior, 1.0);
+                    return vec3(diel * m.sheen_trans.z * F * pt_ggx_d(h, ax, ay) * pt_ggx_g2(wo, wi, ax, ay) / max(4.0 * abs(wo.z) * abs(wi.z), 1e-8));
+                }
+            }
+        }
+        return vec3(0.0);
+    }
+    if (wo.z * wi.z < 0.0) {
+        if (diel <= 1e-4 || m.sheen_trans.z <= 1e-4) return vec3(0.0);
+        if (thin) {
+            if (max(ax_t, ay_t) <= PT_DELTA_ALPHA) return vec3(0.0);
+            vec3 wim = vec3(wi.x, wi.y, -wi.z); vec3 hr = wo + wim; float hl = length(hr);
+            if (hl <= 1e-6) return vec3(0.0);
+            vec3 h = hr / hl; if (h.z <= 0.0) return vec3(0.0);
+            vec3 F = pt_eval_diel_fresnel(m, clamp(dot(wo, h), 0.0, 1.0), 1.0, ior);
+            float tt = pt_sheen_t1(m, wo.z) * pt_sheen_t1(m, wim.z) * pt_coat_t1(m, wo.z, cior) * pt_coat_t1(m, wim.z, cior);
+            vec3 ct = mix(vec3(1.0), m.coat_tint_weight.rgb, m.coat_tint_weight.w);
+            return max(vec3(0.0), diel * m.sheen_trans.z * tt * ct * m.base_color_metallic.rgb * (1.0 - F) *
+                       pt_ggx_d(h, ax_t, ay_t) * pt_ggx_g2(wo, wim, ax_t, ay_t) / max(4.0 * wo.z * wim.z, 1e-8));
+        }
+        if (max(ax_t, ay_t) <= PT_DELTA_ALPHA || abs(ior - 1.0) <= 1e-5) return vec3(0.0);
+        float eo = (wo.z > 0.0) ? 1.0 : ior, ei = (wo.z > 0.0) ? ior : 1.0;
+        vec3 hr = eo * wo + ei * wi; float hl = length(hr);
+        if (hl <= 1e-6) return vec3(0.0);
+        vec3 h = hr / hl; if (h.z < 0.0) h = -h;
+        if (h.z <= 1e-6) return vec3(0.0);
+        float doh = dot(wo, h), dih = dot(wi, h), den = eo * doh + ei * dih;
+        if (doh * dih >= 0.0 || den * den <= 1e-12) return vec3(0.0);
+        vec3 F = pt_eval_diel_fresnel(m, abs(doh), eo, ei);
+        float sc = (pt_ggx_d(h, ax_t, ay_t) * pt_ggx_g2(wo, wi, ax_t, ay_t) * abs(doh) * abs(dih) * eo * eo) /
+                   max(abs(wo.z) * abs(wi.z) * den * den, 1e-12);
+        float mu_e = (wo.z > 0.0) ? wo.z : wi.z;
+        float te = pt_sheen_t1(m, mu_e) * pt_coat_t1(m, mu_e, cior);
+        vec3 ct = mix(vec3(1.0), m.coat_tint_weight.rgb, m.coat_tint_weight.w);
+        return max(vec3(0.0), diel * m.sheen_trans.z * te * ct * m.base_color_metallic.rgb * (1.0 - F) * sc);
+    }
+
+    float mo = wo.z, mi = wi.z;
+    vec3 hr = wo + wi; float hl = length(hr);
+    vec3 h = (hl > 1e-6) ? (hr / hl) : vec3(0.0, 0.0, 1.0);
+    bool has_h = (hl > 1e-6 && h.z > 0.0);
+    float ts = pt_sheen_t1(m, mo) * pt_sheen_t1(m, mi);
+    float tc = pt_coat_t1(m, mo, cior) * pt_coat_t1(m, mi, cior);
+    vec3 res = vec3(0.0);
+    if (m.sheen_col_weight.w > 1e-4) res += m.sheen_col_weight.w * pt_charlie_sheen(wo, wi, m.sheen_trans.x) * m.sheen_col_weight.rgb;
+    if (m.coat_tint_weight.w > 1e-4 && ac > PT_DELTA_ALPHA && has_h) {
+        float doh = clamp(dot(wo, h), 0.0, 1.0);
+        float Fc = pt_fresnel_dielectric(doh, 1.0, cior);
+        float cv = ts * m.coat_tint_weight.w * (Fc * pt_ggx_d(h, ac, ac) * pt_ggx_g2(wo, wi, ac, ac)) / max(4.0 * mo * mi, 1e-8);
+        if (ms_on) {
+            float f0c = (cior - 1.0) / (cior + 1.0); f0c *= f0c;
+            cv += ts * m.coat_tint_weight.w * pt_fresnel_ms((20.0 * f0c + 1.0) / 21.0, pt_ggx_avg_albedo(m.coat_irid.x)) * pt_ggx_ms_geo(mo, mi, m.coat_irid.x);
+        }
+        res += vec3(cv);
+    }
+    vec3 batt = ts * tc * mix(vec3(1.0), m.coat_tint_weight.rgb, m.coat_tint_weight.w);
+    if (m.base_color_metallic.w > 1e-4 && max(ax, ay) > PT_DELTA_ALPHA && has_h) {
+        float doh = clamp(dot(wo, h), 0.0, 1.0);
+        float geo = (pt_ggx_d(h, ax, ay) * pt_ggx_g2(wo, wi, ax, ay)) / max(4.0 * mo * mi, 1e-8);
+        vec3 F = fresnel_f82(doh, m.base_color_metallic.rgb, m.f82_spec_level.rgb);
+        vec3 fms = vec3(0.0);
+        if (ms_on) {
+            float mg = pt_ggx_ms_geo(mo, mi, m.rough_aniso.x), eavg = pt_ggx_avg_albedo(m.rough_aniso.x);
+            vec3 favg = clamp(((20.0 * m.base_color_metallic.rgb + 1.0) / 21.0) * mix(vec3(1.0), m.f82_spec_level.rgb, 0.15), 0.0, 1.0);
+            if (m.base_color_metallic.r >= 0.9999 && m.f82_spec_level.r >= 0.9999) favg.r = 1.0;
+            if (m.base_color_metallic.g >= 0.9999 && m.f82_spec_level.g >= 0.9999) favg.g = 1.0;
+            if (m.base_color_metallic.b >= 0.9999 && m.f82_spec_level.b >= 0.9999) favg.b = 1.0;
+            fms = vec3(pt_fresnel_ms(favg.r, eavg), pt_fresnel_ms(favg.g, eavg), pt_fresnel_ms(favg.b, eavg)) * mg;
+        }
+        res += batt * m.base_color_metallic.w * (F * geo + fms);
+    }
+    if (diel > 1e-4) {
+        float opq = 1.0 - m.sheen_trans.z;
+        if (max(ax, ay) > PT_DELTA_ALPHA && has_h) {
+            float doh = clamp(dot(wo, h), 0.0, 1.0);
+            float geo = (pt_ggx_d(h, ax, ay) * pt_ggx_g2(wo, wi, ax, ay)) / max(4.0 * mo * mi, 1e-8);
+            vec3 F = pt_eval_diel_fresnel(m, doh, 1.0, ior);
+            vec3 fms = vec3(0.0);
+            if (ms_on && opq > 1e-4) {
+                float mg = pt_ggx_ms_geo(mo, mi, m.rough_aniso.x), eavg = pt_ggx_avg_albedo(m.rough_aniso.x);
+                float f0s = (ior - 1.0) / (ior + 1.0); f0s = f0s * f0s * m.f82_spec_level.w;
+                vec3 favg = (20.0 * (f0s * m.spec_tint_ior.rgb) + 1.0) / 21.0;
+                fms = opq * vec3(pt_fresnel_ms(favg.r, eavg), pt_fresnel_ms(favg.g, eavg), pt_fresnel_ms(favg.b, eavg)) * mg;
+            }
+            res += batt * diel * (F * geo + fms);
+        }
+        if (opq > 1e-4) {
+            float eo = pt_ggx_dir_albedo(mo, m.rough_aniso.x), ei = pt_ggx_dir_albedo(mi, m.rough_aniso.x);
+            vec3 kdo = max(vec3(0.0), 1.0 - pt_eval_diel_fresnel(m, mo, 1.0, ior) * eo);
+            vec3 kdi = max(vec3(0.0), 1.0 - pt_eval_diel_fresnel(m, mi, 1.0, ior) * ei);
+            vec3 alb = mix(m.base_color_metallic.rgb, m.sss_col_weight.rgb, m.sss_col_weight.w);
+            res += batt * diel * opq * kdo * kdi * alb * pt_oren_nayar(wo, wi, m.rough_aniso.y);
+        }
+    }
+    return max(res, vec3(0.0));
+}
+
+float pt_bsdf_pdf(MaterialGpu m, float ext_ior, vec3 wo, vec3 wi) {
+    if (abs(wo.z) <= 1e-6 || abs(wi.z) <= 1e-6 || (m.flags_meta.y & 8u) != 0u) return 0.0;
+    bool thin = (m.flags_meta.y & 2u) != 0u, dbl = (m.flags_meta.y & 1u) != 0u;
+    if ((thin || (dbl && m.sheen_trans.z <= 1e-4)) && wo.z < 0.0) { wo.z = -wo.z; wi.z = -wi.z; }
+    PtLobeProbs lp = pt_lobe_probs(m, ext_ior, wo);
+    float pdf = 0.0;
+    if (wo.z * wi.z > 0.0) {
+        vec3 hr = (wo.z >= 0.0 ? 1.0 : -1.0) * (wo + wi); float hl = length(hr);
+        if (hl > 1e-6) {
+            vec3 h = hr / hl; float doh = abs(dot(wo, h));
+            if (h.z > 0.0 && doh > 1e-6) {
+                if (lp.p_coat > 0.0 && lp.a_coat > PT_DELTA_ALPHA) pdf += lp.p_coat * pt_ggx_pdf_vndf(wo, h, lp.a_coat, lp.a_coat) / (4.0 * doh);
+                if (lp.p_metal > 0.0 && max(lp.ax, lp.ay) > PT_DELTA_ALPHA) pdf += lp.p_metal * pt_ggx_pdf_vndf(wo, h, lp.ax, lp.ay) / (4.0 * doh);
+                if (lp.p_spec > 0.0 && max(lp.ax, lp.ay) > PT_DELTA_ALPHA) pdf += lp.p_spec * pt_ggx_pdf_vndf(wo, h, lp.ax, lp.ay) / (4.0 * doh);
+                if (lp.p_glass > 0.0 && max(lp.ax, lp.ay) > PT_DELTA_ALPHA)
+                    pdf += lp.p_glass * pt_fresnel_dielectric(doh, lp.eta_o, lp.eta_i) * pt_ggx_pdf_vndf(wo, h, lp.ax, lp.ay) / (4.0 * doh);
+            }
+        }
+        if (lp.p_cos > 0.0 && wo.z > 0.0 && wi.z > 0.0) pdf += lp.p_cos * (wi.z * PT_INV_PI);
+        return max(pdf, 0.0);
+    }
+    if (lp.thin_walled) {
+        if (lp.p_trans > 0.0 && max(lp.ax_t, lp.ay_t) > PT_DELTA_ALPHA) {
+            vec3 wim = vec3(wi.x, wi.y, -wi.z); vec3 hr = wo + wim; float hl = length(hr);
+            if (hl > 1e-6) {
+                vec3 h = hr / hl; float doh = dot(wo, h);
+                if (h.z > 0.0 && doh > 1e-6) pdf += lp.p_trans * pt_ggx_pdf_vndf(wo, h, lp.ax_t, lp.ay_t) / (4.0 * doh);
+            }
+        }
+        return max(pdf, 0.0);
+    }
+    if ((lp.p_glass > 0.0 || lp.p_trans > 0.0) && max(lp.ax_t, lp.ay_t) > PT_DELTA_ALPHA && abs(lp.eta_o - lp.eta_i) > 1e-5) {
+        vec3 hr = lp.eta_o * wo + lp.eta_i * wi; float hl = length(hr);
+        if (hl > 1e-6) {
+            vec3 h = hr / hl; if (h.z < 0.0) h = -h;
+            float doh = dot(wo, h), dih = dot(wi, h), den = lp.eta_o * doh + lp.eta_i * dih;
+            if (h.z > 1e-6 && doh * dih < 0.0 && den * den > 1e-12) {
+                float jac = (lp.eta_i * lp.eta_i * abs(dih)) / (den * den);
+                if (lp.p_glass > 0.0) pdf += lp.p_glass * (1.0 - pt_fresnel_dielectric(abs(doh), lp.eta_o, lp.eta_i)) * pt_ggx_pdf_vndf(wo, h, lp.ax, lp.ay) * jac;
+                if (lp.p_trans > 0.0) pdf += lp.p_trans * pt_ggx_pdf_vndf(wo, h, lp.ax_t, lp.ay_t) * jac;
+            }
+        }
+    }
+    return max(pdf, 0.0);
+}
+
+struct PtSample { vec3 wi; vec3 f; float pdf; uint flags; bool valid; };
+
+PtSample pt_bsdf_sample(MaterialGpu m, float ext_ior, vec3 wo, float u, float s1, float s2) {
+    PtSample bs;
+    bs.wi = vec3(0.0); bs.f = vec3(0.0); bs.pdf = 0.0; bs.flags = 0u; bs.valid = false;
+    if (abs(wo.z) <= 1e-6 || (m.flags_meta.y & 8u) != 0u) return bs;
+    bool thin = (m.flags_meta.y & 2u) != 0u, dbl = (m.flags_meta.y & 1u) != 0u, flipped = false;
+    if ((thin || (dbl && m.sheen_trans.z <= 1e-4)) && wo.z < 0.0) { wo.z = -wo.z; flipped = true; }
+    PtLobeProbs lp = pt_lobe_probs(m, ext_ior, wo);
+    if (lp.p_coat + lp.p_metal + lp.p_glass + lp.p_spec + lp.p_trans + lp.p_cos <= 0.0) return bs;
+    float diel = 1.0 - m.base_color_metallic.w;
+    vec3 wi = vec3(0.0);
+
+    if (u < lp.p_coat) {
+        if (lp.a_coat <= PT_DELTA_ALPHA) {
+            float fc = pt_fresnel_dielectric(wo.z, 1.0, lp.coat_ior_rel), ts = pt_sheen_t1(m, wo.z);
+            bs.wi = vec3(-wo.x, -wo.y, flipped ? -wo.z : wo.z);
+            bs.f = vec3(ts * ts * m.coat_tint_weight.w * fc / max(wo.z, 1e-6));
+            bs.pdf = lp.p_coat; bs.flags = 1u | 16u; bs.valid = true; return bs;
+        }
+        vec3 h = pt_ggx_sample_vndf(wo, lp.a_coat, lp.a_coat, s1, s2);
+        wi = 2.0 * dot(wo, h) * h - wo; if (wi.z <= 1e-6) return bs; bs.flags = 1u | 8u;
+    } else if ((u -= lp.p_coat) < lp.p_metal) {
+        if (max(lp.ax, lp.ay) <= PT_DELTA_ALPHA) {
+            float ts = pt_sheen_t1(m, wo.z), tc = pt_coat_t1(m, wo.z, lp.coat_ior_rel);
+            vec3 F = fresnel_f82(wo.z, m.base_color_metallic.rgb, m.f82_spec_level.rgb);
+            vec3 ct = mix(vec3(1.0), m.coat_tint_weight.rgb, m.coat_tint_weight.w);
+            bs.wi = vec3(-wo.x, -wo.y, flipped ? -wo.z : wo.z);
+            bs.f = (ts * ts) * (tc * tc) * ct * m.base_color_metallic.w * F / max(wo.z, 1e-6);
+            bs.pdf = lp.p_metal; bs.flags = 1u | 16u; bs.valid = true; return bs;
+        }
+        vec3 h = pt_ggx_sample_vndf(wo, lp.ax, lp.ay, s1, s2);
+        wi = 2.0 * dot(wo, h) * h - wo; if (wi.z <= 1e-6) return bs; bs.flags = 1u | 8u;
+    } else if ((u -= lp.p_metal) < lp.p_glass) {
+        float us = u / max(lp.p_glass, 1e-8);
+        if (max(lp.ax, lp.ay) <= PT_DELTA_ALPHA) {
+            float fh = pt_fresnel_dielectric(abs(wo.z), lp.eta_o, lp.eta_i);
+            float te = lp.exiting_solid ? 1.0 : (pt_sheen_t1(m, wo.z) * pt_coat_t1(m, wo.z, lp.coat_ior_rel));
+            vec3 F = pt_eval_diel_fresnel(m, abs(wo.z), lp.eta_o, lp.eta_i);
+            if (us < fh) {
+                wi = vec3(-wo.x, -wo.y, wo.z);
+                vec3 ct = lp.exiting_solid ? vec3(1.0) : mix(vec3(1.0), m.coat_tint_weight.rgb, m.coat_tint_weight.w);
+                bs.wi = wi; bs.f = diel * te * te * ct * F / max(abs(wi.z), 1e-6);
+                bs.pdf = lp.p_glass * fh; bs.flags = 1u | 16u; bs.valid = true; return bs;
+            }
+            if (!pt_refract_local(wo, vec3(0.0, 0.0, 1.0), lp.eta_o, lp.eta_i, wi)) return bs;
+            if (lp.exiting_solid) te = pt_sheen_t1(m, abs(wi.z)) * pt_coat_t1(m, abs(wi.z), lp.coat_ior_rel);
+            float es = (lp.eta_o * lp.eta_o) / (lp.eta_i * lp.eta_i);
+            vec3 ct = mix(vec3(1.0), m.coat_tint_weight.rgb, m.coat_tint_weight.w);
+            bs.wi = wi; bs.f = diel * m.sheen_trans.z * te * ct * m.base_color_metallic.rgb * (1.0 - F) * es / max(abs(wi.z), 1e-6);
+            bs.pdf = lp.p_glass * max(1.0 - fh, 1e-8); bs.flags = 2u | 16u; bs.valid = true; return bs;
+        }
+        vec3 h = pt_ggx_sample_vndf(wo, lp.ax, lp.ay, s1, s2);
+        if (us < pt_fresnel_dielectric(abs(dot(wo, h)), lp.eta_o, lp.eta_i)) {
+            wi = 2.0 * dot(wo, h) * h - wo; if (wo.z * wi.z <= 0.0 || abs(wi.z) <= 1e-6) return bs; bs.flags = 1u | 8u;
+        } else {
+            if (!pt_refract_local(wo, h, lp.eta_o, lp.eta_i, wi) || wo.z * wi.z >= 0.0 || abs(wi.z) <= 1e-6) return bs;
+            bs.flags = 2u | 8u;
+        }
+    } else if ((u -= lp.p_glass) < lp.p_spec) {
+        if (max(lp.ax, lp.ay) <= PT_DELTA_ALPHA) {
+            float ts = lp.exiting_solid ? 1.0 : pt_sheen_t1(m, wo.z);
+            float tc = lp.exiting_solid ? 1.0 : pt_coat_t1(m, wo.z, lp.coat_ior_rel);
+            float fac = lp.exiting_solid ? m.sheen_trans.z : 1.0;
+            vec3 F = pt_eval_diel_fresnel(m, abs(wo.z), lp.eta_o, lp.eta_i);
+            vec3 ct = lp.exiting_solid ? vec3(1.0) : mix(vec3(1.0), m.coat_tint_weight.rgb, m.coat_tint_weight.w);
+            wi = vec3(-wo.x, -wo.y, flipped ? -wo.z : wo.z);
+            bs.wi = wi; bs.f = diel * fac * (ts * ts) * (tc * tc) * ct * F / max(abs(wi.z), 1e-6);
+            bs.pdf = lp.p_spec; bs.flags = 1u | 16u; bs.valid = true; return bs;
+        }
+        vec3 h = pt_ggx_sample_vndf(wo, lp.ax, lp.ay, s1, s2);
+        wi = 2.0 * dot(wo, h) * h - wo; if (wo.z * wi.z <= 0.0 || abs(wi.z) <= 1e-6) return bs; bs.flags = 1u | 8u;
+    } else if ((u -= lp.p_spec) < lp.p_trans) {
+        if (lp.thin_walled) {
+            if (max(lp.ax_t, lp.ay_t) <= PT_DELTA_ALPHA) {
+                float tt = pt_sheen_t1(m, wo.z) * pt_coat_t1(m, wo.z, lp.coat_ior_rel);
+                vec3 F = pt_eval_diel_fresnel(m, wo.z, 1.0, lp.ior_rel);
+                vec3 ct = mix(vec3(1.0), m.coat_tint_weight.rgb, m.coat_tint_weight.w);
+                wi = vec3(-wo.x, -wo.y, flipped ? wo.z : -wo.z);
+                bs.wi = wi; bs.f = diel * m.sheen_trans.z * tt * tt * ct * m.base_color_metallic.rgb * (1.0 - F) / max(abs(wi.z), 1e-6);
+                bs.pdf = lp.p_trans; bs.flags = 2u | 16u; bs.valid = true; return bs;
+            }
+            vec3 h = pt_ggx_sample_vndf(wo, lp.ax_t, lp.ay_t, s1, s2);
+            vec3 wim = 2.0 * dot(wo, h) * h - wo; if (wim.z <= 1e-6) return bs;
+            wi = vec3(wim.x, wim.y, -wim.z); bs.flags = 2u | 8u;
+        } else if (max(lp.ax_t, lp.ay_t) <= PT_DELTA_ALPHA || abs(lp.eta_o - lp.eta_i) <= 1e-5) {
+            if (!pt_refract_local(wo, vec3(0.0, 0.0, 1.0), lp.eta_o, lp.eta_i, wi)) return bs;
+            vec3 F = pt_eval_diel_fresnel(m, abs(wo.z), lp.eta_o, lp.eta_i);
+            float mu_e = (wo.z > 0.0) ? wo.z : abs(wi.z);
+            float te = pt_sheen_t1(m, mu_e) * pt_coat_t1(m, mu_e, lp.coat_ior_rel);
+            float es = (lp.eta_o * lp.eta_o) / (lp.eta_i * lp.eta_i);
+            vec3 ct = mix(vec3(1.0), m.coat_tint_weight.rgb, m.coat_tint_weight.w);
+            bs.wi = wi; bs.f = diel * m.sheen_trans.z * te * ct * m.base_color_metallic.rgb * (1.0 - F) * es / max(abs(wi.z), 1e-6);
+            bs.pdf = lp.p_trans; bs.flags = 2u | 16u; bs.valid = true; return bs;
+        } else {
+            vec3 h = pt_ggx_sample_vndf(wo, lp.ax_t, lp.ay_t, s1, s2);
+            if (!pt_refract_local(wo, h, lp.eta_o, lp.eta_i, wi) || wo.z * wi.z >= 0.0 || abs(wi.z) <= 1e-6) return bs;
+            bs.flags = 2u | 8u;
+        }
+    } else {
+        if (lp.p_cos <= 0.0) return bs;
+        float r = sqrt(clamp(s1, 0.0, 1.0)), phi = PT_TWO_PI * s2;
+        wi = vec3(r * cos(phi), r * sin(phi), sqrt(max(0.0, 1.0 - r * r)));
+        if (wi.z <= 1e-6) return bs; bs.flags = 1u | 4u;
+    }
+
+    if (flipped) { wo.z = -wo.z; wi.z = -wi.z; }
+    bs.wi = wi;
+    bs.pdf = pt_bsdf_pdf(m, ext_ior, wo, wi);
+    if (bs.pdf <= 1e-12) return bs;
+    bs.f = pt_bsdf_eval(m, ext_ior, wo, wi);
+    bs.valid = true;
+    return bs;
+}
+
+float pt_hg_eval(float ct, float g_in) {
+    float g = clamp(g_in, -0.99, 0.99);
+    float d = max(1.0 + g * g - 2.0 * g * clamp(ct, -1.0, 1.0), 1e-6);
+    return PT_INV_4PI * (1.0 - g * g) / (d * sqrt(d));
+}
+vec3 pt_hg_sample(vec3 dir_in, float g_in, float u1, float u2) {
+    float g = clamp(g_in, -0.99, 0.99);
+    float ct = (abs(g) < 1e-4) ? (1.0 - 2.0 * u1)
+        : clamp((1.0 + g * g - pow((1.0 - g * g) / max(1.0 - g + 2.0 * g * u1, 1e-6), 2.0)) / (2.0 * g), -1.0, 1.0);
+    float st = sqrt(max(0.0, 1.0 - ct * ct)), phi = PT_TWO_PI * u2;
+    vec3 T, B; build_onb(dir_in, 0.0, T, B);
+    return normalize(T * (st * cos(phi)) + B * (st * sin(phi)) + dir_in * ct);
+}
+
+struct PtHit { bool ok; float t; vec3 pos; vec3 n_geom; vec3 n_tri; vec3 albedo; vec3 emissive; uint mat_idx; };
+
+PtHit pt_trace_hit(vec3 ro, vec3 rd, float tmin, float tmax) {
+    PtHit res;
+    res.ok = false; res.t = tmax; res.pos = vec3(0.0); res.n_geom = vec3(0.0, 1.0, 0.0);
+    res.n_tri = vec3(0.0, 1.0, 0.0); res.albedo = vec3(0.0); res.emissive = vec3(0.0); res.mat_idx = 0u;
+    float ht; uint tri;
+    if (!trace_hw(ro, rd, tmin, tmax, ht, tri)) return res;
+    TriMeta tm = meta[tri];
+    res.ok = true; res.t = ht; res.pos = ro + rd * ht;
+    res.n_geom = smooth_hit_normal(tm, res.pos);
+    res.n_tri = normalize(tm.normal_mat.xyz);
+    res.albedo = tm.albedo_rough.rgb; res.emissive = tm.emissive_meta.rgb;
+    res.mat_idx = uint(tm.normal_mat.w + 0.5);
+    return res;
+}
+
+int pt_random_walk_hw(MaterialGpu mat, uint mat_idx, float ext_ior, vec3 entry_pos, vec3 entry_nrm, vec3 entry_tri_n,
+                      vec3 inc_rd, vec3 sun_dir, uint ch, inout uint rng,
+                      out vec3 exit_pos, out vec3 exit_nrm, out vec3 exit_dir,
+                      out float exit_pdf, out bool diff_exit, out float weight, out float in_vol_nee) {
+    float rad = (ch == 0u) ? mat.sss_rad_aniso.x : ((ch == 1u) ? mat.sss_rad_aniso.y : mat.sss_rad_aniso.z);
+    float alb = clamp((ch == 0u) ? mat.sss_col_weight.x : ((ch == 1u) ? mat.sss_col_weight.y : mat.sss_col_weight.z), 0.0, 1.0);
+    float sun_c = (ch == 0u) ? P.sun_color_aspect.x : ((ch == 1u) ? P.sun_color_aspect.y : P.sun_color_aspect.z);
+    float sigma_t = 1.0 / max(rad, 0.0001);
+    float alpha = (alb >= 0.99999) ? 1.0
+        : clamp((1.0 - exp(-5.09406 * alb + 2.61188 * alb * alb - 4.31805 * alb * alb * alb)) / 0.9988864, 0.0, 1.0);
+    float mat_ior = max(mat.spec_tint_ior.w, 1.0);
+    bool idx_match = abs(mat_ior - ext_ior) <= 1e-3;
+    vec3 inward = -entry_nrm;
+    vec3 inward_tri = (dot(entry_tri_n, entry_nrm) >= 0.0) ? -entry_tri_n : entry_tri_n;
+    vec3 dir;
+    if (idx_match) dir = normalize(inc_rd);
+    else {
+        vec3 T, B; build_onb(inward, 0.0, T, B);
+        float u = pt_rng(rng), phi = PT_TWO_PI * pt_rng(rng), r = sqrt(u);
+        dir = normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + inward * sqrt(max(0.0, 1.0 - u)));
+    }
+    vec3 pos = entry_pos + inward_tri * 0.0005;
+    float thr = 1.0;
+    in_vol_nee = 0.0; diff_exit = false; exit_pdf = 0.0; weight = 0.0;
+    exit_pos = pos; exit_nrm = entry_nrm; exit_dir = dir;
+
+    for (uint step = 0u; step < 128u; ++step) {
+        float dist = -log(1.0 - clamp(pt_rng(rng), 0.0, 0.999999)) / sigma_t;
+        PtHit h = pt_trace_hit(pos, dir, 0.0002, dist);
+        if (h.ok) {
+            if (h.mat_idx != mat_idx) {
+                exit_pos = pos + dir * max(0.0, h.t - 0.0003);
+                exit_nrm = h.n_geom; exit_dir = dir; weight = thr; return 2;
+            }
+            if (dot(h.n_geom, dir) <= 0.0) { pos = h.pos + dir * 0.0005; continue; }
+            vec3 out_tri = (dot(h.n_tri, h.n_geom) >= 0.0) ? h.n_tri : -h.n_tri;
+            if (idx_match) { exit_pos = h.pos + out_tri * 0.0005; exit_nrm = h.n_geom; exit_dir = dir; weight = thr; return 1; }
+            float fr = pt_fresnel_dielectric(abs(dot(dir, h.n_geom)), mat_ior, ext_ior);
+            if (pt_rng(rng) < fr) { dir = normalize(reflect(dir, h.n_geom)); pos = h.pos - out_tri * 0.0005; }
+            else {
+                vec3 T, B; build_onb(h.n_geom, 0.0, T, B);
+                float u1 = pt_rng(rng), u2 = pt_rng(rng), r = sqrt(u1), phi = PT_TWO_PI * u2, cz = sqrt(max(1e-6, 1.0 - u1));
+                exit_dir = normalize(T * (r * cos(phi)) + B * (r * sin(phi)) + h.n_geom * cz);
+                exit_pos = h.pos + out_tri * 0.0005; exit_nrm = h.n_geom;
+                exit_pdf = cz * PT_INV_PI; diff_exit = true; weight = thr; return 1;
+            }
+        } else {
+            pos += dir * dist;
+            thr *= alpha;
+            if (thr <= 1e-6) break;
+            if (idx_match && sun_c > 1e-6) {
+                PtHit bh = pt_trace_hit(pos, sun_dir, 0.0002, 100.0);
+                if (bh.ok && bh.mat_idx == mat_idx && dot(bh.n_geom, sun_dir) > 0.0) {
+                    vec3 bt = (dot(bh.n_tri, bh.n_geom) >= 0.0) ? bh.n_tri : -bh.n_tri;
+                    PtHit sh = pt_trace_hit(bh.pos + bt * 0.0005, sun_dir, 0.0003, 200.0);
+                    if (!sh.ok) in_vol_nee += thr * exp(-sigma_t * bh.t) * pt_hg_eval(dot(dir, sun_dir), mat.sss_rad_aniso.w) * sun_c;
+                }
+            }
+            float u1 = pt_rng(rng), u2 = pt_rng(rng);
+            dir = pt_hg_sample(dir, mat.sss_rad_aniso.w, u1, u2);
+        }
+        if (step >= 6u) {
+            float surv = clamp(thr, 0.05, 0.95);
+            if (pt_rng(rng) >= surv) break;
+            thr /= surv;
+        }
+    }
+    return 0;
+}
+
+void compute_demod_albedos(MaterialGpu m, out vec4 out_da, out vec4 out_sa) {
+    float em_l = m.emissive_disp.r + m.emissive_disp.g + m.emissive_disp.b;
+    float met = m.base_color_metallic.w, sss_w = m.sss_col_weight.w, sheen_w = m.sheen_col_weight.w;
+    vec3 da = mix(m.base_color_metallic.rgb, m.sss_col_weight.rgb, sss_w);
+    vec3 sa = mix(m.spec_tint_ior.rgb, m.base_color_metallic.rgb, met);
+    if (sheen_w > 0.3 && met < 0.1) sa = mix(sa, m.sheen_col_weight.rgb, 0.5 * sheen_w);
+    out_da = vec4((em_l > 0.01) ? vec3(1.0) : clamp(da, 0.03, 1.0), 1.0);
+    out_sa = vec4(clamp(sa, 0.03, 1.0), 1.0);
+}
+
+void pt_trace_pixel_hw(uint x, uint y, vec3 primary_rd, out vec3 sum_tot, out vec3 sum_d, out vec3 sum_s, out vec3 sum_t) {
+    uint soff = P.pt_meta.y, scnt = max(P.pt_meta.z, 1u);
+    int max_b = int(clamp(float(P.mat_meta.y > 0u ? P.mat_meta.y : 6u), 1.0, 64.0));
+    bool allow_rw = (P.pt_meta.w & 2u) != 0u;
+    vec3 L = P.sun_dir_fov.xyz / max(length(P.sun_dir_fov.xyz), 1e-8);
+    const float kHeroLam[3] = float[3](656.3, 587.6, 486.1);
+
+    sum_tot = vec3(0.0); sum_d = vec3(0.0); sum_s = vec3(0.0); sum_t = vec3(0.0);
+    for (uint s = soff; s < soff + scnt; ++s) {
+        uint rng = (x * 747796405u + y * 2891336453u + (P.dims.z * 4096u + s + 1u) * 277803737u) | 1u;
+        vec3 ro = P.cam_pos.xyz, rd = primary_rd, thr = vec3(1.0);
+        float ior_stack[8]; ior_stack[0] = 1.0;
+        vec4 atten_stack[8]; atten_stack[0] = vec4(1.0, 1.0, 1.0, 0.0);
+        int ior_sp = 0; vec3 cur_atten_col = vec3(1.0); float cur_atten_dist = 0.0;
+        float prev_pdf = 0.0; bool prev_delta = true; int first_lobe = 0;
+        uint hero_ch = min(uint(pt_rng(rng) * 3.0), 2u); bool spec_active = false;
+
+        for (int bounce = 0; bounce < max_b; ++bounce) {
+            PtHit h = pt_trace_hit(ro, rd, 0.0002, 200.0);
+            if (!h.ok) {
+                vec3 sky = eval_sky(rd);
+                float mis = prev_delta ? 1.0 : pt_mis_power(prev_pdf, PT_INV_4PI);
+                vec3 c = sky * thr * mis; sum_tot += c;
+                if (first_lobe == 0) sum_d += c; else if (first_lobe == 1) sum_s += c; else sum_t += c;
+                break;
+            }
+            if (ior_sp > 0 && cur_atten_dist > 1e-4) thr *= beer_lambert(cur_atten_col, cur_atten_dist, h.t);
+            if (h.mat_idx == 0u || h.mat_idx > P.mat_meta.x) {
+                vec3 fn = dot(h.n_geom, rd) > 0.0 ? -h.n_geom : h.n_geom;
+                vec3 dd, ds; eval_direct_hw(h.pos, fn, rd, 0u, h.albedo, h.emissive, true, dd, ds);
+                vec3 c = (dd + ds) * thr; sum_tot += c;
+                if (first_lobe == 0) sum_d += c; else if (first_lobe == 1) sum_s += c; else sum_t += c;
+                break;
+            }
+            MaterialGpu mat = materials[h.mat_idx - 1u];
+            if (P.mat_meta.z != 0u && mat.emissive_disp.w > 0.001 && mat.sheen_trans.z > 0.05) {
+                mat.spec_tint_ior.w = cauchy_ior(mat.spec_tint_ior.w, mat.emissive_disp.w, kHeroLam[hero_ch]);
+                if (!spec_active) {
+                    spec_active = true;
+                    thr *= vec3(hero_ch == 0u ? 3.0 : 0.0, hero_ch == 1u ? 3.0 : 0.0, hero_ch == 2u ? 3.0 : 0.0);
+                }
+            }
+            vec3 em = mat.emissive_disp.rgb * thr; sum_tot += em;
+            if (first_lobe == 0) sum_d += em; else if (first_lobe == 1) sum_s += em; else sum_t += em;
+
+            bool exiting = (dot(h.n_geom, rd) > 0.0);
+            vec3 n_geom = h.n_geom, n_face = exiting ? -n_geom : n_geom;
+            vec3 off_n = (dot(h.n_tri, n_face) >= 0.0) ? h.n_tri : -h.n_tri;
+            vec3 T, B; build_onb(n_geom, mat.rough_aniso.w, T, B);
+            vec3 wo_w = -rd;
+            vec3 wo_l = vec3(dot(wo_w, T), dot(wo_w, B), dot(wo_w, n_geom));
+            vec3 wi_sun_l = vec3(dot(L, T), dot(L, B), dot(L, n_geom));
+
+            float ext_ior = (exiting && ior_sp > 0) ? ior_stack[ior_sp - 1] : ior_stack[ior_sp];
+            float sss_w = mat.sss_col_weight.w;
+            float entry_f = pt_fresnel_dielectric(abs(wo_l.z), ext_ior, max(mat.spec_tint_ior.w, 1.0));
+            float coat_t1 = (mat.coat_tint_weight.w > 1e-4)
+                ? (1.0 - mat.coat_tint_weight.w * pt_fresnel_dielectric(abs(wo_l.z), ext_ior, max(mat.coat_irid.y, 1.0))) : 1.0;
+            float sss_raw = (!exiting && allow_rw)
+                ? sss_w * (1.0 - mat.base_color_metallic.w) * (1.0 - mat.sheen_trans.z) * (1.0 - entry_f) * coat_t1 : 0.0;
+            bool has_refl = (entry_f > 1e-4 || mat.coat_tint_weight.w > 1e-4 || mat.sheen_col_weight.w > 1e-4 ||
+                             mat.base_color_metallic.w > 1e-4 || mat.sheen_trans.z > 1e-4 || sss_w < 0.999);
+            float p_sss = has_refl ? clamp(sss_raw, 0.0, 0.90) : clamp(sss_raw, 0.0, 1.0);
+            MaterialGpu surf = mat;
+            if (p_sss > 0.0) { surf.sss_col_weight.w = 0.0; surf.base_color_metallic.rgb *= (1.0 - sss_w); }
+
+            float ndl = dot(n_face, L);
+            if (!exiting && ndl > 0.001) {
+                PtHit sh = pt_trace_hit(h.pos + off_n * 0.0005, L, 0.0002, 120.0);
+                if (!sh.ok) {
+                    vec3 fb = pt_bsdf_eval(surf, ext_ior, wo_l, wi_sun_l);
+                    vec3 c = thr * fb * P.sun_color_aspect.rgb * ndl; sum_tot += c;
+                    if (bounce == 0) { if (mat.base_color_metallic.w > 0.5 || mat.coat_tint_weight.w > 0.2) sum_s += c; else sum_d += c; }
+                    else if (first_lobe == 0) sum_d += c; else if (first_lobe == 1) sum_s += c; else sum_t += c;
+                }
+            }
+
+            float eu = pt_rng(rng), ev = pt_rng(rng);
+            float ey = 1.0 - 2.0 * eu, er = sqrt(max(0.0, 1.0 - ey * ey)), ephi = PT_TWO_PI * ev;
+            vec3 edir = vec3(er * cos(ephi), ey, er * sin(ephi));
+            vec3 eloc = vec3(dot(edir, T), dot(edir, B), dot(edir, n_geom));
+            vec3 e_off = (dot(edir, h.n_tri) >= 0.0) ? h.n_tri : -h.n_tri;
+            PtHit eh = pt_trace_hit(h.pos + e_off * 0.001, edir, 0.0005, 200.0);
+            if (!eh.ok) {
+                vec3 f = pt_bsdf_eval(surf, ext_ior, wo_l, eloc);
+                float pdf = pt_bsdf_pdf(surf, ext_ior, wo_l, eloc) * (1.0 - p_sss);
+                float mis = pt_mis_power(PT_INV_4PI, pdf);
+                vec3 c = thr * f * abs(eloc.z) * eval_sky(edir) * mis / PT_INV_4PI; sum_tot += c;
+                if (first_lobe == 0) sum_d += c; else if (first_lobe == 1) sum_s += c; else sum_t += c;
+            }
+
+            if (p_sss > 0.0 && pt_rng(rng) < p_sss) {
+                if (bounce == 0) first_lobe = 0;
+                if ((mat.flags_meta.y & 2u) != 0u) break;
+                if (!spec_active) {
+                    spec_active = true;
+                    thr *= vec3(hero_ch == 0u ? 3.0 : 0.0, hero_ch == 1u ? 3.0 : 0.0, hero_ch == 2u ? 3.0 : 0.0);
+                }
+                float ct_c = 1.0 - mat.coat_tint_weight.w + mat.coat_tint_weight.w *
+                    ((hero_ch == 0u) ? mat.coat_tint_weight.r : ((hero_ch == 1u) ? mat.coat_tint_weight.g : mat.coat_tint_weight.b));
+                float entry_w = (sss_raw / max(p_sss, 1e-6)) * ct_c;
+                vec3 epos, enrm, edir_w; float epdf, ww, ivn; bool de;
+                int ws = pt_random_walk_hw(mat, h.mat_idx, ext_ior, h.pos, n_face, h.n_tri, rd, L, hero_ch, rng,
+                                           epos, enrm, edir_w, epdf, de, ww, ivn);
+                if (ivn > 0.0) {
+                    vec3 cv = vec3(hero_ch == 0u ? thr.r * entry_w * ivn : 0.0,
+                                   hero_ch == 1u ? thr.g * entry_w * ivn : 0.0,
+                                   hero_ch == 2u ? thr.b * entry_w * ivn : 0.0);
+                    sum_tot += cv;
+                    if (first_lobe == 0) sum_d += cv; else if (first_lobe == 1) sum_s += cv; else sum_t += cv;
+                }
+                if (ws == 0) break;
+                thr *= ww * entry_w;
+                if (ws == 1 && de) {
+                    float ndl_e = dot(enrm, L);
+                    if (ndl_e > 0.001) {
+                        PtHit sh = pt_trace_hit(epos, L, 0.0002, 200.0);
+                        if (!sh.ok) {
+                            vec3 cs = thr * (ndl_e * PT_INV_PI) * P.sun_color_aspect.rgb; sum_tot += cs;
+                            if (first_lobe == 0) sum_d += cs; else if (first_lobe == 1) sum_s += cs; else sum_t += cs;
+                        }
+                    }
+                    float eu2 = pt_rng(rng), ev2 = pt_rng(rng);
+                    float ey2 = 1.0 - 2.0 * eu2, er2 = sqrt(max(0.0, 1.0 - ey2 * ey2)), ep2 = PT_TWO_PI * ev2;
+                    vec3 ed2 = vec3(er2 * cos(ep2), ey2, er2 * sin(ep2));
+                    float end2 = dot(enrm, ed2);
+                    if (end2 > 0.0) {
+                        PtHit eh2 = pt_trace_hit(epos, ed2, 0.0002, 200.0);
+                        if (!eh2.ok) {
+                            float mis2 = pt_mis_power(PT_INV_4PI, end2 * PT_INV_PI);
+                            vec3 ce = thr * (end2 * PT_INV_PI) * eval_sky(ed2) * mis2 / PT_INV_4PI; sum_tot += ce;
+                            if (first_lobe == 0) sum_d += ce; else if (first_lobe == 1) sum_s += ce; else sum_t += ce;
+                        }
+                    }
+                    prev_pdf = epdf; prev_delta = false;
+                } else { prev_pdf = 0.0; prev_delta = true; }
+                ro = epos; rd = edir_w;
+                continue;
+            }
+            if (p_sss >= 0.999999) break;
+
+            float ul = pt_rng(rng), u1 = pt_rng(rng), u2 = pt_rng(rng);
+            PtSample bs = pt_bsdf_sample(surf, ext_ior, wo_l, ul, u1, u2);
+            if (!bs.valid || bs.pdf <= 1e-6) break;
+            if (bounce == 0) {
+                if ((bs.flags & 2u) != 0u) first_lobe = 2;
+                else if ((bs.flags & (8u | 16u)) != 0u) first_lobe = 1;
+                else first_lobe = 0;
+            }
+            vec3 wi_w = normalize(T * bs.wi.x + B * bs.wi.y + n_geom * bs.wi.z);
+            thr *= bs.f * abs(bs.wi.z) / (bs.pdf * (1.0 - p_sss));
+            prev_pdf = bs.pdf * (1.0 - p_sss);
+            prev_delta = (bs.flags & 16u) != 0u;
+            if ((bs.flags & 2u) != 0u) {
+                bool thin = (mat.flags_meta.y & 2u) != 0u;
+                if (!thin && !exiting) {
+                    if (ior_sp == 7) break;
+                    ior_stack[++ior_sp] = max(mat.spec_tint_ior.w, 1.0);
+                    cur_atten_col = mat.atten_col_dist.rgb; cur_atten_dist = mat.atten_col_dist.w;
+                    atten_stack[ior_sp] = mat.atten_col_dist;
+                } else if (!thin) {
+                    if (ior_sp > 0) ior_sp--;
+                    cur_atten_col = atten_stack[ior_sp].rgb; cur_atten_dist = atten_stack[ior_sp].w;
+                }
+                ro = h.pos - off_n * 0.0005;
+            } else {
+                ro = h.pos + off_n * 0.0005;
+            }
+            rd = wi_w;
+
+            if (bounce >= 2) {
+                float ps = clamp(max(thr.r, max(thr.g, thr.b)), 0.05, 0.95);
+                if (pt_rng(rng) > ps) break;
+                thr /= ps;
+            }
+        }
+    }
 }
 
 void main() {
@@ -79,49 +1178,139 @@ void main() {
     float half_w = half_h * P.sun_color_aspect.w;
     vec3 rd = normalize(P.cam_fwd.xyz + P.cam_right.xyz * (u * half_w) + P.cam_up.xyz * (v * half_h));
 
-    float t;
-    uint tri;
+    float t; uint tri;
     if (!trace_hw(P.cam_pos.xyz, rd, 0.002, 500.0, t, tri)) {
-        out_radiance[idx] = vec4(eval_sky(rd), 1.0);
+        vec4 sky = vec4(eval_sky(rd), 1.0);
+        out_radiance[idx] = sky;
+        out_diffuse[idx] = sky;
+        out_specular[idx] = out_transmission[idx] = vec4(0.0, 0.0, 0.0, 1.0);
+        out_diff_albedo[idx] = vec4(1.0);
+        out_spec_albedo[idx] = vec4(1.0);
         out_normal_rough[idx] = vec4(0.0, 1.0, 0.0, 1.0);
-        out_albedo_depth[idx] = vec4(0.0, 0.0, 0.0, 0.0);
+        out_albedo_depth[idx] = vec4(0.0);
         out_motion_miss[idx] = vec4(0.0);
         return;
     }
 
     TriMeta m = meta[tri];
     vec3 pos = P.cam_pos.xyz + rd * t;
-    vec3 nrm = normalize(m.normal_prim.xyz);
+    vec3 nrm = smooth_hit_normal(m, pos);
     if (dot(nrm, rd) > 0.0) nrm = -nrm;
+    uint mat_idx = uint(m.normal_mat.w + 0.5);
 
+    vec4 prev_clip = P.prev_vp * vec4(pos, 1.0);
+    vec2 mv = (abs(prev_clip.w) > 1e-5) ? (vec2(u, v) - prev_clip.xy / prev_clip.w) : vec2(0.0);
+
+    out_normal_rough[idx] = vec4(nrm, m.albedo_rough.w);
+    out_albedo_depth[idx] = vec4(m.albedo_rough.rgb, t);
+
+    if (mat_idx > 0u && mat_idx <= P.mat_meta.x) {
+        MaterialGpu mg = materials[mat_idx - 1u];
+        vec4 da, sa;
+        compute_demod_albedos(mg, da, sa);
+        out_diff_albedo[idx] = da;
+        out_spec_albedo[idx] = sa;
+        uint lobe_id = classify_lobe(mg);
+
+        if ((P.pt_meta.w & 1u) != 0u) {
+            vec3 st, sd, ss, str;
+            pt_trace_pixel_hw(px, py, rd, st, sd, ss, str);
+            vec3 prev_t = (P.pt_meta.y > 0u) ? out_radiance[idx].rgb : vec3(0.0);
+            vec3 prev_d = (P.pt_meta.y > 0u) ? out_diffuse[idx].rgb : vec3(0.0);
+            vec3 prev_s = (P.pt_meta.y > 0u) ? out_specular[idx].rgb : vec3(0.0);
+            vec3 prev_r = (P.pt_meta.y > 0u) ? out_transmission[idx].rgb : vec3(0.0);
+            float scale = ((P.pt_meta.w & 4u) != 0u) ? (1.0 / float(max(P.pt_meta.x, 1u))) : 1.0;
+            out_radiance[idx] = vec4((prev_t + st) * scale, 1.0);
+            out_diffuse[idx] = vec4((prev_d + sd) * scale, 1.0);
+            out_specular[idx] = vec4((prev_s + ss) * scale, 1.0);
+            out_transmission[idx] = vec4((prev_r + str) * scale, 1.0);
+            out_motion_miss[idx] = vec4(mv, 1.0, float(lobe_id));
+            return;
+        }
+
+        vec3 dd, ds;
+        eval_direct_hw(pos, nrm, rd, mat_idx, m.albedo_rough.rgb, m.emissive_meta.rgb, true, dd, ds);
+
+        float ndv = max(1e-4, dot(nrm, -rd));
+        float metallic = mg.base_color_metallic.w;
+        float rough = clamp(mg.rough_aniso.x, 0.04, 1.0);
+        float ior = max(mg.spec_tint_ior.w, 1.0);
+        float coat_w = mg.coat_tint_weight.w;
+        float coat_ior = max(mg.coat_irid.y, 1.0);
+        float sheen_w = mg.sheen_col_weight.w;
+        float trans = mg.sheen_trans.z;
+        float disp = mg.emissive_disp.w;
+
+        float f0_s = (ior - 1.0) / (ior + 1.0); f0_s = f0_s * f0_s * mg.f82_spec_level.w;
+        vec3 f0_d = min(vec3(f0_s) * mg.spec_tint_ior.rgb, vec3(1.0));
+        vec3 F_d_v = f0_d + (1.0 - f0_d) * pow5(ndv);
+        vec3 F_env = mix(F_d_v, fresnel_f82(ndv, mg.base_color_metallic.rgb, mg.f82_spec_level.rgb), metallic);
+        float f0_c = (coat_ior - 1.0) / (coat_ior + 1.0); f0_c *= f0_c;
+        float F_coat_v = f0_c + (1.0 - f0_c) * pow5(ndv);
+        vec3 coat_att = mix(vec3(1.0), mg.coat_tint_weight.rgb * (1.0 - F_coat_v), coat_w);
+
+        vec3 rdir = normalize(reflect(rd, nrm));
+        float rt; uint rtri;
+        vec3 refl_rad = eval_sky(rdir);
+        if (trace_hw(pos + nrm * 0.015, rdir, 0.008, 160.0, rt, rtri)) {
+            TriMeta rm = meta[rtri];
+            vec3 rpos = pos + nrm * 0.015 + rdir * rt;
+            vec3 rn = smooth_hit_normal(rm, rpos);
+            if (dot(rn, rdir) > 0.0) rn = -rn;
+            uint rmi = uint(rm.normal_mat.w + 0.5);
+            vec3 rdd, rds;
+            eval_direct_hw(rpos, rn, rdir, rmi, rm.albedo_rough.rgb, rm.emissive_meta.rgb, false, rdd, rds);
+            refl_rad = rdd + rds;
+            if (rmi > 0u && rmi <= P.mat_meta.x) {
+                MaterialGpu rmg = materials[rmi - 1u];
+                if (rmg.base_color_metallic.w > 0.5 && rmg.rough_aniso.x < 0.35) {
+                    refl_rad += eval_sky(normalize(reflect(rdir, rn))) * rmg.base_color_metallic.rgb * (1.0 - rmg.rough_aniso.x) * 0.55;
+                }
+            }
+        }
+        vec3 sky_env = 0.20 * P.sky_horizon.rgb + 0.12 * P.sky_zenith.rgb;
+        ds += refl_rad * F_env * clamp(1.0 - rough * 0.72, 0.05, 1.0) * coat_att +
+              ((coat_w > 0.001) ? (refl_rad * coat_w * F_coat_v * clamp(1.0 - mg.coat_irid.x * 0.65, 0.1, 1.0)) : vec3(0.0)) +
+              ((sheen_w > 0.001) ? (sheen_w * mg.sheen_col_weight.rgb * pow(1.0 - ndv, 3.0) * sky_env * 1.15 * coat_att) : vec3(0.0));
+        vec3 trans_rgb = vec3(0.0);
+        if (trans > 0.01 && metallic < 0.99) {
+            int max_steps = int(clamp(float(P.mat_meta.y > 0u ? P.mat_meta.y : 4u), 2.0, 8.0));
+            bool thin = (mg.flags_meta.y & 2u) != 0u;
+            vec3 refr_c = (P.mat_meta.z != 0u && P.mat_meta.w != 0u)
+                ? vec3(trace_refract_hw(pos, rd, nrm, cauchy_ior(ior, disp, 656.3), mg.atten_col_dist.rgb, mg.atten_col_dist.w, thin, 656.3, max_steps).r,
+                       trace_refract_hw(pos, rd, nrm, cauchy_ior(ior, disp, 587.6), mg.atten_col_dist.rgb, mg.atten_col_dist.w, thin, 587.6, max_steps).g,
+                       trace_refract_hw(pos, rd, nrm, cauchy_ior(ior, disp, 486.1), mg.atten_col_dist.rgb, mg.atten_col_dist.w, thin, 486.1, max_steps).b)
+                : trace_refract_hw(pos, rd, nrm, ior, mg.atten_col_dist.rgb, mg.atten_col_dist.w, thin, 0.0, max_steps);
+            trans_rgb = refr_c * mg.base_color_metallic.rgb * trans * (1.0 - metallic) * (1.0 - F_d_v) * coat_att;
+        }
+        out_radiance[idx] = vec4(dd + ds + trans_rgb, 1.0);
+        out_diffuse[idx] = vec4(dd, 1.0);
+        out_specular[idx] = vec4(ds, 1.0);
+        out_transmission[idx] = vec4(trans_rgb, 1.0);
+        out_motion_miss[idx] = vec4(mv, 1.0, float(lobe_id));
+        return;
+    }
+
+    /* Legacy M13 inline material path */
     float ndl = max(0.0, dot(nrm, P.sun_dir_fov.xyz));
-    float vis = (ndl > 0.001 && trace_shadow_hw(pos + nrm * 0.015, P.sun_dir_fov.xyz, 0.005, 250.0)) ? 0.0 : 1.0;
+    float st; uint stri;
+    float vis = (ndl > 0.001 && trace_hw(pos + nrm * 0.015, P.sun_dir_fov.xyz, 0.005, 250.0, st, stri)) ? 0.0 : 1.0;
     vec3 direct = m.emissive_meta.rgb + m.albedo_rough.rgb * (P.sun_color_aspect.rgb * ndl * vis + P.sky_horizon.rgb * 0.14);
-
-    /* Specular hardware reflection ray via inline ray_query */
     vec3 refl_d = reflect(rd, nrm);
-    float rt;
-    uint rtri;
+    float rt; uint rtri;
     vec3 refl_rad = eval_sky(refl_d);
     if (trace_hw(pos + nrm * 0.015, refl_d, 0.005, 180.0, rt, rtri)) {
         TriMeta rm = meta[rtri];
-        vec3 rn = normalize(rm.normal_prim.xyz);
+        vec3 rn = smooth_hit_normal(rm, pos + nrm * 0.015 + refl_d * rt);
         float rndl = max(0.0, dot(rn, P.sun_dir_fov.xyz));
         refl_rad = rm.emissive_meta.rgb + rm.albedo_rough.rgb * (P.sun_color_aspect.rgb * rndl + P.sky_horizon.rgb * 0.22);
     }
-
     float fres = clamp(mix(0.04, 0.92, m.emissive_meta.w) + (1.0 - max(0.0, dot(nrm, -rd))) * 0.35 * (1.0 - m.albedo_rough.w), 0.0, 0.95);
     vec3 rad = mix(direct, direct * (1.0 - fres) + refl_rad * fres, clamp(1.0 - m.albedo_rough.w * 0.75, 0.05, 1.0));
-
-    vec4 prev_clip = P.prev_vp * vec4(pos, 1.0);
-    vec2 mv = vec2(0.0);
-    if (abs(prev_clip.w) > 1e-5) {
-        vec2 prev_ndc = prev_clip.xy / prev_clip.w;
-        mv = vec2(u, v) - prev_ndc;
-    }
-
     out_radiance[idx] = vec4(rad, 1.0);
-    out_normal_rough[idx] = vec4(nrm, m.albedo_rough.w);
-    out_albedo_depth[idx] = vec4(m.albedo_rough.rgb, t);
-    out_motion_miss[idx] = vec4(mv, 1.0, 0.0);
+    out_diffuse[idx] = vec4(rad, 1.0);
+    out_specular[idx] = out_transmission[idx] = vec4(0.0, 0.0, 0.0, 1.0);
+    out_diff_albedo[idx] = vec4(clamp(m.albedo_rough.rgb, 0.03, 1.0), 1.0);
+    out_spec_albedo[idx] = vec4(1.0);
+    out_motion_miss[idx] = vec4(mv, 1.0, (m.albedo_rough.w < 0.25) ? 2.0 : 1.0);
 }

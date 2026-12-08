@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE M4 Tile-Friendly 3D PBR Renderer (sage_render3d).
  *
@@ -19,6 +20,7 @@
 #include "sage_asset.h"
 #include "sage_ecs.h"
 #include "sage_gpu.h"
+#include "sage_material.h"
 #include "sage_phys.h"
 #include "sage_sky.h"
 
@@ -28,11 +30,11 @@ extern "C" {
 
 #define SAGE_R3D_INVALID_MESH ((uint32_t)0u)
 #define SAGE_R3D_INVALID_TEXTURE ((uint32_t)0u)
-#define SAGE_R3D_MAX_MESHES 256u
-#define SAGE_R3D_MAX_TEXTURES 768u
+#define SAGE_R3D_MAX_MESHES 1024u
+#define SAGE_R3D_MAX_TEXTURES 2048u
 #define SAGE_R3D_MAX_POINT_LIGHTS 16u
 #define SAGE_R3D_MAX_INSTANCES_PER_BATCH 128u
-#define SAGE_R3D_MAX_DEBUG_LINES 4096u
+#define SAGE_R3D_MAX_DEBUG_LINES 16384u
 
 typedef uint32_t SageMesh3D;
 typedef uint32_t SageTexture3D;
@@ -130,15 +132,23 @@ typedef struct SagePostConfig3D {
     float vignette;        /* Default 0.18 */
 } SagePostConfig3D;
 
+/* M17 Two-Tier Subsurface Scattering mode (runtime switchable). */
+typedef enum SageSssTier {
+    SAGE_SSS_TIER_AUTO              = 0, /* Auto: Mobile On-Tile on Mali/PowerVR/Adreno, Separable SSSS on desktop/Apple */
+    SAGE_SSS_TIER_MOBILE_ONTILE     = 1, /* Zero extra full-res writeback: Pre-integrated Burley LUT + backlit translucency */
+    SAGE_SSS_TIER_DESKTOP_SEPARABLE = 2  /* Jimenez (2015) 2-pass separable Burley SSSS + additive crisp specular pass */
+} SageSssTier;
+
 typedef struct SageRender3DConfig {
     int32_t width;
     int32_t height;
     int32_t shadow_map_size; /* 0 selects 1024; Mali-friendly 512..2048 */
-    int32_t use_swapchain;   /* 1 = present to swapchain; 0 = offscreen RGBA8 */
+    int32_t use_swapchain;   /* 1 = present to swapchain; 0 = offscreen RGBA8 (sampled + readback) */
     int32_t enable_shadows;
     int32_t enable_hdr_post;
     int32_t enable_ssao;          /* 1 = store HDR depth + run screen-space GTAO in post pass */
     int32_t enable_depth_prepass; /* -1 = auto (0 on TBDR HSR/FPK GPUs, 1 on IMR), 0 = off, 1 = on */
+    int32_t disable_mip_bias_downgrade; /* 1 = keep mip_bias=0 during desktop material authoring */
 } SageRender3DConfig;
 
 typedef struct SageRender3DStats {
@@ -154,6 +164,7 @@ typedef struct SageRender3DStats {
     uint64_t vram_budget_bytes;
     uint64_t asset_physical_bytes;
     double gpu_time_ms;
+    int32_t vram_warning_exceeded; /* 1 when non-fatal GPU warning_budget_bytes is exceeded */
 } SageRender3DStats;
 
 /* Optional shader bundle loaded from SAGEPAK2 via SageAssetManager. */
@@ -174,6 +185,14 @@ typedef struct SageRender3DShaders {
     /* Optional Early-Z depth-only pre-pass VS and alpha-cutout PBR FS (zero = automatic fallback). */
     SageShaderAssetView depth_vs;
     SageShaderAssetView pbr_cutout_fs;
+    /* Optional M16 BTDF transmission FS & half-res Kawase blur shaders (zero = fallback to translucent). */
+    SageShaderAssetView pbr_trans_fs;
+    SageShaderAssetView blur_vs;
+    SageShaderAssetView blur_fs;
+    /* Optional M17 Desktop Separable SSSS shaders (zero = automatic fallback to Mobile On-Tile SSS). */
+    SageShaderAssetView pbr_sss_diff_fs;
+    SageShaderAssetView pbr_sss_spec_fs;
+    SageShaderAssetView ssss_fs;
 } SageRender3DShaders;
 
 /* =========================================================================
@@ -184,6 +203,9 @@ typedef struct SageRender3D SageRender3D;
 SageRender3DConfig sage_r3d_config_default(void);
 SageCamera3D sage_r3d_camera_default(void);
 SageMaterial3D sage_r3d_material_default(void);
+/* Converts between unified M14 SageMaterialDesc and legacy M4 SageMaterial3D. */
+SageMaterial3D sage_r3d_material_from_desc(const SageMaterialDesc* desc);
+SageMaterialDesc sage_r3d_material_to_desc(const SageMaterial3D* mat, const char* name);
 SageSunLight3D sage_r3d_sun_default(void);
 SagePostConfig3D sage_r3d_post_default(void);
 
@@ -256,6 +278,26 @@ SageResult sage_r3d_set_env_map_rgba16f(SageRender3D* r3d,
                                         uint32_t height,
                                         float intensity);
 
+/* M16: Uploads a pre-convolved SAGEIBL1 asset (diffuse irradiance + GGX prefiltered specular mips). */
+SageResult sage_r3d_set_ibl(SageRender3D* r3d,
+                            const SageIblAssetView* ibl_view,
+                            float intensity);
+
+/* M16: Uploads the precomputed 32x32 RGBA16F GGX DFG + Kulla-Conty + Charlie sheen LUT (luts/bsdf_ggx_sheen). */
+SageResult sage_r3d_set_bsdf_lut(SageRender3D* r3d,
+                                 const SageTextureAssetView* lut_view);
+
+/* M17: Uploads the 32x32 RGBA16F Pre-Integrated Burley Curvature SSS LUT (luts/bssrdf_preintegrated). */
+SageResult sage_r3d_set_sss_lut(SageRender3D* r3d,
+                                const SageTextureAssetView* lut_view);
+
+/* M17: Selects or queries the active Subsurface Scattering tier (AUTO / MOBILE_ONTILE / DESKTOP_SEPARABLE). */
+void sage_r3d_set_sss_tier(SageRender3D* r3d, SageSssTier tier);
+SageSssTier sage_r3d_get_sss_tier(const SageRender3D* r3d);
+
+/* M16: Binds a SageMaterialLib for sage_r3d_submit_mesh_mat() GPU table syncing. */
+void sage_r3d_set_material_lib(SageRender3D* r3d, const SageMaterialLib* lib);
+
 SageResult sage_r3d_add_point_light(SageRender3D* r3d, const SagePointLight3D* light);
 
 /* Submits a single mesh instance (frustum-culled and batched by mesh). */
@@ -264,6 +306,13 @@ SageResult sage_r3d_submit_mesh(SageRender3D* r3d,
                                 const SageTransform* transform,
                                 const SageMaterial3D* material,
                                 int32_t cast_shadow);
+
+/* M16: Submits a mesh instance using a unified M14/M15 SageMaterialHandle from the bound SageMaterialLib. */
+SageResult sage_r3d_submit_mesh_mat(SageRender3D* r3d,
+                                    SageMesh3D mesh,
+                                    const SageTransform* transform,
+                                    SageMaterialHandle mat_handle,
+                                    int32_t cast_shadow);
 
 /* Immediate-mode 3D debug draw (rendered with depth test inside the PBR pass). */
 void sage_r3d_debug_line(SageRender3D* r3d,
@@ -293,9 +342,32 @@ void sage_r3d_debug_physics_world(SageRender3D* r3d,
 /*
  * Executes Shadow Pass -> Tile-Friendly HDR PBR + Debug Pass -> Single-Pass
  * Combined Post-Processing Pass. If `use_swapchain == 0`, renders to an
- * internal RGBA8 target retrievable via sage_r3d_readback_rgba8().
+ * internal RGBA8 target retrievable via sage_r3d_output_texture() (zero-copy
+ * GPU sampling) or sage_r3d_readback_rgba8().
  */
 SageResult sage_r3d_render(SageRender3D* r3d);
+
+/*
+ * Records all Shadow/Sky/PBR/Post passes into an already-open
+ * sage_gpu_frame_begin() .. sage_gpu_frame_end() block. Enables rendering
+ * multiple independent SageRender3D viewports + thumbnails + host UI in a
+ * single GPU submit on one shared SageGpuDevice.
+ */
+SageResult sage_r3d_render_in_frame(SageRender3D* r3d);
+
+/* Zero-copy offscreen output texture & linear sampler handles (valid when use_swapchain == 0). */
+SageGpuTexture sage_r3d_output_texture(const SageRender3D* r3d);
+SageGpuTexture sage_r3d_hdr_texture(const SageRender3D* r3d);
+SageGpuSampler sage_r3d_output_sampler(const SageRender3D* r3d);
+
+/* Optional caller-supplied offscreen RGBA8 output target override (0 reverts to internal target). */
+void sage_r3d_set_output_target(SageRender3D* r3d,
+                                SageGpuTexture color_tex,
+                                int32_t width,
+                                int32_t height);
+
+/* Optional explicit swapchain target override when use_swapchain == 1 (0 = primary swapchain). */
+void sage_r3d_set_swapchain(SageRender3D* r3d, SageGpuSwapchain swapchain);
 
 /*
  * Optional overlay hook invoked inside the final swapchain/output pass after

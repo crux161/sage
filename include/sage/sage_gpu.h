@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * Portable C99 GPU RHI for SAGE (Milestone 2).
  *
@@ -24,11 +25,19 @@ extern "C" {
 
 #define SAGE_GPU_INVALID_HANDLE ((uint64_t)0u)
 #define SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES ((uint64_t)(128u * 1024u * 1024u))
+#define SAGE_GPU_AUTHORING_DEFAULT_MEMORY_BUDGET_BYTES ((uint64_t)(2048ull * 1024ull * 1024ull))
+#define SAGE_GPU_MEMORY_BUDGET_UNLIMITED ((uint64_t)UINT64_MAX)
 #define SAGE_GPU_MAX_COLOR_ATTACHMENTS 4u
 #define SAGE_GPU_MAX_SUBPASSES 4u
 #define SAGE_GPU_MAX_PUSH_CONSTANT_BYTES 128u
-#define SAGE_GPU_MAX_BINDINGS 8u
+#define SAGE_GPU_MAX_BINDINGS 16u
 #define SAGE_GPU_MAX_VERTEX_ATTRIBUTES 8u
+
+typedef enum SageGpuBudgetProfile {
+    SAGE_BUDGET_KUMO_128M = 0, /* Strict 128 MiB deployment cap (KUMO / mobile default) */
+    SAGE_BUDGET_AUTHORING = 1, /* Desktop authoring profile (2 GiB default + expanded pools) */
+    SAGE_BUDGET_UNLIMITED = 2  /* Unbounded desktop authoring (no hard allocation cap) */
+} SageGpuBudgetProfile;
 
 typedef void (*SageGpuProcAddress)(void);
 
@@ -68,7 +77,8 @@ typedef enum SageGpuBufferUsage {
     SAGE_GPU_BUFFER_UNIFORM = 1u << 2,
     SAGE_GPU_BUFFER_STORAGE = 1u << 3,
     SAGE_GPU_BUFFER_TRANSFER_SRC = 1u << 4,
-    SAGE_GPU_BUFFER_TRANSFER_DST = 1u << 5
+    SAGE_GPU_BUFFER_TRANSFER_DST = 1u << 5,
+    SAGE_GPU_BUFFER_ACCEL_INPUT = 1u << 6
 } SageGpuBufferUsage;
 
 typedef enum SageGpuMemoryUsage {
@@ -147,6 +157,8 @@ typedef uint64_t SageGpuSampler;
 typedef uint64_t SageGpuShader;
 typedef uint64_t SageGpuRenderPass;
 typedef uint64_t SageGpuPipeline;
+typedef uint64_t SageGpuSwapchain;
+typedef uint64_t SageGpuAccelStruct;
 
 typedef struct SageGpuDevice SageGpuDevice;
 
@@ -208,10 +220,17 @@ typedef struct SageGpuDeviceConfig {
     int32_t surface_height;
     int32_t vsync; /* 1 = FIFO/VSync on, 0 = immediate/VSync off */
     int32_t enable_validation;
-    /* Hard memory budget in bytes; 0 selects SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES (128 MiB). */
+    /* Hard memory budget in bytes; 0 selects profile default (128 MiB for KUMO, 2 GiB for AUTHORING). */
     uint64_t memory_budget_bytes;
     SageJobPool* job_pool; /* Optional worker pool for Grade 1 Ink tile shading. */
     SageGpuHostHooks host;
+    /* S1 authoring budget & configurable pool ceilings (0 = profile default). */
+    SageGpuBudgetProfile budget_profile;
+    uint64_t warning_budget_bytes; /* Non-fatal telemetry warning threshold (e.g., 128 MiB target). */
+    uint32_t max_buffers;
+    uint32_t max_textures;
+    uint32_t max_shaders;
+    uint32_t max_pipelines;
 } SageGpuDeviceConfig;
 
 typedef struct SageGpuInfo {
@@ -229,7 +248,61 @@ typedef struct SageGpuInfo {
     int32_t has_fp16;
     int32_t has_ray_query; /* VK_KHR_ray_query / Metal 3 HW RTU readiness (M13) */
     double last_gpu_time_ms;
+    SageGpuBudgetProfile budget_profile;
+    uint64_t warning_budget_bytes;
+    int32_t warning_budget_exceeded; /* 1 when warning_budget_bytes > 0 && used > warning */
 } SageGpuInfo;
+
+/* Secondary/explicit swapchain descriptor for multi-window authoring hosts. */
+typedef struct SageGpuSwapchainDesc {
+    int32_t width;
+    int32_t height;
+    int32_t vsync;
+    SageGpuHostHooks host; /* Per-window surface/context callbacks. */
+} SageGpuSwapchainDesc;
+
+/*
+ * Opaque Vulkan 1.2+ interop handles (zero <vulkan/vulkan.h> dependency).
+ * Allows an external UI host (e.g., Dear ImGui imgui_impl_vulkan) to share
+ * SAGE's VkDevice, sample offscreen viewports with zero CPU readback, and
+ * composite UI inside SAGE's primary swapchain pass.
+ */
+typedef struct SageGpuVkInteropInfo {
+    void* instance;              /* VkInstance */
+    void* physical_device;       /* VkPhysicalDevice */
+    void* device;                /* VkDevice */
+    void* graphics_queue;        /* VkQueue */
+    uint32_t queue_family_index;
+    uint32_t api_version;        /* Packed Vulkan API version */
+    uint64_t descriptor_pool;    /* VkDescriptorPool */
+    uint64_t pipeline_cache;     /* VkPipelineCache */
+    void* active_command_buffer; /* VkCommandBuffer (non-NULL during active frame) */
+    uint64_t active_render_pass; /* VkRenderPass (non-NULL during active render pass) */
+    int32_t swapchain_vk_format; /* Primary swapchain VkFormat */
+    uint32_t swapchain_image_count;
+} SageGpuVkInteropInfo;
+
+typedef struct SageGpuVkTextureInteropInfo {
+    uint64_t image;         /* VkImage */
+    uint64_t image_view;    /* VkImageView */
+    int32_t vk_format;      /* VkFormat */
+    int32_t current_layout; /* VkImageLayout (5 = SHADER_READ_ONLY_OPTIMAL) */
+    uint32_t width;
+    uint32_t height;
+    uint32_t mip_levels;
+} SageGpuVkTextureInteropInfo;
+
+typedef struct SageGpuVkSamplerInteropInfo {
+    uint64_t sampler; /* VkSampler */
+} SageGpuVkSamplerInteropInfo;
+
+/* Native command-buffer callback executed inside the currently open render pass. */
+typedef void (*SageGpuNativePassHookFn)(SageGpuDevice* device,
+                                        void* native_command_buffer,
+                                        uint64_t native_render_pass,
+                                        int32_t width,
+                                        int32_t height,
+                                        void* user_data);
 
 typedef struct SageGpuBufferDesc {
     uint64_t size_bytes;
@@ -327,6 +400,7 @@ typedef struct SageGpuComputePipelineDesc {
     SageGpuShader compute_shader;
     uint32_t push_constant_size;
     uint32_t storage_buffer_count;
+    uint32_t accel_struct_count; /* 0 = SSBOs at 0..N-1; 1 = TLAS at binding 0, SSBOs at 1..N */
 } SageGpuComputePipelineDesc;
 
 typedef struct SageGpuClearValue {
@@ -346,6 +420,8 @@ typedef struct SageGpuRenderPassBegin {
     SageGpuClearValue depth_clear;
     int32_t width;
     int32_t height;
+    /* Optional explicit swapchain handle (0 = primary device swapchain). */
+    SageGpuSwapchain swapchain;
 } SageGpuRenderPassBegin;
 
 /* =========================================================================
@@ -357,11 +433,43 @@ void sage_gpu_device_destroy(SageGpuDevice* device);
 void sage_gpu_device_info(const SageGpuDevice* device, SageGpuInfo* out_info);
 SageResult sage_gpu_device_wait_idle(SageGpuDevice* device);
 
-/* Resizes the swapchain (or offscreen viewport dimensions) and updates V-Sync. */
+/* Resizes the primary swapchain (or offscreen viewport dimensions) and updates V-Sync. */
 SageResult sage_gpu_swapchain_resize(SageGpuDevice* device,
                                      int32_t width,
                                      int32_t height,
                                      int32_t vsync);
+
+/* Explicit multi-swapchain management for multi-window authoring hosts. */
+SageResult sage_gpu_swapchain_create(SageGpuDevice* device,
+                                     const SageGpuSwapchainDesc* desc,
+                                     SageGpuSwapchain* out_swapchain);
+SageResult sage_gpu_swapchain_resize_handle(SageGpuDevice* device,
+                                            SageGpuSwapchain swapchain,
+                                            int32_t width,
+                                            int32_t height,
+                                            int32_t vsync);
+void sage_gpu_swapchain_destroy(SageGpuDevice* device, SageGpuSwapchain swapchain);
+SageResult sage_gpu_swapchain_get_size(const SageGpuDevice* device,
+                                       SageGpuSwapchain swapchain,
+                                       int32_t* out_width,
+                                       int32_t* out_height);
+
+/* Opaque Vulkan interop queries (return SAGE_ERR_NOT_FOUND on non-Vulkan backends). */
+SageResult sage_gpu_vk_get_interop_info(const SageGpuDevice* device,
+                                        SageGpuVkInteropInfo* out_info);
+SageResult sage_gpu_vk_get_texture_interop(const SageGpuDevice* device,
+                                           SageGpuTexture texture,
+                                           SageGpuVkTextureInteropInfo* out_info);
+SageResult sage_gpu_vk_get_sampler_interop(const SageGpuDevice* device,
+                                           SageGpuSampler sampler,
+                                           SageGpuVkSamplerInteropInfo* out_info);
+/* Ensures an offscreen texture is in SHADER_READ_ONLY_OPTIMAL for external UI sampling. */
+SageResult sage_gpu_texture_transition_for_sampling(SageGpuDevice* device,
+                                                    SageGpuTexture texture);
+/* Invokes a native host draw hook inside the currently open render pass. */
+SageResult sage_gpu_cmd_invoke_native_pass_hook(SageGpuDevice* device,
+                                                SageGpuNativePassHookFn hook,
+                                                void* user_data);
 
 /* =========================================================================
  * Resource Creation / Destruction
@@ -389,6 +497,12 @@ SageResult sage_gpu_texture_upload(SageGpuDevice* device,
                                    SageGpuTexture texture,
                                    const void* data,
                                    size_t size_bytes);
+/* Uploads a single precomputed mip level (e.g. convolved GGX IBL radiance) without regenerating mips. */
+SageResult sage_gpu_texture_upload_mip(SageGpuDevice* device,
+                                       SageGpuTexture texture,
+                                       uint32_t mip_level,
+                                       const void* data,
+                                       size_t size_bytes);
 /*
  * Reads back a texture into a caller-owned top-down RGBA8 buffer.
  * Used for KUMO WSI-less View VMO / NativeExchange staging and headless
@@ -481,6 +595,20 @@ SageResult sage_gpu_cmd_dispatch(SageGpuDevice* device,
                                  uint32_t group_count_z);
 /* Explicit shader-write -> shader-read/write/host-read memory barrier. */
 SageResult sage_gpu_cmd_memory_barrier(SageGpuDevice* device);
+
+/* Hardware ray-tracing BLAS+TLAS build & binding (VK_KHR_acceleration_structure / ray_query). */
+SageResult sage_gpu_tlas_build_triangles(SageGpuDevice* device,
+                                         SageGpuBuffer vertex_buffer,
+                                         uint32_t vertex_count,
+                                         uint32_t vertex_stride_bytes,
+                                         SageGpuBuffer index_buffer,
+                                         uint32_t triangle_count,
+                                         SageGpuAccelStruct* out_tlas,
+                                         uint64_t* out_gpu_bytes);
+void sage_gpu_tlas_destroy(SageGpuDevice* device, SageGpuAccelStruct tlas);
+SageResult sage_gpu_cmd_bind_accel_struct(SageGpuDevice* device,
+                                          uint32_t binding,
+                                          SageGpuAccelStruct tlas);
 
 /* Submits commands; presents immediately if swapchain mode is active. */
 SageResult sage_gpu_frame_end(SageGpuDevice* device);

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE M3 / M3.5 Asset Manager, .sagepack v1 & v2 (SAGEPAK2) Archive Format,
  * Separated Mip-Streaming Texture Store (SAGETEX1), Seekable QOA Audio Banks
@@ -17,6 +18,7 @@
 #include "sage_ecs.h"
 #include "sage_gpu.h"
 #include "sage_jobs.h"
+#include "sage_material.h"
 #include "sage_phys.h"
 #include "sage_platform.h"
 
@@ -38,6 +40,9 @@ extern "C" {
 #define SAGE_AUD1_MAGIC "SAGEAUD1"
 #define SAGE_BIN1_MAGIC "SAGEBIN1"
 #define SAGE_MSH2_MAGIC "SAGEMSH2"
+#define SAGE_IBL1_MAGIC "SAGEIBL1"
+#define SAGE_IBL1_VERSION 1u
+#define SAGE_IBL1_MAX_MIPS 8u
 #define SAGE_SCENE_MAGIC "SAGESCN1"
 #define SAGE_SCENE_VERSION 1u
 
@@ -58,7 +63,9 @@ typedef enum SageAssetType {
     SAGE_ASSET_AUDIO_BANK = 7,
     SAGE_ASSET_SCHEMA = 8,
     SAGE_ASSET_TEXSTORE = 9,
-    SAGE_ASSET_COLLIDER = 10
+    SAGE_ASSET_COLLIDER = 10,
+    SAGE_ASSET_MATERIAL = 11,
+    SAGE_ASSET_IBL = 12
 } SageAssetType;
 
 const char* sage_asset_type_name(SageAssetType type);
@@ -256,6 +263,27 @@ typedef struct SageMeshAssetHeader {
     uint32_t reserved;
 } SageMeshAssetHeader;
 
+/* Optional SAGEMSH2 flags (bitmask in SageMesh2Header::flags; 0 = legacy v2 mesh). */
+#define SAGE_MSH2_FLAG_HAS_SUBMESHES    (1u << 0)
+#define SAGE_MSH2_FLAG_HAS_TRI_MAT_IDS  (1u << 1)
+#define SAGE_MSH2_FLAG_HAS_MATERIAL_REF (1u << 2)
+
+typedef struct SageMesh2Submesh {
+    uint32_t first_index; /* Starting index inside LOD0 index buffer */
+    uint32_t index_count; /* Multiple of 3 */
+    uint32_t material_id; /* Index into companion SAGEMTL1 material array */
+    uint32_t reserved;
+} SageMesh2Submesh;
+
+/* Follows SageMesh2Header in the virtual payload when SAGE_MSH2_FLAG_HAS_SUBMESHES is set. */
+typedef struct SageMesh2MaterialExt {
+    uint32_t submesh_count;      /* Count of SageMesh2Submesh records immediately following */
+    uint32_t tri_mat_id_offset;  /* Physical page offset of uint16_t[tri_mat_id_count] */
+    uint32_t tri_mat_id_count;   /* Number of LOD0 triangles (0 if HAS_TRI_MAT_IDS not set) */
+    uint32_t material_count;     /* Number of unique materials referenced */
+    char material_asset_path[SAGE_ASSET_PATH_CAPACITY]; /* Optional companion SAGEMTL1 vpath */
+} SageMesh2MaterialExt;
+
 /* v2 mesh header (SAGEMSH2): multi-LOD + meshlet counts + meshopt physical buffers. */
 typedef struct SageMesh2Lod {
     uint32_t vertex_count;
@@ -281,6 +309,33 @@ typedef struct SageMesh2Header {
     uint32_t reserved;
     SageMesh2Lod lods[SAGE_ASSET_MAX_MESH_LODS];
 } SageMesh2Header;
+
+/* Pre-convolved Image-Based Lighting payload (SAGEIBL1):
+ *   - Virtual page: header + RGBA16F cosine-convolved diffuse irradiance (e.g. 64x32)
+ *   - Physical page: RGBA16F GGX prefiltered specular radiance mip chain (e.g. 128x64, 5 mips) */
+typedef struct SageIblMipDesc {
+    uint32_t width;
+    uint32_t height;
+    uint32_t data_offset; /* Byte offset into physical payload */
+    uint32_t data_size;   /* width * height * 8 bytes (RGBA16F) */
+    float roughness;      /* Perceptual roughness [0, 1] baked into this mip */
+    uint32_t reserved;
+} SageIblMipDesc;
+
+typedef struct SageIblHeader {
+    char magic[8];           /* "SAGEIBL1" */
+    uint32_t version;        /* SAGE_IBL1_VERSION (1) */
+    uint32_t flags;
+    uint32_t irr_width;
+    uint32_t irr_height;
+    uint32_t irr_offset;     /* Offset into virtual payload (RGBA16F) */
+    uint32_t irr_size;
+    uint32_t rad_width;
+    uint32_t rad_height;
+    uint32_t rad_mip_count;  /* 1..SAGE_IBL1_MAX_MIPS */
+    uint32_t reserved;
+    SageIblMipDesc rad_mips[SAGE_IBL1_MAX_MIPS];
+} SageIblHeader;
 
 /* v1 single-stream audio header */
 typedef struct SageAudioAssetHeader {
@@ -394,7 +449,35 @@ typedef struct SageMeshAssetView {
     float metallic;
     float roughness;
     SageMesh2Lod lods[SAGE_ASSET_MAX_MESH_LODS];
+    /* Optional M15 per-submesh & per-triangle material stream (zero when absent). */
+    uint32_t flags;
+    uint32_t submesh_count;
+    const SageMesh2Submesh* submeshes;
+    uint32_t tri_material_id_count;
+    const uint16_t* tri_material_ids;
+    uint32_t material_count;
+    char material_asset_path[SAGE_ASSET_PATH_CAPACITY];
 } SageMeshAssetView;
+
+typedef struct SageMaterialAssetView {
+    uint32_t material_count;
+    const SageMaterialDesc* materials; /* Borrowed SAGEMTL1 descriptors */
+    const uint8_t* blob_bytes;         /* Raw SAGEMTL1 binary blob */
+    size_t blob_size;
+} SageMaterialAssetView;
+
+typedef struct SageIblAssetView {
+    uint32_t irr_width;
+    uint32_t irr_height;
+    const uint16_t* irr_rgba16f; /* Borrowed diffuse irradiance RGBA16F pixels (virtual) */
+    size_t irr_bytes;
+    uint32_t rad_width;
+    uint32_t rad_height;
+    uint32_t rad_mip_count;
+    SageIblMipDesc rad_mips[SAGE_IBL1_MAX_MIPS];
+    const uint8_t* physical_base; /* Borrowed physical radiance mip buffer */
+    size_t physical_size;
+} SageIblAssetView;
 
 typedef struct SageColliderAssetView {
     uint32_t kind;            /* SagePhysBlobKind (Jolt mesh BVH or convex hull) */
@@ -514,11 +597,59 @@ SageResult sage_asset_mount_patch(SageAssetManager* manager,
                                   const SageVfs* vfs,
                                   const char* patch_pack_path);
 
+/* Unmounts the most recently mounted pack matching `pack_path`. */
+SageResult sage_asset_unmount_pack(SageAssetManager* manager,
+                                   const char* pack_path);
+
+/* Read-only mounted pack & cold-trailer enumeration (S2 asset browser API). */
+typedef struct SageAssetPackInfo {
+    char pack_path[128];
+    uint32_t version;     /* 1 = SAGEPAK1, 2 = SAGEPAK2 */
+    uint32_t entry_count;
+    uint32_t chunk_count;
+    uint32_t flags;       /* SAGE_PACK2_FLAG_* */
+    uint64_t archive_id;
+    uint64_t total_size;
+    int32_t has_trailer;  /* 1 if cold debug string trailer is present */
+    int32_t is_subpack;   /* 1 if zero-copy nested subpack slice */
+} SageAssetPackInfo;
+
+typedef struct SageAssetPackEntryInfo {
+    char path[SAGE_ASSET_PATH_CAPACITY]; /* Unhashed path from cold trailer (or "" if stripped) */
+    uint64_t path_hash;                  /* XXH64 (v2) or FNV1a-64 (v1) */
+    uint64_t content_xxh64;              /* Content XXH64 (v2) or CRC32 (v1) */
+    uint64_t asset_guid_lo;              /* Deterministic 128-bit persistent asset GUID */
+    uint64_t asset_guid_hi;
+    SageAssetType asset_type;
+    uint32_t flags;                      /* SAGE_PACK2_ENTRY_* */
+    uint32_t virt_size;
+    uint32_t phys_size;
+    uint32_t pack_index;
+} SageAssetPackEntryInfo;
+
+/* Return 0 to continue enumeration, non-zero to stop early. */
+typedef int (*SageAssetEnumCallback)(const SageAssetPackEntryInfo* info, void* user_data);
+
+uint32_t sage_asset_pack_count(const SageAssetManager* manager);
+SageResult sage_asset_pack_info(const SageAssetManager* manager,
+                                uint32_t pack_index,
+                                SageAssetPackInfo* out_info);
+/* Pass pack_index == UINT32_MAX to enumerate entries across all mounted packs. */
+uint32_t sage_asset_enumerate_entries(const SageAssetManager* manager,
+                                      uint32_t pack_index,
+                                      SageAssetEnumCallback callback,
+                                      void* user_data);
+SageResult sage_asset_entry_info(const SageAssetManager* manager,
+                                 const char* path,
+                                 SageAssetPackEntryInfo* out_info);
+
 void sage_asset_set_texture_mip_bias(SageAssetManager* manager, uint32_t mip_bias);
 uint32_t sage_asset_get_texture_mip_bias(const SageAssetManager* manager);
 
 void sage_asset_set_hot_reload_vfs(SageAssetManager* manager, const SageVfs* hot_vfs);
 uint32_t sage_asset_check_hot_reload(SageAssetManager* manager);
+/* Forces an immediate reload of one live asset handle from mounted packs / hot VFS. */
+SageResult sage_asset_reload(SageAssetManager* manager, SageAssetHandle handle);
 
 SageResult sage_asset_load(SageAssetManager* manager,
                            const char* path,
@@ -582,6 +713,17 @@ SageResult sage_asset_get_schema(const SageAssetManager* manager,
 SageResult sage_asset_get_collider(const SageAssetManager* manager,
                                    SageAssetHandle handle,
                                    SageColliderAssetView* out_view);
+SageResult sage_asset_get_material(const SageAssetManager* manager,
+                                   SageAssetHandle handle,
+                                   SageMaterialAssetView* out_view);
+/* Upserts all SAGEMTL1 descriptors from a loaded SAGE_ASSET_MATERIAL into `lib`. */
+SageResult sage_asset_load_materials_into_lib(const SageAssetManager* manager,
+                                              SageAssetHandle handle,
+                                              SageMaterialLib* lib,
+                                              uint32_t* out_loaded_count);
+SageResult sage_asset_get_ibl(const SageAssetManager* manager,
+                              SageAssetHandle handle,
+                              SageIblAssetView* out_view);
 
 SageResult sage_asset_fill_gpu_shader_desc(const SageShaderAssetView* view,
                                            SageGpuInkFragmentFn optional_ink_fn,

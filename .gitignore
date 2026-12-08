@@ -7,5 +7,8 @@
 .DS_Store
 **/.DS_Store
 SEED.pdf
+/resources/REF/
 /resources/benchmark/
 *.sagebistro
+docs/
+resources/SAGE Graphics & SAGE·Lab Authoring Proposal.pdf

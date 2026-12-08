@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /* Optional SDL3 playback device for sage_audio. */
 #ifndef SAGE_AUDIO_SDL3_H
 #define SAGE_AUDIO_SDL3_H

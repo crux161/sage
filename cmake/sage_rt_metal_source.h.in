@@ -1,0 +1,4 @@
+/* Generated from shaders/sage_rt_metal.metal. */
+static const char* kEmbeddedMetalRtSource = R"SAGE_MSL(
+@SAGE_RT_METAL_SOURCE@
+)SAGE_MSL";

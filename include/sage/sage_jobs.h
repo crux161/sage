@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * Portable C99 work-stealing / dynamic-chunk job pool for SAGE.
  * Uses POSIX pthreads when SAGE_ENABLE_PTHREADS is defined (macOS, Linux,

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE M13 Hardware Ray Tracing & RK3588 NPU Denoiser Plugins (sage_rt_hw.h).
  *
@@ -31,13 +32,15 @@ extern "C" {
  * Backend Registration (Plugs into sage_rt_register_backend / sage_denoise)
  * =========================================================================*/
 
-/* Registers Tier 2: Arm Immortalis-G720 / Desktop Vulkan VK_KHR_ray_query. */
+/* Registers Tier 2: Native Vulkan VK_KHR_acceleration_structure + VK_KHR_ray_query
+ * (activates on GPUs advertising has_ray_query with a shaders/rt_rayquery SPIR-V module). */
 SageResult sage_rt_vk_hw_register(void);
 
 /* Registers Tier 3: Native Apple Silicon Metal 3 HW RT (available on Apple hosts). */
 SageResult sage_rt_metal_register(void);
 
-/* Registers Tier 4: NVIDIA CUDA / OptiX interop & unbiased path-traced ground truth. */
+/* Registers Tier 4: NVIDIA CUDA device path tracer (when built with SAGE_HAVE_CUDA)
+ * with honest host CPU reference fallback (reporting CPU_REF / 0 GPU bytes) otherwise. */
 SageResult sage_rt_cuda_register(void);
 
 /* Registers RK3588 6 TOPS NPU 1-frame async DMA VMO INT8 denoiser offload. */
@@ -71,9 +74,10 @@ typedef struct SageRtHwTriVertex {
 } SageRtHwTriVertex;
 
 typedef struct SageRtHwTriMeta {
-    float normal[4];        /* xyz = geometric/smooth normal, w = primitive_index */
+    float normal[4];        /* xyz = geometric normal, w = 1-based material_index (0 = legacy inline) */
     float albedo_rough[4];  /* rgb = albedo, w = roughness */
     float emissive_meta[4]; /* rgb = emissive, w = metallic */
+    float sphere_geo[4];    /* xyz = sphere center, w = sphere radius (>0 => analytic smooth normal) */
 } SageRtHwTriMeta;
 
 typedef struct SageRtHwMeshBlob {
@@ -98,7 +102,7 @@ SageResult sage_rt_hw_tessellate_scene(const SageRtScene* scene,
 void sage_rt_hw_mesh_blob_free(SageRtHwMeshBlob* blob);
 
 /* =========================================================================
- * CUDA / OptiX Unbiased Ground-Truth Configuration
+ * CUDA integration host-reference sample configuration (1..4096)
  * =========================================================================*/
 void sage_rt_cuda_set_spp(uint32_t samples_per_pixel);
 uint32_t sage_rt_cuda_get_spp(void);

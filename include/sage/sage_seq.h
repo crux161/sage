@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE M11 Timeline Sequencer & Deterministic SAGEBIN1 Checkpoints (sage_seq).
  *
