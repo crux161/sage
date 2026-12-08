@@ -125,6 +125,11 @@ SageResult sage_pack_add_collider_mesh(SagePackContext* ctx,
 SageResult sage_pack_add_collider_hull(SagePackContext* ctx,
                                        const char* vpath,
                                        const char* source_path);
+/* M19 Tier B: Offline volumetric convex decomposition -> SAGEPHY1 v2 compound hulls. */
+SageResult sage_pack_add_collider_dynamic(SagePackContext* ctx,
+                                          const char* vpath,
+                                          const char* source_path,
+                                          uint32_t max_hulls);
 SageResult sage_pack_add_audio_bank(SagePackContext* ctx,
                                     const char* vpath,
                                     const SagePackAudioItem* items,

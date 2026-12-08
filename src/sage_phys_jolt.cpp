@@ -1,4 +1,5 @@
 #include "sage/sage_phys.h"
+#include "sage_phys_mesh.h"
 
 #include <Jolt/Jolt.h>
 
@@ -8,6 +9,7 @@
 #include <Jolt/Core/StreamIn.h>
 #include <Jolt/Core/StreamOut.h>
 #include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Core/UnorderedSet.h>
 #include <Jolt/Physics/Body/BodyCreationSettings.h>
 #include <Jolt/Physics/Body/BodyFilter.h>
 #include <Jolt/Physics/Body/BodyInterface.h>
@@ -15,16 +17,21 @@
 #include <Jolt/Physics/Collision/CastResult.h>
 #include <Jolt/Physics/Collision/CollideShape.h>
 #include <Jolt/Physics/Collision/CollisionCollectorImpl.h>
+#include <Jolt/Physics/Collision/CollidePointResult.h>
+#include <Jolt/Physics/Collision/CollisionDispatch.h>
 #include <Jolt/Physics/Collision/ContactListener.h>
 #include <Jolt/Physics/Collision/EstimateCollisionResponse.h>
+#include <Jolt/Physics/Collision/PhysicsMaterial.h>
 #include <Jolt/Physics/Collision/RayCast.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/CapsuleShape.h>
 #include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
 #include <Jolt/Physics/Collision/Shape/HeightFieldShape.h>
 #include <Jolt/Physics/Collision/Shape/MeshShape.h>
+#include <Jolt/Physics/Collision/Shape/OffsetCenterOfMassShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
 #include <Jolt/Physics/Collision/Shape/StaticCompoundShape.h>
+#include <Jolt/Physics/Collision/Shape/TriangleShape.h>
 #include <Jolt/Physics/Collision/ShapeCast.h>
 #include <Jolt/Physics/Constraints/HingeConstraint.h>
 #include <Jolt/Physics/Constraints/SixDOFConstraint.h>
@@ -45,9 +52,9 @@ namespace {
 
 constexpr JPH::uint kMaxBodies = 8192u;
 constexpr JPH::uint kNumBodyMutexes = 0u;
-constexpr JPH::uint kMaxBodyPairs = 8192u;
-constexpr JPH::uint kMaxContactConstraints = 4096u;
-constexpr size_t kTempAllocatorBytes = 2u * 1024u * 1024u;
+constexpr JPH::uint kMaxBodyPairs = 32768u;
+constexpr JPH::uint kMaxContactConstraints = 16384u;
+constexpr size_t kTempAllocatorBytes = 8u * 1024u * 1024u;
 constexpr float kMinVelocityForRestitution = 0.2f;
 
 std::mutex g_jolt_runtime_mutex;
@@ -68,6 +75,33 @@ bool jolt_assert_failed(const char* expression,
 }
 #endif
 
+static void m19_register_jolt_custom_shapes();
+
+static constexpr const char* kSageTriMatDebugName = "SAGE_TRI_MAT";
+
+class SagePhysicsMaterial final : public JPH::PhysicsMaterial {
+public:
+    SagePhysTriangleMaterial props;
+    explicit SagePhysicsMaterial(const SagePhysTriangleMaterial& p) : props(p) {}
+    const char* GetDebugName() const override { return kSageTriMatDebugName; }
+    JPH::Color GetDebugColor() const override { return JPH::Color::sCyan; }
+};
+
+static inline const SagePhysicsMaterial* as_sage_tri_material(const JPH::PhysicsMaterial* mat) {
+    if (!mat) return nullptr;
+    const char* name = mat->GetDebugName();
+    if (name && name[0] == 'S' && std::strcmp(name, kSageTriMatDebugName) == 0) {
+        return static_cast<const SagePhysicsMaterial*>(mat);
+    }
+    return nullptr;
+}
+
+static inline float effective_tri_friction(const SagePhysTriangleMaterial& m) {
+    float wet = m.wetness < 0.0f ? 0.0f : (m.wetness > 1.0f ? 1.0f : m.wetness);
+    float f = m.friction * (1.0f - 0.55f * wet);
+    return f < 0.01f ? 0.01f : f;
+}
+
 bool jolt_runtime_acquire() {
     std::lock_guard<std::mutex> lock(g_jolt_runtime_mutex);
     if (g_jolt_runtime_refs == 0u) {
@@ -80,6 +114,7 @@ bool jolt_runtime_acquire() {
         if (!factory) return false;
         JPH::Factory::sInstance = factory;
         JPH::RegisterTypes();
+        m19_register_jolt_custom_shapes();
     }
     g_jolt_runtime_refs++;
     return true;
@@ -401,10 +436,27 @@ bool push_contact_locked(SagePhysicsWorld* physics, const SageContactEvent& even
     return true;
 }
 
+static void apply_per_triangle_materials(const JPH::Body& inBody1,
+                                         const JPH::Body& inBody2,
+                                         const JPH::ContactManifold& inManifold,
+                                         JPH::ContactSettings& ioSettings) {
+    const SagePhysicsMaterial* m1 = as_sage_tri_material(inBody1.GetShape()->GetMaterial(inManifold.mSubShapeID1));
+    const SagePhysicsMaterial* m2 = as_sage_tri_material(inBody2.GetShape()->GetMaterial(inManifold.mSubShapeID2));
+    if (m1 || m2) {
+        float f1 = m1 ? effective_tri_friction(m1->props) : inBody1.GetFriction();
+        float f2 = m2 ? effective_tri_friction(m2->props) : inBody2.GetFriction();
+        float r1 = m1 ? m1->props.restitution : inBody1.GetRestitution();
+        float r2 = m2 ? m2->props.restitution : inBody2.GetRestitution();
+        ioSettings.mCombinedFriction = std::sqrt(std::fmax(0.0f, f1 * f2));
+        ioSettings.mCombinedRestitution = std::fmax(r1, r2);
+    }
+}
+
 void SageContactListener::OnContactAdded(const JPH::Body& inBody1,
                                          const JPH::Body& inBody2,
                                          const JPH::ContactManifold& inManifold,
                                          JPH::ContactSettings& ioSettings) {
+    apply_per_triangle_materials(inBody1, inBody2, inManifold, ioSettings);
     record_manifold(inBody1, inBody2, inManifold, ioSettings);
 }
 
@@ -412,6 +464,7 @@ void SageContactListener::OnContactPersisted(const JPH::Body& inBody1,
                                              const JPH::Body& inBody2,
                                              const JPH::ContactManifold& inManifold,
                                              JPH::ContactSettings& ioSettings) {
+    apply_per_triangle_materials(inBody1, inBody2, inManifold, ioSettings);
     record_manifold(inBody1, inBody2, inManifold, ioSettings);
 }
 
@@ -467,8 +520,10 @@ void SageContactListener::record_manifold(const JPH::Body& inBody1,
                 ? std::fabs(estimation.mContactImpulse[i])
                 : 0.0f;
         event.separation_m = -inManifold.mPenetrationDepth;
-        event.material_tag_a = record_a->material_tag;
-        event.material_tag_b = record_b->material_tag;
+        const SagePhysicsMaterial* m1 = as_sage_tri_material(inBody1.GetShape()->GetMaterial(inManifold.mSubShapeID1));
+        const SagePhysicsMaterial* m2 = as_sage_tri_material(inBody2.GetShape()->GetMaterial(inManifold.mSubShapeID2));
+        event.material_tag_a = m1 ? m1->props.audio_material_tag : record_a->material_tag;
+        event.material_tag_b = m2 ? m2->props.audio_material_tag : record_b->material_tag;
 
         if (!push_contact_locked(m_owner, event)) {
             m_owner->contact_oom = true;
@@ -1359,38 +1414,11 @@ extern "C" SageResult sage_phys_body_add_baked(SagePhysicsWorld* physics,
         return SAGE_ERR_ARGUMENT;
     }
 
-    SagePhysBlobHeader hdr;
-    std::memcpy(&hdr, blob, sizeof(hdr));
-    if (std::memcmp(hdr.magic, SAGE_PHYS_BLOB_MAGIC, 8u) != 0 ||
-        hdr.version != SAGE_PHYS_BLOB_VERSION ||
-        hdr.payload_bytes == 0u ||
-        sizeof(SagePhysBlobHeader) + (size_t)hdr.payload_bytes != blob_size) {
-        return SAGE_ERR_ARGUMENT;
-    }
-    if (hdr.kind != SAGE_PHYS_BLOB_JOLT_MESH && hdr.kind != SAGE_PHYS_BLOB_JOLT_CONVEX_HULL) {
-        return SAGE_ERR_ARGUMENT;
-    }
-
-    const uint8_t* payload = static_cast<const uint8_t*>(blob) + sizeof(SagePhysBlobHeader);
-    if (sage_phys_crc32(payload, (size_t)hdr.payload_bytes) != hdr.payload_crc32) {
-        return SAGE_ERR_ARGUMENT;
-    }
-
-    SageMemStreamIn stream_in(payload, (size_t)hdr.payload_bytes);
-    JPH::Shape::IDToShapeMap shape_map;
-    JPH::Shape::IDToMaterialMap material_map;
-    JPH::Shape::ShapeResult sr = JPH::Shape::sRestoreWithChildren(stream_in, shape_map, material_map);
-    if (stream_in.IsFailed() || stream_in.IsEOF() || sr.HasError() || sr.Get() == nullptr) {
-        return SAGE_ERR_PHYSICS;
-    }
-
-    if (hdr.kind == SAGE_PHYS_BLOB_JOLT_MESH || sr.Get()->MustBeStatic()) {
-        SagePhysicsBody static_body = *body;
-        static_body.flags |= SAGE_PHYSICS_BODY_STATIC;
-        static_body.mass_kg = 0.0f;
-        return add_body_with_shape(physics, entity, &static_body, transform, sr.Get());
-    }
-    return add_body_with_shape(physics, entity, body, transform, sr.Get());
+    SagePhysMeshArchetype* arch = sage_phys_archetype_create_baked(blob, blob_size);
+    if (!arch) return SAGE_ERR_ARGUMENT;
+    SageResult r = sage_phys_body_add_archetype(physics, entity, arch);
+    sage_phys_archetype_destroy(arch);
+    return r;
 }
 
 extern "C" SageResult sage_phys_body_remove(SagePhysicsWorld* physics, SageEntity entity) {
@@ -1809,7 +1837,8 @@ extern "C" SageResult sage_phys_raycast_filtered(const SagePhysicsWorld* physics
     out_hit->normal[1] = normal.GetY();
     out_hit->normal[2] = normal.GetZ();
     out_hit->fraction = hit.mFraction;
-    out_hit->material_tag = record->material_tag;
+    const SagePhysicsMaterial* tmat = as_sage_tri_material(body.GetShape()->GetMaterial(hit.mSubShapeID2));
+    out_hit->material_tag = tmat ? tmat->props.audio_material_tag : record->material_tag;
     return SAGE_OK;
 }
 
@@ -1960,3 +1989,5 @@ extern "C" int32_t sage_phys_overlap_aabb(const SagePhysicsWorld* physics,
 extern "C" SageResult sage_phys_last_error(const SagePhysicsWorld* physics) {
     return physics ? physics->last_error : SAGE_ERR_ARGUMENT;
 }
+
+#include "sage_phys_jolt_m19.inl"

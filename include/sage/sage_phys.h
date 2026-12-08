@@ -137,12 +137,15 @@ SageResult sage_phys_body_add_heightfield(SagePhysicsWorld* physics,
 /* =========================================================================
  * Pre-baked Binary Collider Blobs (SAGEPHY1 — zero-build runtime restore)
  * =========================================================================*/
-#define SAGE_PHYS_BLOB_MAGIC   "SAGEPHY1"
-#define SAGE_PHYS_BLOB_VERSION 1u
+#define SAGE_PHYS_BLOB_MAGIC      "SAGEPHY1"
+#define SAGE_PHYS_BLOB_VERSION    1u
+#define SAGE_PHYS_BLOB_VERSION_V2 2u
 
 typedef enum SagePhysBlobKind {
-    SAGE_PHYS_BLOB_JOLT_MESH        = 1u,
-    SAGE_PHYS_BLOB_JOLT_CONVEX_HULL = 2u
+    SAGE_PHYS_BLOB_JOLT_MESH           = 1u,
+    SAGE_PHYS_BLOB_JOLT_CONVEX_HULL    = 2u,
+    SAGE_PHYS_BLOB_JOLT_COMPOUND_HULLS = 3u, /* M19 Tier B: exact-source compound hulls + Mirtich inertia */
+    SAGE_PHYS_BLOB_SDF_MESH            = 4u  /* M19 Tier C1: shared SAGESDF1 + render vert/edge */
 } SagePhysBlobKind;
 
 typedef struct SagePhysBlobHeader {
@@ -171,11 +174,191 @@ SageResult sage_phys_bake_convex_hull(const float* points_xyz,
                                       size_t* out_size);
 void sage_phys_blob_free(void* blob);
 
-/* Zero-build runtime restore from a SAGEPHY1 blob (e.g. mmap/SAGEPAK2). */
+/* Zero-build runtime restore from a SAGEPHY1 (v1 or v2) blob (e.g. mmap/SAGEPAK2). */
 SageResult sage_phys_body_add_baked(SagePhysicsWorld* physics,
                                     SageEntity entity,
                                     const void* blob,
                                     size_t blob_size);
+
+/* =========================================================================
+ * M19 Unified Render-Mesh Collision (Exact Inertia, Per-Tri Materials,
+ * Tier B Compound Hulls, Tier C1 Shared SDF, Tier C2 Direct Linear Tri-BVH)
+ * =========================================================================*/
+typedef struct SagePhysMeshMassProperties {
+    float signed_volume_m3;
+    float mass_kg;
+    float center_of_mass_m[3];
+    float inertia_tensor_kg_m2[9];    /* 3x3 symmetric row-major about COM */
+    float principal_inertia[3];       /* Eigenvalues (Ix, Iy, Iz) */
+    float principal_axes_rot_xyzw[4]; /* Unit quaternion rotating principal -> local space */
+    int32_t is_watertight;            /* 1 = valid positive closed-mesh volume */
+    int32_t used_fallback_box;        /* 1 = fell back to AABB inertia */
+} SagePhysMeshMassProperties;
+
+typedef struct SagePhysTriangleMaterial {
+    float friction;              /* Coulomb friction coefficient */
+    float restitution;           /* Bounciness [0, 1] */
+    float wetness;               /* Weather wetness [0, 1] -> reduces effective friction */
+    uint32_t audio_material_tag; /* Emitted on SageContactEvent / SageRayHit */
+    uint32_t material_id;        /* Original SAGEMSH2 / SAGEMTL1 material slot */
+} SagePhysTriangleMaterial;
+
+typedef struct SagePhysDecompConfig {
+    uint32_t max_hulls;                 /* Default 16 (range 1..64) */
+    float max_concavity;                /* Default 0.025f */
+    uint32_t max_verts_per_hull;        /* Default 32 (range 8..64) */
+    uint32_t voxel_resolution;          /* Default 28 (range 12..64) */
+    int32_t shrink_wrap_to_render_mesh; /* Default 1 */
+    int32_t use_meshlet_seeding;        /* Default 1 */
+} SagePhysDecompConfig;
+
+typedef struct SagePhysConvexHullData {
+    float* vertices_xyz;    /* 3 * vertex_count floats */
+    uint32_t vertex_count;
+    uint32_t* indices;      /* 3 * triangle_count indices */
+    uint32_t triangle_count;
+    float volume_m3;
+    float aabb_min[3];
+    float aabb_max[3];
+} SagePhysConvexHullData;
+
+typedef struct SagePhysConvexDecompResult {
+    SagePhysConvexHullData* hulls;
+    uint32_t hull_count;
+    float total_hull_volume_m3;
+    float source_volume_m3;
+    float max_concavity_error_m;
+    double compute_time_ms;
+} SagePhysConvexDecompResult;
+
+typedef struct SagePhysMeshSdf {
+    uint32_t dim_x;
+    uint32_t dim_y;
+    uint32_t dim_z;
+    float aabb_min[3];
+    float aabb_max[3];
+    float voxel_size_m;
+    float* distances;     /* dim_x * dim_y * dim_z signed distances in meters */
+    size_t memory_bytes;
+} SagePhysMeshSdf;
+
+typedef enum SagePhysMeshCollisionPolicy {
+    SAGE_PHYS_COLLIDER_STATIC_EXACT    = 0,
+    SAGE_PHYS_COLLIDER_CONVEX_HULL     = 1,
+    SAGE_PHYS_COLLIDER_DYNAMIC_HULLS   = 2, /* Tier B: Exact-source compound hulls */
+    SAGE_PHYS_COLLIDER_DYNAMIC_SDF     = 3, /* Tier C1: Shared SAGESDF1 + render vert/edge */
+    SAGE_PHYS_COLLIDER_DYNAMIC_TRI_BVH = 4  /* Tier C2: Direct linear BVH tri-vs-tri */
+} SagePhysMeshCollisionPolicy;
+
+typedef struct SagePhysMeshColliderDesc {
+    SagePhysMeshCollisionPolicy policy;
+    float density_kg_m3;               /* Default 1000.0f */
+    SagePhysDecompConfig decomp;       /* Used by DYNAMIC_HULLS */
+    uint32_t sdf_resolution;           /* Default 28 (range 16..64), used by DYNAMIC_SDF */
+    uint32_t tri_material_id_count;    /* Optional per-triangle material indices */
+    const uint16_t* tri_material_ids;  /* Length == index_count / 3 */
+    const SagePhysTriangleMaterial* materials;
+    uint32_t material_count;
+} SagePhysMeshColliderDesc;
+
+typedef struct SagePhysMeshArchetype SagePhysMeshArchetype;
+
+typedef struct SagePhysWorldStats {
+    uint32_t total_bodies;
+    uint32_t dynamic_bodies;
+    uint32_t sleeping_bodies;
+    uint32_t active_bodies;
+    uint64_t estimated_shape_bytes;
+} SagePhysWorldStats;
+
+/* M19.1: Exact Mirtich (1996) divergence-theorem closed-mesh mass & inertia. */
+SageResult sage_phys_compute_mesh_mass_properties(const float* positions_xyz,
+                                                  uint32_t vertex_count,
+                                                  const uint32_t* indices,
+                                                  uint32_t index_count,
+                                                  float density_kg_m3,
+                                                  SagePhysMeshMassProperties* out_props);
+
+/* M19.1: Static triangle-mesh collider with per-triangle materials (friction/restitution/wetness/audio tag). */
+SageResult sage_phys_body_add_triangle_mesh_ex(SagePhysicsWorld* physics,
+                                               SageEntity entity,
+                                               const float* positions_xyz,
+                                               uint32_t vertex_count,
+                                               const uint32_t* indices,
+                                               uint32_t index_count,
+                                               const uint16_t* tri_material_ids,
+                                               const SagePhysTriangleMaterial* materials,
+                                               uint32_t material_count);
+
+/* M19.2: Clean-room volumetric hierarchical convex decomposition (Tier B). */
+SagePhysDecompConfig sage_phys_decomp_config_default(void);
+SageResult sage_phys_decompose_mesh(const float* positions_xyz,
+                                    uint32_t vertex_count,
+                                    const uint32_t* indices,
+                                    uint32_t index_count,
+                                    const SagePhysDecompConfig* config,
+                                    SagePhysConvexDecompResult* out_result);
+void sage_phys_decomp_free(SagePhysConvexDecompResult* result);
+
+/* M19.2: Bake exact-source dynamic compound hulls + Mirtich inertia into SAGEPHY1 v2 blob. */
+SageResult sage_phys_bake_compound_hulls(const float* positions_xyz,
+                                         uint32_t vertex_count,
+                                         const uint32_t* indices,
+                                         uint32_t index_count,
+                                         const SagePhysDecompConfig* config,
+                                         float density_kg_m3,
+                                         uint8_t** out_blob,
+                                         size_t* out_size);
+
+/* M19.3: Build local exact SAGESDF1 signed-distance grid from render mesh. */
+SageResult sage_phys_build_mesh_sdf(const float* positions_xyz,
+                                    uint32_t vertex_count,
+                                    const uint32_t* indices,
+                                    uint32_t index_count,
+                                    uint32_t resolution,
+                                    SagePhysMeshSdf* out_sdf);
+void sage_phys_mesh_sdf_free(SagePhysMeshSdf* sdf);
+float sage_phys_mesh_sdf_sample(const SagePhysMeshSdf* sdf,
+                                const float local_pos[3],
+                                float out_grad[3]);
+
+/* M19: Concave fit error (mm) of a single hull or compound hull set vs render mesh surface. */
+float sage_phys_measure_concave_fit_error_mm(const float* positions_xyz,
+                                             uint32_t vertex_count,
+                                             const uint32_t* indices,
+                                             uint32_t index_count,
+                                             const SagePhysConvexHullData* hulls,
+                                             uint32_t hull_count);
+
+/* M19: Unified single-source render-mesh collider archetype (shared across pile instances!). */
+SagePhysMeshColliderDesc sage_phys_mesh_collider_desc_default(SagePhysMeshCollisionPolicy policy);
+SagePhysMeshArchetype* sage_phys_archetype_create_render_mesh(const float* positions_xyz,
+                                                              uint32_t vertex_count,
+                                                              const uint32_t* indices,
+                                                              uint32_t index_count,
+                                                              const SagePhysMeshColliderDesc* desc);
+SagePhysMeshArchetype* sage_phys_archetype_create_baked(const void* blob, size_t blob_size);
+void sage_phys_archetype_destroy(SagePhysMeshArchetype* archetype);
+size_t sage_phys_archetype_memory_bytes(const SagePhysMeshArchetype* archetype);
+SageResult sage_phys_archetype_mass_properties(const SagePhysMeshArchetype* archetype,
+                                               SagePhysMeshMassProperties* out_props);
+
+/* Attaches a shared archetype OR one-off render mesh directly to an ECS entity. */
+SageResult sage_phys_body_add_archetype(SagePhysicsWorld* physics,
+                                        SageEntity entity,
+                                        const SagePhysMeshArchetype* archetype);
+SageResult sage_phys_body_add_render_mesh(SagePhysicsWorld* physics,
+                                          SageEntity entity,
+                                          const float* positions_xyz,
+                                          uint32_t vertex_count,
+                                          const uint32_t* indices,
+                                          uint32_t index_count,
+                                          const SagePhysMeshColliderDesc* desc);
+
+/* M19: Sleeping state, memory/body stats, and deterministic 64-bit pose hash for replay checks. */
+int32_t sage_phys_body_is_sleeping(const SagePhysicsWorld* physics, SageEntity entity);
+SageResult sage_phys_world_get_stats(const SagePhysicsWorld* physics, SagePhysWorldStats* out_stats);
+uint64_t sage_phys_world_pose_hash64(const SagePhysicsWorld* physics);
 
 SageResult sage_phys_body_remove(SagePhysicsWorld* physics, SageEntity entity);
 

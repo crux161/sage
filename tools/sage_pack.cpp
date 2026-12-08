@@ -129,6 +129,19 @@ int main(int argc, char** argv) {
             const char* vp = argv[++i];
             const char* src = argv[++i];
             ok = (sage_pack_add_collider_hull(ctx, vp, src) == SAGE_OK);
+        } else if (std::strcmp(argv[i], "--collider-dynamic") == 0 && i + 2 < argc) {
+            const char* vp = argv[++i];
+            const char* src = argv[++i];
+            uint32_t max_hulls = 16u;
+            if (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) {
+                char* endp = nullptr;
+                unsigned long val = std::strtoul(argv[i + 1], &endp, 10);
+                if (endp && *endp == '\0' && val > 0ul) {
+                    max_hulls = (uint32_t)val;
+                    ++i;
+                }
+            }
+            ok = (sage_pack_add_collider_dynamic(ctx, vp, src, max_hulls) == SAGE_OK);
         } else if (std::strcmp(argv[i], "--audio-bank") == 0 && i + 2 < argc) {
             const char* vp = argv[++i];
             std::vector<std::string> names, paths;
@@ -201,7 +214,7 @@ int main(int argc, char** argv) {
         if (output_path.empty()) {
             std::fprintf(stderr,
                 "Usage: sage_pack --output <out.sagepack> [--cache-dir <dir>] [--glslc <path>] [--jobs <N>] "
-                "[--shader|--s2l|--texture|--mesh|--collider-mesh|--collider-hull|--audio-bank|--schema|--material|--bsdf-lut|--ibl|--blob|--pong-scene|--subpack|--patch-base|--delta-patch|--budget]\n");
+                "[--shader|--s2l|--texture|--mesh|--collider-mesh|--collider-hull|--collider-dynamic|--audio-bank|--schema|--material|--bsdf-lut|--ibl|--blob|--pong-scene|--subpack|--patch-base|--delta-patch|--budget]\n");
         }
         return 1;
     }

@@ -251,7 +251,7 @@ if(SAGE_PHYSICS_BACKEND_UPPER STREQUAL "JOLT")
         target_compile_options(Jolt PUBLIC -include alloca.h)
     endif()
 
-    add_library(sage_phys STATIC src/sage_phys_jolt.cpp src/sage_character.c)
+    add_library(sage_phys STATIC src/sage_phys_jolt.cpp src/sage_phys_mesh.c src/sage_character.c)
     target_include_directories(sage_phys PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
     target_compile_features(sage_phys PRIVATE c_std_99 cxx_std_17)
     set_target_properties(sage_phys PROPERTIES C_EXTENSIONS OFF CXX_EXTENSIONS OFF)
@@ -269,7 +269,7 @@ elseif(SAGE_PHYSICS_BACKEND_UPPER STREQUAL "BULLET")
         sage_apply_cxx_portability(${bullet_target})
     endforeach()
 
-    add_library(sage_phys STATIC src/sage_phys_bullet.cpp src/sage_character.c)
+    add_library(sage_phys STATIC src/sage_phys_bullet.cpp src/sage_phys_mesh.c src/sage_character.c)
     target_include_directories(sage_phys
         PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/bullet3/src
@@ -687,6 +687,11 @@ if(NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/terrain_splat.png"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/pbr_showcase.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/suzanne.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/torus.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/hollow_bowl.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/chain_link.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/l_bracket.gltf"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/materials/demo_materials.mat.ini"
         COMMENT "Packing nested cell_0_0.sagepack (ASTC 4x4 terrain splat + SAGEMSH2 cell LODs)"
         VERBATIM
@@ -696,7 +701,10 @@ if(NOT CMAKE_CROSSCOMPILING)
     if(SAGE_PHYSICS_BACKEND_UPPER STREQUAL "JOLT")
         set(SAGE_DEMO_COLLIDER_ARGS
             --collider-mesh colliders/arena_cube "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
-            --collider-hull colliders/arena_cube_hull "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf")
+            --collider-hull colliders/arena_cube_hull "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
+            --collider-dynamic colliders/suzanne_hulls "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/suzanne.gltf" 16
+            --collider-dynamic colliders/hollow_bowl_hulls "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/hollow_bowl.gltf" 16
+            --collider-dynamic colliders/torus_hulls "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/torus.gltf" 16)
     endif()
 
     set(SAGE_DEMO_PACK_FILE "${CMAKE_CURRENT_BINARY_DIR}/demo.sagepack")
@@ -815,6 +823,11 @@ if(NOT CMAKE_CROSSCOMPILING)
             --subpack subpacks/cell_0_0.sagepack "${SAGE_CELL00_SUBPACK_FILE}"
             --mesh meshes/arena_cube "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
             --mesh meshes/pbr_showcase "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/pbr_showcase.gltf"
+            --mesh meshes/suzanne "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/suzanne.gltf"
+            --mesh meshes/torus "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/torus.gltf"
+            --mesh meshes/hollow_bowl "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/hollow_bowl.gltf"
+            --mesh meshes/chain_link "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/chain_link.gltf"
+            --mesh meshes/l_bracket "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/l_bracket.gltf"
             --material materials/demo_materials "${CMAKE_CURRENT_SOURCE_DIR}/resources/materials/demo_materials.mat.ini"
             --material materials/pbr_showcase "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/pbr_showcase.gltf"
             --bsdf-lut luts/bsdf_ggx_sheen
@@ -893,6 +906,11 @@ if(NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cloud_map.png"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/pbr_showcase.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/suzanne.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/torus.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/hollow_bowl.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/chain_link.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/l_bracket.gltf"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/materials/demo_materials.mat.ini"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/impact.wav"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/audio/munch.wav"
@@ -1082,6 +1100,17 @@ if(SAGE_BUILD_SDL3_DEMO)
     target_link_libraries(sage_material_demo PRIVATE sage_platform_sdl3 sage_render3d sage_material sage_ui sage_sky sage_asset)
     if(TARGET sage_demo_pack)
         add_dependencies(sage_material_demo sage_demo_pack)
+    endif()
+
+    add_executable(sage_mesh_phys_demo examples/mesh_phys_demo.cpp)
+    target_compile_features(sage_mesh_phys_demo PRIVATE cxx_std_17)
+    set_target_properties(sage_mesh_phys_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_mesh_phys_demo)
+    target_compile_definitions(sage_mesh_phys_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_mesh_phys_demo PRIVATE sage_platform_sdl3 sage_render3d sage_material sage_phys sage_ui sage_sky sage_asset)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_mesh_phys_demo sage_demo_pack)
     endif()
 endif()
 
@@ -1332,6 +1361,18 @@ if(SAGE_BUILD_TESTS)
         add_test(NAME sage_m17_test
                  COMMAND sage_m17_test
                      "${CMAKE_CURRENT_SOURCE_DIR}"
+                     "${CMAKE_CURRENT_BINARY_DIR}"
+                     "demo.sagepack")
+
+        add_executable(sage_m19_test tests/sage_m19_test.cpp)
+        target_compile_features(sage_m19_test PRIVATE cxx_std_17)
+        sage_apply_cxx_portability(sage_m19_test)
+        target_link_libraries(sage_m19_test PRIVATE sage_phys sage_asset sage_ecs)
+        if(TARGET sage_demo_pack)
+            add_dependencies(sage_m19_test sage_demo_pack)
+        endif()
+        add_test(NAME sage_m19_test
+                 COMMAND sage_m19_test
                      "${CMAKE_CURRENT_BINARY_DIR}"
                      "demo.sagepack")
     endif()

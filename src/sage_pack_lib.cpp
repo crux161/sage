@@ -70,6 +70,7 @@ enum class EntryKind {
     Mesh,
     ColliderMesh,
     ColliderHull,
+    ColliderDynamic,
     AudioBank,
     Schema,
     Blob,
@@ -94,6 +95,7 @@ struct RegisteredEntry {
     std::string src_a;
     std::string src_b;
     std::string src_c;
+    uint32_t max_hulls = 16u;
     std::vector<std::pair<std::string, std::string>> audio_items;
 };
 
@@ -274,6 +276,7 @@ static uint64_t compute_entry_fingerprint(const RegisteredEntry& e, const std::s
         case EntryKind::Mesh:
         case EntryKind::ColliderMesh:
         case EntryKind::ColliderHull:
+        case EntryKind::ColliderDynamic:
             collect_gltf_deps(e.src_a, deps);
             break;
         case EntryKind::AudioBank:
@@ -306,6 +309,9 @@ static uint64_t compute_entry_fingerprint(const RegisteredEntry& e, const std::s
     }
     if (e.kind == EntryKind::Ibl) {
         XXH64_update(st, e.src_a.data(), e.src_a.size());
+    }
+    if (e.kind == EntryKind::ColliderDynamic) {
+        XXH64_update(st, &e.max_hulls, sizeof(e.max_hulls));
     }
     for (const auto& kv : e.audio_items) {
         XXH64_update(st, kv.first.data(), kv.first.size());
@@ -1106,6 +1112,35 @@ static bool pack_collider_hull(const std::string& input_path, std::vector<uint8_
     sage_phys_blob_free(blob);
     diag.emit(SAGE_PACK_LOG_INFO, input_path.c_str(), 0u,
               "[SAGEPHY1 hull] baked -> %zu B (%zu pts)", blob_size, xyz.size() / 3u);
+    return true;
+}
+
+static bool pack_collider_dynamic(const std::string& input_path,
+                                  uint32_t max_hulls,
+                                  std::vector<uint8_t>& out_virt,
+                                  const PackDiagSink& diag) {
+    std::vector<float> xyz;
+    std::vector<uint32_t> indices;
+    if (!load_collider_input(input_path, xyz, indices)) return false;
+    SagePhysDecompConfig cfg = sage_phys_decomp_config_default();
+    if (max_hulls > 0u) cfg.max_hulls = max_hulls;
+    uint8_t* blob = nullptr;
+    size_t blob_size = 0u;
+    SageResult res = sage_phys_bake_compound_hulls(
+        xyz.data(), (uint32_t)(xyz.size() / 3u),
+        indices.data(), (uint32_t)indices.size(),
+        &cfg, 1000.0f, &blob, &blob_size);
+    if (res != SAGE_OK || !blob || blob_size == 0u) {
+        diag.emit(SAGE_PACK_LOG_ERROR, input_path.c_str(), 0u,
+                  "sage_phys_bake_compound_hulls failed (%d)", (int)res);
+        sage_phys_blob_free(blob);
+        return false;
+    }
+    out_virt.assign(blob, blob + blob_size);
+    sage_phys_blob_free(blob);
+    diag.emit(SAGE_PACK_LOG_INFO, input_path.c_str(), 0u,
+              "[SAGEPHY1 v2 compound] baked -> %zu B (%zu verts, %zu tris, max_hulls=%u)",
+              blob_size, xyz.size() / 3u, indices.size() / 3u, cfg.max_hulls);
     return true;
 }
 
@@ -2271,6 +2306,9 @@ static bool cook_single_entry(const RegisteredEntry& reg,
         case EntryKind::ColliderHull:
             ok = pack_collider_hull(reg.src_a, out.virt, diag);
             break;
+        case EntryKind::ColliderDynamic:
+            ok = pack_collider_dynamic(reg.src_a, reg.max_hulls, out.virt, diag);
+            break;
         case EntryKind::AudioBank:
             ok = pack_audio_bank(reg.audio_items, out.virt, out.phys, diag);
             break;
@@ -2634,6 +2672,23 @@ SageResult sage_pack_add_collider_hull(SagePackContext* ctx,
     e.type = SAGE_ASSET_COLLIDER;
     e.preferred_codec = SAGE_PACK_COMP_LZ4;
     e.src_a = source_path;
+    if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
+    ctx->entries.push_back(std::move(e));
+    return SAGE_OK;
+}
+
+SageResult sage_pack_add_collider_dynamic(SagePackContext* ctx,
+                                          const char* vpath,
+                                          const char* source_path,
+                                          uint32_t max_hulls) {
+    if (!ctx || !vpath || !source_path) return SAGE_ERR_ARGUMENT;
+    RegisteredEntry e;
+    e.kind = EntryKind::ColliderDynamic;
+    e.vpath = normalize_vpath(vpath);
+    e.type = SAGE_ASSET_COLLIDER;
+    e.preferred_codec = SAGE_PACK_COMP_LZ4;
+    e.src_a = source_path;
+    e.max_hulls = max_hulls ? max_hulls : 16u;
     if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
     ctx->entries.push_back(std::move(e));
     return SAGE_OK;

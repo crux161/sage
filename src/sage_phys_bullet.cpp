@@ -2,6 +2,8 @@
 
 #include "btBulletDynamicsCommon.h"
 #include "BulletCollision/CollisionShapes/btHeightfieldTerrainShape.h"
+#include "BulletCollision/Gimpact/btGImpactCollisionAlgorithm.h"
+#include "BulletCollision/Gimpact/btGImpactShape.h"
 #include "BulletDynamics/ConstraintSolver/btGeneric6DofSpring2Constraint.h"
 
 #include <cmath>
@@ -473,6 +475,7 @@ extern "C" SagePhysicsWorld* sage_phys_world_create(const SagePhysicsConfig* inp
     if (disp_mem) {
         physics->dispatcher =
             new (disp_mem) btCollisionDispatcher(physics->collision_configuration);
+        btGImpactCollisionAlgorithm::registerAlgorithm(physics->dispatcher);
     }
     void* bp_mem = physics->dispatcher ? SAGE_BT_ALLOC(btDbvtBroadphase) : NULL;
     if (bp_mem) {
@@ -1345,6 +1348,240 @@ extern "C" SageResult sage_phys_body_add_baked(SagePhysicsWorld* physics,
                                                size_t blob_size) {
     (void)physics; (void)entity; (void)blob; (void)blob_size;
     return SAGE_ERR_PHYSICS;
+}
+
+extern "C" SageResult sage_phys_body_add_triangle_mesh_ex(SagePhysicsWorld* physics,
+                                                          SageEntity entity,
+                                                          const float* positions_xyz,
+                                                          uint32_t vertex_count,
+                                                          const uint32_t* indices,
+                                                          uint32_t index_count,
+                                                          const uint16_t* tri_material_ids,
+                                                          const SagePhysTriangleMaterial* materials,
+                                                          uint32_t material_count) {
+    (void)tri_material_ids; (void)materials; (void)material_count;
+    return sage_phys_body_add_triangle_mesh(physics, entity, positions_xyz, vertex_count,
+                                            indices, index_count);
+}
+
+extern "C" SageResult sage_phys_bake_compound_hulls(const float* positions_xyz,
+                                                    uint32_t vertex_count,
+                                                    const uint32_t* indices,
+                                                    uint32_t index_count,
+                                                    const SagePhysDecompConfig* config,
+                                                    float density_kg_m3,
+                                                    uint8_t** out_blob,
+                                                    size_t* out_size) {
+    (void)positions_xyz; (void)vertex_count; (void)indices; (void)index_count;
+    (void)config; (void)density_kg_m3;
+    if (out_blob) *out_blob = nullptr;
+    if (out_size) *out_size = 0u;
+    return SAGE_ERR_PHYSICS;
+}
+
+struct SagePhysMeshArchetype {
+    SagePhysMeshColliderDesc desc;
+    SagePhysMeshMassProperties mass_props;
+    float* positions;
+    uint32_t vertex_count;
+    uint32_t* indices;
+    uint32_t index_count;
+    SagePhysConvexDecompResult decomp;
+    int has_decomp;
+    size_t mem_bytes;
+};
+
+extern "C" SagePhysMeshArchetype* sage_phys_archetype_create_render_mesh(
+    const float* positions_xyz,
+    uint32_t vertex_count,
+    const uint32_t* indices,
+    uint32_t index_count,
+    const SagePhysMeshColliderDesc* desc_opt) {
+    if (!positions_xyz || !indices || vertex_count < 3u || index_count < 3u) return nullptr;
+    SagePhysMeshArchetype* arch = static_cast<SagePhysMeshArchetype*>(
+        std::calloc(1, sizeof(SagePhysMeshArchetype)));
+    if (!arch) return nullptr;
+    arch->desc = desc_opt ? *desc_opt : sage_phys_mesh_collider_desc_default(SAGE_PHYS_COLLIDER_DYNAMIC_HULLS);
+    arch->positions = static_cast<float*>(std::malloc((size_t)vertex_count * 3u * sizeof(float)));
+    arch->indices = static_cast<uint32_t*>(std::malloc((size_t)index_count * sizeof(uint32_t)));
+    if (!arch->positions || !arch->indices) {
+        std::free(arch->positions);
+        std::free(arch->indices);
+        std::free(arch);
+        return nullptr;
+    }
+    std::memcpy(arch->positions, positions_xyz, (size_t)vertex_count * 3u * sizeof(float));
+    std::memcpy(arch->indices, indices, (size_t)index_count * sizeof(uint32_t));
+    arch->vertex_count = vertex_count;
+    arch->index_count = index_count;
+    float density = arch->desc.density_kg_m3 > 0.0f ? arch->desc.density_kg_m3 : 1000.0f;
+    sage_phys_compute_mesh_mass_properties(positions_xyz, vertex_count, indices, index_count,
+                                           density, &arch->mass_props);
+    arch->mem_bytes = sizeof(SagePhysMeshArchetype) +
+                      (size_t)vertex_count * 3u * sizeof(float) +
+                      (size_t)index_count * sizeof(uint32_t);
+    if (arch->desc.policy == SAGE_PHYS_COLLIDER_DYNAMIC_HULLS) {
+        if (sage_phys_decompose_mesh(positions_xyz, vertex_count, indices, index_count,
+                                     &arch->desc.decomp, &arch->decomp) == SAGE_OK) {
+            arch->has_decomp = 1;
+            for (uint32_t h = 0u; h < arch->decomp.hull_count; ++h) {
+                arch->mem_bytes += (size_t)arch->decomp.hulls[h].vertex_count * 3u * sizeof(float);
+            }
+        }
+    }
+    return arch;
+}
+
+extern "C" SagePhysMeshArchetype* sage_phys_archetype_create_baked(const void* blob,
+                                                                   size_t blob_size) {
+    (void)blob; (void)blob_size;
+    return nullptr;
+}
+
+extern "C" void sage_phys_archetype_destroy(SagePhysMeshArchetype* archetype) {
+    if (!archetype) return;
+    if (archetype->has_decomp) sage_phys_decomp_free(&archetype->decomp);
+    std::free(archetype->positions);
+    std::free(archetype->indices);
+    std::free(archetype);
+}
+
+extern "C" size_t sage_phys_archetype_memory_bytes(const SagePhysMeshArchetype* archetype) {
+    return archetype ? archetype->mem_bytes : 0u;
+}
+
+extern "C" SageResult sage_phys_archetype_mass_properties(const SagePhysMeshArchetype* archetype,
+                                                          SagePhysMeshMassProperties* out_props) {
+    if (!archetype || !out_props) return SAGE_ERR_ARGUMENT;
+    *out_props = archetype->mass_props;
+    return SAGE_OK;
+}
+
+extern "C" SageResult sage_phys_body_add_archetype(SagePhysicsWorld* physics,
+                                                   SageEntity entity,
+                                                   const SagePhysMeshArchetype* archetype) {
+    if (!physics || !physics->ecs_world || !archetype) return SAGE_ERR_ARGUMENT;
+    const SagePhysicsBody* body = sage_ecs_physics_body_get(physics->ecs_world, entity);
+    const SageTransform* transform = sage_ecs_transform_get(physics->ecs_world, entity);
+    if (!body || !transform || body->backend_handle != 0) return SAGE_ERR_ARGUMENT;
+
+    if (archetype->desc.policy == SAGE_PHYS_COLLIDER_STATIC_EXACT ||
+        (body->flags & SAGE_PHYSICS_BODY_STATIC)) {
+        return sage_phys_body_add_triangle_mesh(physics, entity, archetype->positions,
+                                                archetype->vertex_count, archetype->indices,
+                                                archetype->index_count);
+    }
+    if (archetype->desc.policy == SAGE_PHYS_COLLIDER_CONVEX_HULL) {
+        return sage_phys_body_add_convex_hull(physics, entity, archetype->positions,
+                                              archetype->vertex_count);
+    }
+    if (archetype->desc.policy == SAGE_PHYS_COLLIDER_DYNAMIC_HULLS &&
+        archetype->has_decomp && archetype->decomp.hull_count > 0u) {
+        if (!ensure_slot_capacity(physics) || !ensure_record_capacity(physics)) return SAGE_ERR_NOMEM;
+        BodyRecord* record = static_cast<BodyRecord*>(std::calloc(1, sizeof(BodyRecord)));
+        if (!record) return SAGE_ERR_NOMEM;
+        void* cmem = SAGE_BT_ALLOC(btCompoundShape);
+        if (!cmem) { std::free(record); return SAGE_ERR_NOMEM; }
+        btCompoundShape* comp = new (cmem) btCompoundShape();
+        record->shape = comp;
+        record->child_shapes = static_cast<btCollisionShape**>(
+            std::calloc(archetype->decomp.hull_count, sizeof(btCollisionShape*)));
+        for (uint32_t h = 0u; h < archetype->decomp.hull_count; ++h) {
+            const SagePhysConvexHullData& hd = archetype->decomp.hulls[h];
+            void* hmem = SAGE_BT_ALLOC(btConvexHullShape);
+            if (!hmem) { destroy_record(NULL, record); return SAGE_ERR_NOMEM; }
+            btConvexHullShape* hull = new (hmem) btConvexHullShape();
+            for (uint32_t v = 0u; v < hd.vertex_count; ++v) {
+                hull->addPoint(btVector3(hd.vertices_xyz[v * 3u],
+                                         hd.vertices_xyz[v * 3u + 1u],
+                                         hd.vertices_xyz[v * 3u + 2u]), false);
+            }
+            hull->recalcLocalAabb();
+            record->child_shapes[record->child_shape_count++] = hull;
+            comp->addChildShape(btTransform::getIdentity(), hull);
+        }
+        return finalize_custom_bullet_body(physics, entity, body, transform, record, false);
+    }
+    /* Tier C2 Bullet3 parity: dynamic btGImpactMeshShape */
+    if (!ensure_slot_capacity(physics) || !ensure_record_capacity(physics)) return SAGE_ERR_NOMEM;
+    BodyRecord* record = static_cast<BodyRecord*>(std::calloc(1, sizeof(BodyRecord)));
+    if (!record) return SAGE_ERR_NOMEM;
+    record->aux_floats = static_cast<float*>(std::malloc((size_t)archetype->vertex_count * 3u * sizeof(float)));
+    record->aux_ints = static_cast<int*>(std::malloc((size_t)archetype->index_count * sizeof(int)));
+    if (!record->aux_floats || !record->aux_ints) { destroy_record(NULL, record); return SAGE_ERR_NOMEM; }
+    std::memcpy(record->aux_floats, archetype->positions, (size_t)archetype->vertex_count * 3u * sizeof(float));
+    for (uint32_t i = 0u; i < archetype->index_count; ++i) record->aux_ints[i] = (int)archetype->indices[i];
+    void* imem = SAGE_BT_ALLOC(btTriangleIndexVertexArray);
+    if (imem) {
+        record->mesh_iface = new (imem) btTriangleIndexVertexArray(
+            (int)(archetype->index_count / 3u), record->aux_ints, 3 * (int)sizeof(int),
+            (int)archetype->vertex_count, record->aux_floats, 3 * (int)sizeof(float));
+    }
+    void* gmem = SAGE_BT_ALLOC(btGImpactMeshShape);
+    if (gmem && record->mesh_iface) {
+        btGImpactMeshShape* gshape = new (gmem) btGImpactMeshShape(record->mesh_iface);
+        gshape->updateBound();
+        record->shape = gshape;
+    }
+    if (!record->shape) { destroy_record(NULL, record); return SAGE_ERR_NOMEM; }
+    return finalize_custom_bullet_body(physics, entity, body, transform, record, false);
+}
+
+extern "C" SageResult sage_phys_body_add_render_mesh(SagePhysicsWorld* physics,
+                                                     SageEntity entity,
+                                                     const float* positions_xyz,
+                                                     uint32_t vertex_count,
+                                                     const uint32_t* indices,
+                                                     uint32_t index_count,
+                                                     const SagePhysMeshColliderDesc* desc_opt) {
+    SagePhysMeshArchetype* arch = sage_phys_archetype_create_render_mesh(
+        positions_xyz, vertex_count, indices, index_count, desc_opt);
+    if (!arch) return SAGE_ERR_ARGUMENT;
+    SageResult r = sage_phys_body_add_archetype(physics, entity, arch);
+    sage_phys_archetype_destroy(arch);
+    return r;
+}
+
+extern "C" int32_t sage_phys_body_is_sleeping(const SagePhysicsWorld* physics, SageEntity entity) {
+    btRigidBody* rb = find_live_body(physics, entity);
+    if (!rb) return 0;
+    return !rb->isActive() ? 1 : 0;
+}
+
+extern "C" SageResult sage_phys_world_get_stats(const SagePhysicsWorld* physics,
+                                                SagePhysWorldStats* out_stats) {
+    if (!physics || !out_stats) return SAGE_ERR_ARGUMENT;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->total_bodies = physics->record_count;
+    for (uint32_t i = 0u; i < physics->record_count; ++i) {
+        const BodyRecord* r = physics->records[i];
+        if (!r || !r->rigid_body) continue;
+        if (r->flags & SAGE_PHYSICS_BODY_STATIC) continue;
+        out_stats->dynamic_bodies++;
+        if (r->rigid_body->isActive()) out_stats->active_bodies++;
+        else out_stats->sleeping_bodies++;
+    }
+    return SAGE_OK;
+}
+
+extern "C" uint64_t sage_phys_world_pose_hash64(const SagePhysicsWorld* physics) {
+    if (!physics) return 0u;
+    uint64_t h = 14695981039346656037ull;
+    for (uint32_t i = 0u; i < physics->record_count; ++i) {
+        const BodyRecord* r = physics->records[i];
+        if (!r || !r->rigid_body) continue;
+        btTransform xf = r->rigid_body->getWorldTransform();
+        btVector3 p = xf.getOrigin();
+        btQuaternion q = xf.getRotation();
+        float vals[7] = { (float)p.x(), (float)p.y(), (float)p.z(),
+                          (float)q.x(), (float)q.y(), (float)q.z(), (float)q.w() };
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(vals);
+        for (size_t b = 0u; b < sizeof(vals); ++b) {
+            h ^= (uint64_t)bytes[b];
+            h *= 1099511628211ull;
+        }
+    }
+    return h;
 }
 
 extern "C" SageResult sage_phys_last_error(const SagePhysicsWorld* physics) {

@@ -2068,7 +2068,8 @@ SageResult sage_asset_get_collider(const SageAssetManager* mgr,
     }
     memcpy(&hdr, s->data, sizeof(hdr));
     if (memcmp(hdr.magic, SAGE_PHYS_BLOB_MAGIC, 8u) != 0 ||
-        hdr.version != SAGE_PHYS_BLOB_VERSION ||
+        (hdr.version != SAGE_PHYS_BLOB_VERSION &&
+         hdr.version != SAGE_PHYS_BLOB_VERSION_V2) ||
         hdr.payload_bytes == 0u ||
         sizeof(hdr) + (size_t)hdr.payload_bytes != s->data_size) {
         return SAGE_ERR_ARGUMENT;
