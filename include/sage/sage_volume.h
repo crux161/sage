@@ -17,7 +17,13 @@ typedef struct SageVolumeSource {
     uint64_t size;
     SageResult (*read)(void *context, uint64_t offset, void *dst, size_t size);
 } SageVolumeSource;
-typedef enum SageVolumeBackend { SAGE_VOLUME_OPEN = 1, SAGE_VOLUME_ZIBRA = 2 } SageVolumeBackend;
+/* SAGE_VOLUME_OPEN is the in-tree SAGEVOL1 brick player. SAGE_VOLUME_VIBRANT is
+ * reserved for the Apache-2.0 Vibrant codec (OpenVDB/NanoVDB ingest, Haar-wavelet
+ * brick compression, GPU brick decode) plugged in through SageVolumePlaybackOps.
+ * It replaces the earlier proprietary ZibraVDB slot, which is no longer planned. */
+typedef enum SageVolumeBackend { SAGE_VOLUME_OPEN = 1, SAGE_VOLUME_VIBRANT = 2 } SageVolumeBackend;
+/* Deprecated alias kept for source compatibility; same value as SAGE_VOLUME_VIBRANT. */
+#define SAGE_VOLUME_ZIBRA SAGE_VOLUME_VIBRANT
 typedef struct SageVolumeConfig {
     SageVolumeBackend backend;
     uint64_t memory_budget_bytes;

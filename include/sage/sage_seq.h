@@ -35,6 +35,7 @@ extern "C" {
 #define SAGE_SEQ_NAME_LEN         64u
 #define SAGE_CHECKPOINT_MAX_VARS  32u
 #define SAGE_SEQ_MAX_VOLUME_TRACKS 8u
+#define SAGE_SEQ_MAX_QUALITY_WINDOWS 8u
 
 /* Players are borrowed and must outlive the sequencer binding. Give each track
  * its own player so overlapping clips can seek independently. Track definitions
@@ -148,6 +149,39 @@ void sage_seq_update(SageSequencer* seq,
 
 /* Evaluates the interpolated camera at current time; returns 1 if camera track has keys. */
 int32_t sage_seq_eval_camera(const SageSequencer* seq, SageCamera3D* out_camera);
+
+/* =========================================================================
+ * M21 render quality cue track.
+ *
+ * A window [start_s, end_s) asks the bound renderer for a quality profile
+ * while the playhead is inside it (typically CINEMATIC for a cut-scene shot).
+ * Entering the first window captures the renderer's requested profile; leaving
+ * every window, stop(), clear(), destroy(), reaching the end of a non-looping
+ * timeline, or binding another renderer restores it. Pausing keeps the window.
+ * Requests go through sage_r3d_set_quality_profile(), so they take effect at
+ * the renderer's next frame boundary. Call sage_seq_reserve_quality() once
+ * after authoring so switches allocate nothing. Window state is derived from
+ * the playhead, so snapshots/restore need no extra data.
+ * =========================================================================*/
+typedef struct SageSeqQualityWindow {
+    float start_s;
+    float end_s;
+    SageR3dQualityProfile profile;
+} SageSeqQualityWindow;
+
+/* Borrowed; pass NULL to unbind (restoring any captured profile first). */
+void sage_seq_bind_renderer(SageSequencer* seq, SageRender3D* r3d);
+/* Windows must not overlap. Returns SAGE_ERR_ARGUMENT for an empty or overlapping
+ * window or an invalid profile, SAGE_ERR_LIMIT past SAGE_SEQ_MAX_QUALITY_WINDOWS. */
+SageResult sage_seq_add_quality_window(SageSequencer* seq,
+                                       float start_s,
+                                       float end_s,
+                                       const SageR3dQualityProfile* profile);
+uint32_t sage_seq_quality_window_count(const SageSequencer* seq);
+/* Index of the window currently applied to the renderer, or -1. */
+int32_t sage_seq_active_quality_window(const SageSequencer* seq);
+/* Reserves renderer targets for every window profile (see sage_r3d_reserve_quality_profiles). */
+SageResult sage_seq_reserve_quality(SageSequencer* seq);
 
 /* =========================================================================
  * Deterministic Checkpoint Save / Load (SAGEBIN1 Self-Describing IFF Schema)

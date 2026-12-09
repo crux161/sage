@@ -193,7 +193,11 @@ typedef struct SageR3DFrameUbo {
     float light_vp_near[16];
     float env_params[4]; /* x = env_intensity, y = elapsed_time_s, z = near_shadow_texel, w = env_max_mip */
     /* M16: Convolved IBL + BSDF LUT + inverse screen resolution */
-    float ibl_params[4]; /* x = has_irradiance, y = has_bsdf_lut, z = inv_res_x, w = inv_res_y */
+    float ibl_params[4]; /* x = has_irradiance, y = has_bsdf_lut, z = inv_render_res_x, w = inv_render_res_y */
+    /* M21 quality profile: x = PCF radius, y = far shadow uv scale, z = near shadow uv scale */
+    float quality0[4];
+    /* M21: xy = render uv scale in the HDR targets, zw = transmission background uv scale */
+    float quality1[4];
 } SageR3DFrameUbo;
 
 typedef struct SageSkyGpuUbo {
@@ -236,12 +240,17 @@ typedef struct SageR3DBlurPush {
     float inv_y;
     float spread;
     float pad;
+    float src_uv_x; /* M21: render size / HDR target size */
+    float src_uv_y;
+    float pad1;
+    float pad2;
 } SageR3DBlurPush;
 
 typedef struct SageR3DSssUbo {
     float params0[4];  /* x = dir_x, y = dir_y, z = world_to_uv_scale, w = depth_falloff */
     float params1[4];  /* x = near_plane, y = far_plane, z = is_gl_ndc, w = tap_count */
     float taps[13][4]; /* rgb = Christensen-Burley weight, w = signed offset_m */
+    float params2[4];  /* M21: xy = render uv scale */
 } SageR3DSssUbo;
 
 typedef struct SageR3DPostPush {
@@ -257,6 +266,8 @@ typedef struct SageR3DPostPush {
     float ssao_strength; /* >0 = Vulkan [0,1] depth GTAO, <0 = GL [-1,1] depth GTAO, 0 = off */
     float near_plane;
     float far_plane;
+    float src_uv_x; /* M21: render size / HDR target size */
+    float src_uv_y;
 } SageR3DPostPush;
 
 typedef struct SageR3DDebugVert {
@@ -441,6 +452,22 @@ struct SageRender3D {
     /* M20: depth-aware liquid / volume composite written after scene resolve. */
     SageR3DVolumetricFn volumetric_fn;
     void* volumetric_ud;
+
+    /* M21 quality profiles & dynamic resolution. Targets only grow; smaller
+     * tiers render into a sub-rectangle of the allocated size. */
+    SageR3dQualityProfile q_requested;
+    SageR3dQualityProfile q_active;
+    int q_pending;
+    SageR3dDynRes dynres;
+    int32_t render_w;
+    int32_t render_h;
+    int prepass_on;
+    int32_t shadow_far_alloc;
+    int32_t shadow_near_alloc;
+    uint32_t sky_alloc_tier;   /* SageR3dResTier of tex_sky_quarter */
+    uint32_t trans_alloc_tier; /* SageR3dResTier of tex_trans_bg */
+    int32_t sky_alloc_w, sky_alloc_h;
+    int32_t trans_alloc_w, trans_alloc_h;
 
     SageRender3DStats stats;
 };
@@ -635,6 +662,18 @@ static SageResult ensure_sss_targets(SageRender3D* r3d) {
     return SAGE_OK;
 }
 
+static int32_t r3d_tier_dim(int32_t full, uint32_t tier) {
+    int32_t v;
+    if (full < 1) full = 1;
+    switch (tier) {
+    case SAGE_R3D_RES_QUARTER: v = full / 4; break;
+    case SAGE_R3D_RES_FULL: v = full; break;
+    case SAGE_R3D_RES_HALF:
+    default: v = full / 2; break;
+    }
+    return v > 1 ? v : 1;
+}
+
 static SageResult ensure_trans_targets(SageRender3D* r3d) {
     SageGpuTextureDesc td;
     int32_t w, h;
@@ -655,8 +694,11 @@ static SageResult ensure_trans_targets(SageRender3D* r3d) {
         sage_gpu_texture_create(r3d->gpu, &td, &r3d->tex_hdr_depth_stored) != SAGE_OK) {
         return SAGE_ERR_RENDER;
     }
-    td.width = (uint32_t)(w > 1 ? w / 2 : 1);
-    td.height = (uint32_t)(h > 1 ? h / 2 : 1);
+    if (r3d->trans_alloc_tier == SAGE_R3D_RES_OFF) r3d->trans_alloc_tier = SAGE_R3D_RES_HALF;
+    r3d->trans_alloc_w = r3d_tier_dim(w, r3d->trans_alloc_tier);
+    r3d->trans_alloc_h = r3d_tier_dim(h, r3d->trans_alloc_tier);
+    td.width = (uint32_t)r3d->trans_alloc_w;
+    td.height = (uint32_t)r3d->trans_alloc_h;
     td.format = SAGE_GPU_FORMAT_RGBA16_FLOAT;
     td.usage = SAGE_GPU_TEXTURE_COLOR_ATTACHMENT | SAGE_GPU_TEXTURE_SAMPLED;
     if (r3d->tex_trans_bg == SAGE_GPU_INVALID_HANDLE &&
@@ -701,6 +743,11 @@ static SageResult create_size_targets(SageRender3D* r3d, int32_t w, int32_t h) {
     if (h <= 0) h = 540;
     r3d->cfg.width = w;
     r3d->cfg.height = h;
+    /* tex_trans_bg is lazily (re)created at this tier; track its size up front so
+     * uv scales are right on the frame it first appears. */
+    if (r3d->trans_alloc_tier == SAGE_R3D_RES_OFF) r3d->trans_alloc_tier = SAGE_R3D_RES_HALF;
+    r3d->trans_alloc_w = r3d_tier_dim(w, r3d->trans_alloc_tier);
+    r3d->trans_alloc_h = r3d_tier_dim(h, r3d->trans_alloc_tier);
 
     destroy_size_targets(r3d);
     if (r3d->is_ink) {
@@ -715,8 +762,11 @@ static SageResult create_size_targets(SageRender3D* r3d, int32_t w, int32_t h) {
     }
 
     memset(&td, 0, sizeof(td));
-    td.width = (uint32_t)(w > 1 ? w / 2 : 1);
-    td.height = (uint32_t)(h > 1 ? h / 2 : 1);
+    if (r3d->sky_alloc_tier == SAGE_R3D_RES_OFF) r3d->sky_alloc_tier = SAGE_R3D_RES_HALF;
+    r3d->sky_alloc_w = r3d_tier_dim(w, r3d->sky_alloc_tier);
+    r3d->sky_alloc_h = r3d_tier_dim(h, r3d->sky_alloc_tier);
+    td.width = (uint32_t)r3d->sky_alloc_w;
+    td.height = (uint32_t)r3d->sky_alloc_h;
     td.mip_levels = 1u;
     td.format = SAGE_GPU_FORMAT_RGBA16_FLOAT;
     td.usage = SAGE_GPU_TEXTURE_COLOR_ATTACHMENT | SAGE_GPU_TEXTURE_SAMPLED;
@@ -982,6 +1032,29 @@ static int r3d_is_tbdr_hsr_gpu(const char* name) {
            r3d_str_contains_ci(name, "adreno");
 }
 
+/* M21: CUSTOM profile reproducing SageRender3DConfig exactly (pre-M21 output). */
+static void r3d_profile_from_config(const SageRender3D* r3d, SageR3dQualityProfile* out) {
+    SageR3dQualityProfile p;
+    int32_t far_size = r3d->cfg.shadow_map_size > 0 ? r3d->cfg.shadow_map_size : 1024;
+    (void)sage_r3d_quality_preset(SAGE_R3D_QUALITY_AUTHORING, &p);
+    p.preset = (uint32_t)SAGE_R3D_QUALITY_CUSTOM;
+    memset(p.name, 0, sizeof(p.name));
+    memcpy(p.name, "config", 6u);
+    p.shadow_cascades = r3d->cfg.enable_shadows ? 2u : 0u;
+    p.shadow_far_size = (uint32_t)far_size;
+    p.shadow_near_size = (uint32_t)(far_size > 1024 ? 1024 : far_size);
+    p.shadow_pcf_radius = 1u;
+    p.sss_tier = SAGE_SSS_TIER_AUTO;
+    p.transmission = SAGE_R3D_RES_HALF;
+    p.clouds = SAGE_R3D_RES_HALF;
+    p.bloom = r3d->cfg.enable_hdr_post ? 1u : 0u;
+    p.depth_prepass = r3d->cfg.enable_depth_prepass ? 1 : 0;
+    p.render_scale = 1.0f;
+    p.dynamic_resolution = 0u;
+    p.vram_budget_bytes = 0u;
+    (void)sage_r3d_quality_validate(&p, out, NULL);
+}
+
 SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
                               const SageRender3DConfig* config,
                               const SageRender3DShaders* shaders,
@@ -1009,6 +1082,14 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
          * discard is removed from opaque shaders; IMR desktop GPUs benefit from explicit pre-pass. */
         r3d->cfg.enable_depth_prepass = r3d_is_tbdr_hsr_gpu(r3d->gpu_info.device_name) ? 0 : 1;
     }
+    r3d_profile_from_config(r3d, &r3d->q_active);
+    r3d->q_requested = r3d->q_active;
+    sage_r3d_dynres_reset(&r3d->dynres, &r3d->q_active);
+    r3d->sky_alloc_tier = SAGE_R3D_RES_HALF;
+    r3d->trans_alloc_tier = SAGE_R3D_RES_HALF;
+    r3d->render_w = r3d->cfg.width;
+    r3d->render_h = r3d->cfg.height;
+    r3d->prepass_on = r3d->cfg.enable_depth_prepass ? 1 : 0;
 
     /* Bright muted daylight sky defaults (great contrast!) */
     r3d->sky_zenith[0]  = 0.44f; r3d->sky_zenith[1]  = 0.62f; r3d->sky_zenith[2]  = 0.80f;
@@ -1078,6 +1159,8 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
             sage_r3d_destroy(r3d);
             return NULL;
         }
+        r3d->shadow_far_alloc = r3d->cfg.shadow_map_size;
+        r3d->shadow_near_alloc = r3d->near_shadow_size;
     }
 
     /* Samplers */
@@ -1745,6 +1828,9 @@ SageResult sage_r3d_resize(SageRender3D* r3d, int32_t width, int32_t height) {
 void sage_r3d_set_depth_prepass(SageRender3D* r3d, int32_t enabled) {
     if (!r3d) return;
     r3d->cfg.enable_depth_prepass = enabled ? 1 : 0;
+    r3d->q_requested.depth_prepass = enabled ? 1 : 0;
+    r3d->q_active.depth_prepass = enabled ? 1 : 0;
+    r3d->prepass_on = enabled ? 1 : 0;
 }
 
 void sage_r3d_set_volumetric_pass(SageRender3D* r3d,
@@ -2534,20 +2620,17 @@ static int r3d_is_mobile_tbdr_gpu(const char* name) {
 
 void sage_r3d_set_sss_tier(SageRender3D* r3d, SageSssTier tier) {
     if (!r3d) return;
+    if ((uint32_t)tier > (uint32_t)SAGE_SSS_TIER_DESKTOP_SEPARABLE) tier = SAGE_SSS_TIER_AUTO;
     r3d->sss_tier_req = tier;
+    r3d->q_requested.sss_tier = (uint32_t)tier;
+    r3d->q_active.sss_tier = (uint32_t)tier;
 }
+
+static SageSssTier r3d_resolve_sss_tier(const SageRender3D* r3d, uint32_t req);
 
 SageSssTier sage_r3d_get_sss_tier(const SageRender3D* r3d) {
     if (!r3d) return SAGE_SSS_TIER_MOBILE_ONTILE;
-    if (r3d->sss_tier_req == SAGE_SSS_TIER_MOBILE_ONTILE) {
-        return SAGE_SSS_TIER_MOBILE_ONTILE;
-    }
-    if (r3d->sss_tier_req == SAGE_SSS_TIER_DESKTOP_SEPARABLE) {
-        return r3d->has_sss_pipelines ? SAGE_SSS_TIER_DESKTOP_SEPARABLE : SAGE_SSS_TIER_MOBILE_ONTILE;
-    }
-    return (r3d->has_sss_pipelines && !r3d_is_mobile_tbdr_gpu(r3d->gpu_info.device_name))
-               ? SAGE_SSS_TIER_DESKTOP_SEPARABLE
-               : SAGE_SSS_TIER_MOBILE_ONTILE;
+    return r3d_resolve_sss_tier(r3d, (uint32_t)r3d->sss_tier_req);
 }
 
 void sage_r3d_set_material_lib(SageRender3D* r3d, const SageMaterialLib* lib) {
@@ -3068,6 +3151,257 @@ static SageResult draw_batched_meshes(SageRender3D* r3d, int pass_mode, int buck
     return SAGE_OK;
 }
 
+/* =========================================================================
+ * M21 Render Quality Profiles: apply at frame boundary, reserve, dynres
+ * =========================================================================*/
+static SageSssTier r3d_resolve_sss_tier(const SageRender3D* r3d, uint32_t req) {
+    if (req == (uint32_t)SAGE_SSS_TIER_MOBILE_ONTILE) return SAGE_SSS_TIER_MOBILE_ONTILE;
+    if (req == (uint32_t)SAGE_SSS_TIER_DESKTOP_SEPARABLE) {
+        return r3d->has_sss_pipelines ? SAGE_SSS_TIER_DESKTOP_SEPARABLE : SAGE_SSS_TIER_MOBILE_ONTILE;
+    }
+    return (r3d->has_sss_pipelines && !r3d_is_mobile_tbdr_gpu(r3d->gpu_info.device_name))
+               ? SAGE_SSS_TIER_DESKTOP_SEPARABLE
+               : SAGE_SSS_TIER_MOBILE_ONTILE;
+}
+
+static SageResult r3d_create_depth_sampled(SageRender3D* r3d, int32_t size, SageGpuTexture* out) {
+    SageGpuTextureDesc td;
+    memset(&td, 0, sizeof(td));
+    td.width = (uint32_t)size;
+    td.height = (uint32_t)size;
+    td.mip_levels = 1u;
+    td.format = SAGE_GPU_FORMAT_D32_FLOAT;
+    td.usage = SAGE_GPU_TEXTURE_DEPTH_ATTACHMENT | SAGE_GPU_TEXTURE_SAMPLED;
+    return sage_gpu_texture_create(r3d->gpu, &td, out);
+}
+
+/* Grows (never shrinks) the targets a profile needs. *reallocated is set when
+ * an existing texture had to be replaced, which costs a device idle on Vulkan. */
+static SageResult r3d_grow_targets(SageRender3D* r3d,
+                                   uint32_t far_size,
+                                   uint32_t near_size,
+                                   uint32_t sky_tier,
+                                   uint32_t trans_tier,
+                                   int* reallocated) {
+    SageGpuTexture t;
+    if (r3d->is_ink) return SAGE_OK;
+    if ((int32_t)far_size > r3d->shadow_far_alloc) {
+        if (r3d_create_depth_sampled(r3d, (int32_t)far_size, &t) != SAGE_OK) return SAGE_ERR_RENDER;
+        sage_gpu_texture_destroy(r3d->gpu, r3d->tex_shadow);
+        r3d->tex_shadow = t;
+        r3d->shadow_far_alloc = (int32_t)far_size;
+        r3d->cfg.shadow_map_size = (int32_t)far_size;
+        *reallocated = 1;
+    }
+    if ((int32_t)near_size > r3d->shadow_near_alloc) {
+        if (r3d_create_depth_sampled(r3d, (int32_t)near_size, &t) != SAGE_OK) return SAGE_ERR_RENDER;
+        sage_gpu_texture_destroy(r3d->gpu, r3d->tex_shadow_near);
+        r3d->tex_shadow_near = t;
+        r3d->shadow_near_alloc = (int32_t)near_size;
+        r3d->near_shadow_size = (int32_t)near_size;
+        *reallocated = 1;
+    }
+    if (sky_tier > r3d->sky_alloc_tier) {
+        SageGpuTextureDesc td;
+        int32_t w = r3d_tier_dim(r3d->cfg.width, sky_tier);
+        int32_t h = r3d_tier_dim(r3d->cfg.height, sky_tier);
+        memset(&td, 0, sizeof(td));
+        td.width = (uint32_t)w;
+        td.height = (uint32_t)h;
+        td.mip_levels = 1u;
+        td.format = SAGE_GPU_FORMAT_RGBA16_FLOAT;
+        td.usage = SAGE_GPU_TEXTURE_COLOR_ATTACHMENT | SAGE_GPU_TEXTURE_SAMPLED;
+        if (sage_gpu_texture_create(r3d->gpu, &td, &t) != SAGE_OK) return SAGE_ERR_RENDER;
+        sage_gpu_texture_destroy(r3d->gpu, r3d->tex_sky_quarter);
+        r3d->tex_sky_quarter = t;
+        r3d->sky_alloc_tier = sky_tier;
+        r3d->sky_alloc_w = w;
+        r3d->sky_alloc_h = h;
+        *reallocated = 1;
+    }
+    if (trans_tier > r3d->trans_alloc_tier) {
+        r3d->trans_alloc_tier = trans_tier;
+        r3d->trans_alloc_w = r3d_tier_dim(r3d->cfg.width, trans_tier);
+        r3d->trans_alloc_h = r3d_tier_dim(r3d->cfg.height, trans_tier);
+        if (r3d->tex_trans_bg != SAGE_GPU_INVALID_HANDLE) {
+            /* Recreated at the new tier by ensure_trans_targets(). */
+            sage_gpu_texture_destroy(r3d->gpu, r3d->tex_trans_bg);
+            r3d->tex_trans_bg = SAGE_GPU_INVALID_HANDLE;
+            *reallocated = 1;
+            if (ensure_trans_targets(r3d) != SAGE_OK) return SAGE_ERR_RENDER;
+        }
+    }
+    return SAGE_OK;
+}
+
+static uint64_t r3d_tex_bytes(SageGpuTexture t, int32_t w, int32_t h, uint32_t bpp) {
+    if (t == SAGE_GPU_INVALID_HANDLE || w <= 0 || h <= 0) return 0u;
+    return (uint64_t)w * (uint64_t)h * bpp;
+}
+
+static uint64_t r3d_allocated_target_bytes(const SageRender3D* r3d) {
+    int32_t w = r3d->cfg.width, h = r3d->cfg.height;
+    uint64_t b = 0u;
+    b += r3d_tex_bytes(r3d->tex_hdr_color, w, h, 8u);
+    b += r3d_tex_bytes(r3d->tex_hdr_depth, w, h, 4u);
+    b += r3d_tex_bytes(r3d->tex_out_rgba8, w, h, 4u);
+    b += r3d_tex_bytes(r3d->tex_sky_quarter, r3d->sky_alloc_w, r3d->sky_alloc_h, 8u);
+    b += r3d_tex_bytes(r3d->tex_shadow, r3d->shadow_far_alloc, r3d->shadow_far_alloc, 4u);
+    b += r3d_tex_bytes(r3d->tex_shadow_near, r3d->shadow_near_alloc, r3d->shadow_near_alloc, 4u);
+    b += r3d_tex_bytes(r3d->tex_hdr_depth_stored, w, h, 4u);
+    b += r3d_tex_bytes(r3d->tex_trans_bg, r3d->trans_alloc_w, r3d->trans_alloc_h, 8u);
+    b += r3d_tex_bytes(r3d->tex_sss_ping, w, h, 8u);
+    b += r3d_tex_bytes(r3d->tex_hdr_volumetric, w, h, 8u);
+    return b;
+}
+
+static int32_t r3d_scaled_dim(int32_t full, float scale) {
+    int32_t v = (int32_t)((float)full * scale + 0.5f);
+    if (v < 1) v = 1;
+    if (v > full) v = full;
+    return v;
+}
+
+/* Frame boundary: promote the pending profile, grow targets, pick the internal resolution. */
+static void r3d_begin_quality_frame(SageRender3D* r3d) {
+    SageR3dQualityProfile* q = &r3d->q_active;
+    int reallocated = 0;
+    float scale;
+    if (r3d->q_pending) {
+        SageR3dQualityProfile prev = r3d->q_active;
+        r3d->q_pending = 0;
+        if (memcmp(&prev, &r3d->q_requested, sizeof(prev)) != 0) {
+            r3d->q_active = r3d->q_requested;
+            r3d->stats.quality_switches++;
+            if (!prev.dynamic_resolution && q->dynamic_resolution) {
+                sage_r3d_dynres_reset(&r3d->dynres, q);
+            } else if (q->dynamic_resolution) {
+                /* Keep the controller's history across dynres profiles; clamp into the new range. */
+                if (r3d->dynres.scale < q->dynres_min_scale) r3d->dynres.scale = q->dynres_min_scale;
+                if (r3d->dynres.scale > q->dynres_max_scale) r3d->dynres.scale = q->dynres_max_scale;
+            }
+        }
+    }
+    r3d->sss_tier_req = (SageSssTier)q->sss_tier;
+    r3d->prepass_on = (q->depth_prepass < 0)
+                          ? (r3d_is_tbdr_hsr_gpu(r3d->gpu_info.device_name) ? 0 : 1)
+                          : (q->depth_prepass ? 1 : 0);
+    if (r3d_grow_targets(r3d,
+                         q->shadow_cascades >= 1u ? q->shadow_far_size : 0u,
+                         q->shadow_cascades >= 2u ? q->shadow_near_size : 0u,
+                         q->clouds,
+                         q->transmission,
+                         &reallocated) != SAGE_OK) {
+        /* Out of memory: fall back to what is allocated (clamped in the passes). */
+        reallocated = 1;
+    }
+    if (reallocated) r3d->stats.quality_reallocations++;
+
+    scale = q->dynamic_resolution ? r3d->dynres.scale : q->render_scale;
+    r3d->stats.dynres_suspended = 0;
+    if (r3d->volumetric_fn && scale < 1.0f) {
+        /* M20 volumetric callbacks render at full target size. */
+        scale = 1.0f;
+        r3d->stats.dynres_suspended = 1;
+    }
+    if (r3d->is_ink || !(scale > 0.0f)) scale = 1.0f;
+    r3d->render_w = r3d_scaled_dim(r3d->cfg.width, scale);
+    r3d->render_h = r3d_scaled_dim(r3d->cfg.height, scale);
+}
+
+static void r3d_end_quality_frame(SageRender3D* r3d) {
+    const SageR3dQualityProfile* q = &r3d->q_active;
+    r3d->stats.render_width = r3d->render_w;
+    r3d->stats.render_height = r3d->render_h;
+    r3d->stats.render_scale = r3d->cfg.width > 0 ? (float)r3d->render_w / (float)r3d->cfg.width : 1.0f;
+    r3d->stats.quality_preset = q->preset;
+    r3d->stats.quality_target_bytes = r3d_allocated_target_bytes(r3d);
+    if (q->dynamic_resolution && !r3d->stats.dynres_suspended && !r3d->is_ink) {
+        (void)sage_r3d_dynres_update(&r3d->dynres, q, r3d->stats.gpu_time_ms);
+    }
+}
+
+SageResult sage_r3d_set_quality_profile(SageRender3D* r3d, const SageR3dQualityProfile* profile) {
+    SageR3dQualityProfile v;
+    if (!r3d || !profile) return SAGE_ERR_ARGUMENT;
+    if (sage_r3d_quality_validate(profile, &v, NULL) != SAGE_OK) return SAGE_ERR_ARGUMENT;
+    r3d->q_requested = v;
+    r3d->q_pending = 1;
+    return SAGE_OK;
+}
+
+SageResult sage_r3d_set_quality_preset(SageRender3D* r3d, SageR3dQualityPreset preset) {
+    SageR3dQualityProfile p;
+    if (sage_r3d_quality_preset(preset, &p) != SAGE_OK) return SAGE_ERR_ARGUMENT;
+    return sage_r3d_set_quality_profile(r3d, &p);
+}
+
+void sage_r3d_get_quality_profile(const SageRender3D* r3d, SageR3dQualityProfile* out_profile) {
+    if (!r3d || !out_profile) return;
+    *out_profile = r3d->q_requested;
+}
+
+void sage_r3d_get_active_quality_profile(const SageRender3D* r3d, SageR3dQualityProfile* out_profile) {
+    if (!r3d || !out_profile) return;
+    *out_profile = r3d->q_active;
+}
+
+SageResult sage_r3d_reserve_quality_profiles(SageRender3D* r3d,
+                                             const SageR3dQualityProfile* profiles,
+                                             uint32_t count) {
+    uint32_t i, far_size = 0u, near_size = 0u, sky_tier = 0u, trans_tier = 0u;
+    int need_sss = 0, need_trans = 0, reallocated = 0;
+    uint64_t extra = 0u;
+    int32_t w, h;
+    if (!r3d || (!profiles && count > 0u)) return SAGE_ERR_ARGUMENT;
+    for (i = 0u; i <= count; ++i) {
+        SageR3dQualityProfile v;
+        /* Entry `count` is the profile the renderer is already set to use. */
+        const SageR3dQualityProfile* src = (i < count) ? &profiles[i] : &r3d->q_requested;
+        if (sage_r3d_quality_validate(src, &v, NULL) != SAGE_OK) return SAGE_ERR_ARGUMENT;
+        if (v.shadow_cascades >= 1u && v.shadow_far_size > far_size) far_size = v.shadow_far_size;
+        if (v.shadow_cascades >= 2u && v.shadow_near_size > near_size) near_size = v.shadow_near_size;
+        if (v.clouds > sky_tier) sky_tier = v.clouds;
+        if (v.transmission > trans_tier) trans_tier = v.transmission;
+        if (v.transmission != SAGE_R3D_RES_OFF && r3d->has_trans_pipelines) need_trans = 1;
+        if (r3d_resolve_sss_tier(r3d, v.sss_tier) == SAGE_SSS_TIER_DESKTOP_SEPARABLE) need_sss = 1;
+    }
+    if (r3d->is_ink) return SAGE_OK;
+
+    /* Budget check before allocating anything. */
+    w = r3d->cfg.width;
+    h = r3d->cfg.height;
+    if ((int32_t)far_size > r3d->shadow_far_alloc) extra += (uint64_t)far_size * far_size * 4u;
+    if ((int32_t)near_size > r3d->shadow_near_alloc) extra += (uint64_t)near_size * near_size * 4u;
+    if (sky_tier > r3d->sky_alloc_tier) {
+        extra += (uint64_t)r3d_tier_dim(w, sky_tier) * (uint64_t)r3d_tier_dim(h, sky_tier) * 8u;
+    }
+    if (need_trans) {
+        uint32_t t = trans_tier > r3d->trans_alloc_tier ? trans_tier : r3d->trans_alloc_tier;
+        if (r3d->tex_trans_bg == SAGE_GPU_INVALID_HANDLE || trans_tier > r3d->trans_alloc_tier) {
+            extra += (uint64_t)r3d_tier_dim(w, t) * (uint64_t)r3d_tier_dim(h, t) * 8u;
+        }
+    }
+    if ((need_trans || need_sss) && r3d->tex_hdr_depth_stored == SAGE_GPU_INVALID_HANDLE) {
+        extra += (uint64_t)w * (uint64_t)h * 4u;
+    }
+    if (need_sss && r3d->tex_sss_ping == SAGE_GPU_INVALID_HANDLE) extra += (uint64_t)w * (uint64_t)h * 8u;
+    sage_gpu_device_info(r3d->gpu, &r3d->gpu_info);
+    if (r3d->gpu_info.memory_budget_bytes > 0u &&
+        r3d->gpu_info.memory_budget_bytes != SAGE_GPU_MEMORY_BUDGET_UNLIMITED &&
+        r3d->gpu_info.memory_used_bytes + extra > r3d->gpu_info.memory_budget_bytes) {
+        return SAGE_ERR_LIMIT;
+    }
+
+    if (r3d_grow_targets(r3d, far_size, near_size, sky_tier, trans_tier, &reallocated) != SAGE_OK) {
+        return SAGE_ERR_RENDER;
+    }
+    if (need_trans && ensure_trans_targets(r3d) != SAGE_OK) return SAGE_ERR_RENDER;
+    if (need_sss && ensure_sss_targets(r3d) != SAGE_OK) return SAGE_ERR_RENDER;
+    r3d->stats.quality_target_bytes = r3d_allocated_target_bytes(r3d);
+    return SAGE_OK;
+}
+
 static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) {
     SageR3DFrameUbo fubo;
     SageGpuRenderPassBegin rpb;
@@ -3081,6 +3415,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
 
     if (!r3d || !r3d->gpu) return SAGE_ERR_ARGUMENT;
     r3d->batch_cursor = 0u;
+    r3d_begin_quality_frame(r3d);
     out_tex = r3d->external_out_rgba8 ? r3d->external_out_rgba8 : r3d->tex_out_rgba8;
     out_w = (r3d->external_out_rgba8 && r3d->external_out_w > 0) ? r3d->external_out_w : r3d->cfg.width;
     out_h = (r3d->external_out_rgba8 && r3d->external_out_h > 0) ? r3d->external_out_h : r3d->cfg.height;
@@ -3112,6 +3447,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
         r3d->stats.vram_budget_bytes = r3d->gpu_info.memory_budget_bytes;
         r3d->stats.vram_warning_exceeded = r3d->gpu_info.warning_budget_exceeded;
         r3d->stats.active_point_lights = r3d->point_light_count;
+        r3d_end_quality_frame(r3d);
         return SAGE_OK;
     }
 
@@ -3122,7 +3458,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
     fubo.camera_pos[0] = r3d->camera.position[0];
     fubo.camera_pos[1] = r3d->camera.position[1];
     fubo.camera_pos[2] = r3d->camera.position[2];
-    fubo.camera_pos[3] = (r3d->cfg.enable_shadows && r3d->sun.cast_shadows) ? 1.0f : 0.0f;
+    fubo.camera_pos[3] = (r3d->q_active.shadow_cascades >= 1u && r3d->sun.cast_shadows) ? 1.0f : 0.0f;
 
     to_sun[0] = -r3d->sun.direction[0];
     to_sun[1] = -r3d->sun.direction[1];
@@ -3146,7 +3482,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
     fubo.sky_horizon[0] = r3d->sky_horizon[0];
     fubo.sky_horizon[1] = r3d->sky_horizon[1];
     fubo.sky_horizon[2] = r3d->sky_horizon[2];
-    fubo.sky_horizon[3] = 1.0f / (float)r3d->cfg.shadow_map_size;
+    fubo.sky_horizon[3] = 1.0f / (float)(r3d->shadow_far_alloc > 0 ? r3d->shadow_far_alloc : 1024);
 
     fubo.ground_color[0] = r3d->ground_color[0];
     fubo.ground_color[1] = r3d->ground_color[1];
@@ -3266,12 +3602,33 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
     memcpy(fubo.light_vp_near, r3d->light_vp_near.m, sizeof(fubo.light_vp_near));
     fubo.env_params[0] = (r3d->tex_env_hdr != SAGE_GPU_INVALID_HANDLE) ? r3d->env_intensity : 0.0f;
     fubo.env_params[1] = r3d->elapsed_seconds;
-    fubo.env_params[2] = 1.0f / (float)(r3d->near_shadow_size > 0 ? r3d->near_shadow_size : 1024);
+    fubo.env_params[2] = (r3d->q_active.shadow_cascades >= 2u)
+                             ? 1.0f / (float)(r3d->shadow_near_alloc > 0 ? r3d->shadow_near_alloc : 1024)
+                             : 0.0f; /* 0 disables the near cascade in the shader */
     fubo.env_params[3] = r3d->env_max_mip;
     fubo.ibl_params[0] = r3d->has_env_irr ? 1.0f : 0.0f;
     fubo.ibl_params[1] = r3d->has_bsdf_lut ? 1.0f : 0.0f;
-    fubo.ibl_params[2] = 1.0f / (float)(r3d->cfg.width > 0 ? r3d->cfg.width : 960);
-    fubo.ibl_params[3] = 1.0f / (float)(r3d->cfg.height > 0 ? r3d->cfg.height : 540);
+    fubo.ibl_params[2] = 1.0f / (float)(r3d->render_w > 0 ? r3d->render_w : 960);
+    fubo.ibl_params[3] = 1.0f / (float)(r3d->render_h > 0 ? r3d->render_h : 540);
+    {
+        const SageR3dQualityProfile* q = &r3d->q_active;
+        int32_t far_draw = (int32_t)q->shadow_far_size < r3d->shadow_far_alloc ? (int32_t)q->shadow_far_size : r3d->shadow_far_alloc;
+        int32_t near_draw = (int32_t)q->shadow_near_size < r3d->shadow_near_alloc ? (int32_t)q->shadow_near_size : r3d->shadow_near_alloc;
+        int32_t tw = r3d_tier_dim(r3d->render_w, q->transmission);
+        int32_t th = r3d_tier_dim(r3d->render_h, q->transmission);
+        fubo.quality0[0] = (float)q->shadow_pcf_radius;
+        fubo.quality0[1] = r3d->shadow_far_alloc > 0 ? (float)far_draw / (float)r3d->shadow_far_alloc : 1.0f;
+        fubo.quality0[2] = r3d->shadow_near_alloc > 0 ? (float)near_draw / (float)r3d->shadow_near_alloc : 1.0f;
+        fubo.quality1[0] = (float)r3d->render_w / (float)(r3d->cfg.width > 0 ? r3d->cfg.width : 1);
+        fubo.quality1[1] = (float)r3d->render_h / (float)(r3d->cfg.height > 0 ? r3d->cfg.height : 1);
+        if (r3d->trans_alloc_w > 0 && r3d->trans_alloc_h > 0) {
+            fubo.quality1[2] = (float)(tw < r3d->trans_alloc_w ? tw : r3d->trans_alloc_w) / (float)r3d->trans_alloc_w;
+            fubo.quality1[3] = (float)(th < r3d->trans_alloc_h ? th : r3d->trans_alloc_h) / (float)r3d->trans_alloc_h;
+        } else {
+            fubo.quality1[2] = 1.0f;
+            fubo.quality1[3] = 1.0f;
+        }
+    }
 
     if (sage_gpu_buffer_upload(r3d->gpu, r3d->ubo_frame, 0u, &fubo, sizeof(fubo)) != SAGE_OK) {
         return SAGE_ERR_RENDER;
@@ -3301,9 +3658,11 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
     }
 
     /* Pass 0 (M5): Quarter-Res Volumetric Sky, Clouds & Branching Storm Lightning */
-    if (r3d->sky && r3d->has_sky_pipelines) {
-        int32_t qw = r3d->cfg.width > 1 ? r3d->cfg.width / 2 : 1;
-        int32_t qh = r3d->cfg.height > 1 ? r3d->cfg.height / 2 : 1;
+    if (r3d->sky && r3d->has_sky_pipelines && r3d->q_active.clouds != SAGE_R3D_RES_OFF) {
+        int32_t qw = r3d_tier_dim(r3d->render_w, r3d->q_active.clouds);
+        int32_t qh = r3d_tier_dim(r3d->render_h, r3d->q_active.clouds);
+        if (qw > r3d->sky_alloc_w) qw = r3d->sky_alloc_w;
+        if (qh > r3d->sky_alloc_h) qh = r3d->sky_alloc_h;
         memset(&rpb, 0, sizeof(rpb));
         rpb.render_pass = r3d->rp_sky_vol;
         rpb.color_texture_count = 1u;
@@ -3327,13 +3686,17 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
     }
 
     /* Pass 1A + 1B: 2-Cascade Sun Shadow Maps (Far + Crisp Near Cascade) */
-    if (r3d->cfg.enable_shadows && r3d->sun.cast_shadows) {
+    if (r3d->q_active.shadow_cascades >= 1u && r3d->sun.cast_shadows) {
+        int32_t far_draw = (int32_t)r3d->q_active.shadow_far_size < r3d->shadow_far_alloc
+                               ? (int32_t)r3d->q_active.shadow_far_size : r3d->shadow_far_alloc;
+        int32_t near_draw = (int32_t)r3d->q_active.shadow_near_size < r3d->shadow_near_alloc
+                                ? (int32_t)r3d->q_active.shadow_near_size : r3d->shadow_near_alloc;
         memset(&rpb, 0, sizeof(rpb));
         rpb.render_pass = r3d->rp_shadow;
         rpb.depth_texture = r3d->tex_shadow;
         rpb.depth_clear.depth = 1.0f;
-        rpb.width = r3d->cfg.shadow_map_size;
-        rpb.height = r3d->cfg.shadow_map_size;
+        rpb.width = far_draw;
+        rpb.height = far_draw;
         if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
             sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_shadow) != SAGE_OK ||
             sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame) != SAGE_OK ||
@@ -3343,13 +3706,14 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
             return SAGE_ERR_RENDER;
         }
         rpb.depth_texture = r3d->tex_shadow_near;
-        rpb.width = r3d->near_shadow_size;
-        rpb.height = r3d->near_shadow_size;
-        if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
+        rpb.width = near_draw;
+        rpb.height = near_draw;
+        if (r3d->q_active.shadow_cascades >= 2u &&
+            (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
             sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_shadow) != SAGE_OK ||
             sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame_near) != SAGE_OK ||
             draw_batched_meshes(r3d, 2, -1, -1) != SAGE_OK ||
-            sage_gpu_cmd_end_render_pass(r3d->gpu) != SAGE_OK) {
+            sage_gpu_cmd_end_render_pass(r3d->gpu) != SAGE_OK)) {
             if (manage_frame) (void)sage_gpu_frame_end(r3d->gpu);
             return SAGE_ERR_RENDER;
         }
@@ -3377,7 +3741,8 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
             else if (r3d->items[i].render_bucket == 3) has_transmissive = 1;
             else if (r3d->items[i].render_bucket == 0 && r3d->items[i].has_sss) has_sss = 1;
         }
-        if (has_transmissive && r3d->has_trans_pipelines && ensure_trans_targets(r3d) == SAGE_OK) {
+        if (has_transmissive && r3d->has_trans_pipelines &&
+            r3d->q_active.transmission != SAGE_R3D_RES_OFF && ensure_trans_targets(r3d) == SAGE_OK) {
             use_trans_pass = 1;
         }
         if (has_sss &&
@@ -3415,6 +3780,8 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
             su.params1[1] = r3d->camera.far_plane > 1.0f ? r3d->camera.far_plane : 120.0f;
             su.params1[2] = r3d->is_vulkan ? 0.0f : 1.0f;
             su.params1[3] = 11.0f;
+            su.params2[0] = (float)r3d->render_w / (float)(r3d->cfg.width > 0 ? r3d->cfg.width : 1);
+            su.params2[1] = (float)r3d->render_h / (float)(r3d->cfg.height > 0 ? r3d->cfg.height : 1);
             for (k = 0u; k < 11u; ++k) {
                 su.taps[k][0] = ktaps[k].weight[0];
                 su.taps[k][1] = ktaps[k].weight[1];
@@ -3444,8 +3811,8 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
         rpb.color_clears[0].color[2] = r3d->sky_horizon[2];
         rpb.color_clears[0].color[3] = 0.0f; /* Alpha = 0 marks non-SSS pixels */
         rpb.depth_clear.depth = 1.0f;
-        rpb.width = r3d->cfg.width;
-        rpb.height = r3d->cfg.height;
+        rpb.width = r3d->render_w;
+        rpb.height = r3d->render_h;
 
         if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK) {
             if (manage_frame) (void)sage_gpu_frame_end(r3d->gpu);
@@ -3453,7 +3820,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
         }
 
         /* 2A: On-Tile Depth-Only Pre-Pass (VK_COLOR_COMPONENT_FLAG_BITS_NONE) for Opaque Geometry */
-        if (r3d->cfg.enable_depth_prepass && r3d->pipe_depth_prepass != SAGE_GPU_INVALID_HANDLE) {
+        if (r3d->prepass_on && r3d->pipe_depth_prepass != SAGE_GPU_INVALID_HANDLE) {
             if (sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_depth_prepass) != SAGE_OK ||
                 sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame) != SAGE_OK ||
                 draw_batched_meshes(r3d, 3, 0, -1) != SAGE_OK) {
@@ -3465,7 +3832,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
 
         /* 2B: Opaque PBR Pass (NO discard + layout(early_fragment_tests) -> 100% Early-Z rejection!) */
         {
-            SageGpuPipeline opaque_pipe = (r3d->cfg.enable_depth_prepass && r3d->pipe_pbr_prepass != SAGE_GPU_INVALID_HANDLE)
+            SageGpuPipeline opaque_pipe = (r3d->prepass_on && r3d->pipe_pbr_prepass != SAGE_GPU_INVALID_HANDLE)
                                               ? r3d->pipe_pbr_prepass
                                               : r3d->pipe_pbr;
             if (sage_gpu_cmd_bind_pipeline(r3d->gpu, opaque_pipe) != SAGE_OK ||
@@ -3521,14 +3888,18 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
         }
 
         /* 2D: Depth-Tested Sky Backdrop (z=1.0 LEQUAL -> Early-Z skips 100% of covered interior pixels!) */
-        if (r3d->sky && r3d->has_sky_pipelines) {
+        if (r3d->sky && r3d->has_sky_pipelines && r3d->q_active.clouds != SAGE_R3D_RES_OFF) {
             float comp_pc[4];
-            int32_t qw = r3d->cfg.width > 1 ? r3d->cfg.width / 2 : 1;
-            int32_t qh = r3d->cfg.height > 1 ? r3d->cfg.height / 2 : 1;
-            comp_pc[0] = 1.0f / (float)qw;
-            comp_pc[1] = 1.0f / (float)qh;
-            comp_pc[2] = 0.0f;
-            comp_pc[3] = 0.0f;
+            int32_t qw = r3d_tier_dim(r3d->render_w, r3d->q_active.clouds);
+            int32_t qh = r3d_tier_dim(r3d->render_h, r3d->q_active.clouds);
+            int32_t aw = r3d->sky_alloc_w > 0 ? r3d->sky_alloc_w : qw;
+            int32_t ah = r3d->sky_alloc_h > 0 ? r3d->sky_alloc_h : qh;
+            if (qw > aw) qw = aw;
+            if (qh > ah) qh = ah;
+            comp_pc[0] = 1.0f / (float)aw;
+            comp_pc[1] = 1.0f / (float)ah;
+            comp_pc[2] = (float)qw / (float)aw;
+            comp_pc[3] = (float)qh / (float)ah;
             if (sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_sky_comp) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 0u, r3d->tex_sky_quarter, r3d->samp_linear) != SAGE_OK ||
                 sage_gpu_cmd_push_constants(r3d->gpu, comp_pc, sizeof(comp_pc)) != SAGE_OK ||
@@ -3588,8 +3959,8 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
             rpb.render_pass = r3d->rp_blur;
             rpb.color_texture_count = 1u;
             rpb.color_textures[0] = r3d->tex_sss_ping;
-            rpb.width = r3d->cfg.width;
-            rpb.height = r3d->cfg.height;
+            rpb.width = r3d->render_w;
+            rpb.height = r3d->render_h;
             if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
                 sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_ssss) != SAGE_OK ||
                 sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_sss_h) != SAGE_OK ||
@@ -3622,8 +3993,8 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
             rpb.color_texture_count = 1u;
             rpb.color_textures[0] = r3d->tex_hdr_color;
             rpb.depth_texture = r3d->tex_hdr_depth_stored;
-            rpb.width = r3d->cfg.width;
-            rpb.height = r3d->cfg.height;
+            rpb.width = r3d->render_w;
+            rpb.height = r3d->render_h;
             if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
                 sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_pbr_sss_spec) != SAGE_OK ||
                 sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame) != SAGE_OK ||
@@ -3680,13 +4051,17 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
 
         /* Pass 2F + 2G (M16 BTDF Transmission): Half-Res Kawase Blur -> Refractive Glass/Water/Diamond Pass */
         if (use_trans_pass) {
-            int32_t bw = r3d->cfg.width > 1 ? r3d->cfg.width / 2 : 1;
-            int32_t bh = r3d->cfg.height > 1 ? r3d->cfg.height / 2 : 1;
+            int32_t bw = r3d_tier_dim(r3d->render_w, r3d->q_active.transmission);
+            int32_t bh = r3d_tier_dim(r3d->render_h, r3d->q_active.transmission);
             SageR3DBlurPush bpc;
+            if (bw > r3d->trans_alloc_w) bw = r3d->trans_alloc_w;
+            if (bh > r3d->trans_alloc_h) bh = r3d->trans_alloc_h;
+            memset(&bpc, 0, sizeof(bpc));
             bpc.inv_x = 1.0f / (float)bw;
             bpc.inv_y = 1.0f / (float)bh;
             bpc.spread = 1.35f;
-            bpc.pad = 0.0f;
+            bpc.src_uv_x = (float)r3d->render_w / (float)(r3d->cfg.width > 0 ? r3d->cfg.width : 1);
+            bpc.src_uv_y = (float)r3d->render_h / (float)(r3d->cfg.height > 0 ? r3d->cfg.height : 1);
 
             memset(&rpb, 0, sizeof(rpb));
             rpb.render_pass = r3d->rp_blur;
@@ -3710,8 +4085,8 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
             rpb.color_texture_count = 1u;
             rpb.color_textures[0] = r3d->tex_hdr_color;
             rpb.depth_texture = r3d->tex_hdr_depth_stored;
-            rpb.width = r3d->cfg.width;
-            rpb.height = r3d->cfg.height;
+            rpb.width = r3d->render_w;
+            rpb.height = r3d->render_h;
             if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
                 sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_pbr_transmissive) != SAGE_OK ||
                 sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame) != SAGE_OK ||
@@ -3803,7 +4178,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
     ppc.res_y = (float)out_h;
     ppc.exposure = r3d->post.exposure;
     ppc.bloom_threshold = r3d->post.bloom_threshold;
-    ppc.bloom_strength = r3d->cfg.enable_hdr_post ? r3d->post.bloom_strength : 0.0f;
+    ppc.bloom_strength = (r3d->cfg.enable_hdr_post && r3d->q_active.bloom) ? r3d->post.bloom_strength : 0.0f;
     ppc.saturation = r3d->post.saturation;
     ppc.vignette = r3d->post.vignette;
     ppc.tonemap_mode = (r3d->post.tonemap == SAGE_TONEMAP_AGX) ? 1.0f : 0.0f;
@@ -3812,6 +4187,12 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
     ppc.ssao_strength = 0.0f;
     ppc.near_plane = r3d->camera.near_plane > 0.01f ? r3d->camera.near_plane : 0.15f;
     ppc.far_plane = r3d->camera.far_plane > 1.0f ? r3d->camera.far_plane : 250.0f;
+    ppc.src_uv_x = (post_source == r3d->tex_hdr_volumetric)
+                       ? 1.0f
+                       : (float)r3d->render_w / (float)(r3d->cfg.width > 0 ? r3d->cfg.width : 1);
+    ppc.src_uv_y = (post_source == r3d->tex_hdr_volumetric)
+                       ? 1.0f
+                       : (float)r3d->render_h / (float)(r3d->cfg.height > 0 ? r3d->cfg.height : 1);
 
     if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
         sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_post) != SAGE_OK ||
@@ -3843,6 +4224,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
     r3d->stats.vram_budget_bytes = r3d->gpu_info.memory_budget_bytes;
     r3d->stats.vram_warning_exceeded = r3d->gpu_info.warning_budget_exceeded;
     r3d->stats.active_point_lights = r3d->point_light_count;
+    r3d_end_quality_frame(r3d);
     return SAGE_OK;
 }
 

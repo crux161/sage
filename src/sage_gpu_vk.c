@@ -36,6 +36,7 @@ typedef void* VkCommandBuffer;
 
 typedef uint64_t VkSemaphore;
 typedef uint64_t VkFence;
+typedef uint64_t VkQueryPool;
 typedef uint64_t VkDeviceMemory;
 typedef uint64_t VkBuffer;
 typedef uint64_t VkImage;
@@ -920,6 +921,23 @@ typedef VkResult (*PFN_vkAllocateCommandBuffers)(VkDevice, const VkCommandBuffer
 typedef VkResult (*PFN_vkResetCommandBuffer)(VkCommandBuffer, VkFlags);
 typedef VkResult (*PFN_vkBeginCommandBuffer)(VkCommandBuffer, const VkCommandBufferBeginInfo*);
 typedef VkResult (*PFN_vkEndCommandBuffer)(VkCommandBuffer);
+/* M21: GPU timestamp queries for real GPU frame time (dynamic resolution). */
+#define SAGE_VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO 11
+#define SAGE_VK_QUERY_TYPE_TIMESTAMP 2
+#define SAGE_VK_QUERY_RESULT_64_BIT 0x00000001u
+typedef struct VkQueryPoolCreateInfo {
+    int32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    int32_t queryType;
+    uint32_t queryCount;
+    VkFlags pipelineStatistics;
+} VkQueryPoolCreateInfo;
+typedef VkResult (*PFN_vkCreateQueryPool)(VkDevice, const VkQueryPoolCreateInfo*, const void*, VkQueryPool*);
+typedef void (*PFN_vkDestroyQueryPool)(VkDevice, VkQueryPool, const void*);
+typedef void (*PFN_vkCmdResetQueryPool)(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t);
+typedef void (*PFN_vkCmdWriteTimestamp)(VkCommandBuffer, VkFlags, VkQueryPool, uint32_t);
+typedef VkResult (*PFN_vkGetQueryPoolResults)(VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void*, VkDeviceSize, VkFlags);
 typedef VkResult (*PFN_vkCreateFence)(VkDevice, const VkFenceCreateInfo*, const void*, VkFence*);
 typedef void (*PFN_vkDestroyFence)(VkDevice, VkFence, const void*);
 typedef VkResult (*PFN_vkWaitForFences)(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t);
@@ -1346,6 +1364,19 @@ typedef struct VkBackend {
     int has_anisotropy;
     int has_ray_query;
     double last_gpu_time_ms;
+    /* M21 timestamp queries: [0] = frame start, [1] = frame end */
+    VkQueryPool ts_pool;
+    int ts_pending;
+    double ts_period_ns;
+    uint64_t ts_mask;
+    double ts_gpu_ms;
+    int ts_valid;
+    int ts_frame_presented;
+    PFN_vkCreateQueryPool fpCreateQueryPool;
+    PFN_vkDestroyQueryPool fpDestroyQueryPool;
+    PFN_vkCmdResetQueryPool fpCmdResetQueryPool;
+    PFN_vkCmdWriteTimestamp fpCmdWriteTimestamp;
+    PFN_vkGetQueryPoolResults fpGetQueryPoolResults;
 
     /* Resource tables (dynamically sized for compact KUMO vs expanded desktop authoring). */
     uint32_t max_buffers;
@@ -3189,12 +3220,33 @@ static SageResult vk_flush_descriptors(VkBackend* vk) {
     return SAGE_OK;
 }
 
+/* Reads the completed frame's timestamps (call only after its fence signalled). */
+static void vk_collect_timestamps(VkBackend* vk) {
+    uint64_t ts[2] = { 0u, 0u };
+    if (!vk->ts_pending || vk->ts_pool == VK_NULL_HANDLE) return;
+    vk->ts_pending = 0;
+    if (vk->fpGetQueryPoolResults(vk->device, vk->ts_pool, 0u, 2u, sizeof(ts), ts, sizeof(uint64_t),
+                                  SAGE_VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+        return;
+    }
+    {
+        uint64_t d = (ts[1] - ts[0]) & vk->ts_mask;
+        double ms = (double)d * vk->ts_period_ns / 1000000.0;
+        if (ms >= 0.0 && ms < 10000.0 && ts[1] != 0u) {
+            vk->ts_gpu_ms = ms;
+            vk->ts_valid = 1;
+        }
+    }
+}
+
 static SageResult vk_frame_begin(void* impl) {
     VkBackend* vk = (VkBackend*)impl;
     VkCommandBufferBeginInfo bi;
     if (vk->in_frame) return SAGE_ERR_BUSY;
 
     vk->fpWaitForFences(vk->device, 1u, &vk->fence, VK_TRUE, ~0ull);
+    vk_collect_timestamps(vk);
+    if (vk->ts_valid) vk->last_gpu_time_ms = vk->ts_gpu_ms;
     vk->fpResetFences(vk->device, 1u, &vk->fence);
     vk->fpResetDescriptorPool(vk->device, vk->desc_pool, 0u);
 
@@ -3226,6 +3278,10 @@ static SageResult vk_frame_begin(void* impl) {
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     if (vk->fpBeginCommandBuffer(vk->cmd, &bi) != VK_SUCCESS) return SAGE_ERR_RENDER;
+    if (vk->ts_pool != VK_NULL_HANDLE) {
+        vk->fpCmdResetQueryPool(vk->cmd, vk->ts_pool, 0u, 2u);
+        vk->fpCmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk->ts_pool, 0u);
+    }
 
     vk->in_frame = 1;
     vk->in_render_pass = 0;
@@ -3261,6 +3317,9 @@ static SageResult vk_cmd_begin_render_pass(void* impl, const SageGpuRenderPassBe
     uint32_t vcount = 0u;
     int32_t w;
     int32_t h;
+    int32_t fb_w = 0;
+    int32_t fb_h = 0;
+    int swapchain_fb = info ? (info->use_swapchain != 0) : 0;
     VkFramebuffer fb;
     VkRenderPassBeginInfo rpbi;
     uint32_t i;
@@ -3322,6 +3381,8 @@ static SageResult vk_cmd_begin_render_pass(void* impl, const SageGpuRenderPassBe
             memcpy(clears[vcount].color.float32, info->color_clears[i].color, 16u);
             if (w <= 0) w = (int32_t)t->width;
             if (h <= 0) h = (int32_t)t->height;
+            if (fb_w <= 0 || (int32_t)t->width < fb_w) fb_w = (int32_t)t->width;
+            if (fb_h <= 0 || (int32_t)t->height < fb_h) fb_h = (int32_t)t->height;
             t->current_layout = rp->color_final_layout;
             vcount++;
         }
@@ -3335,11 +3396,26 @@ static SageResult vk_cmd_begin_render_pass(void* impl, const SageGpuRenderPassBe
         clears[vcount].depthStencil.stencil = info->depth_clear.stencil;
         if (w <= 0) w = (int32_t)dt->width;
         if (h <= 0) h = (int32_t)dt->height;
+        if (!swapchain_fb) {
+            if (fb_w <= 0 || (int32_t)dt->width < fb_w) fb_w = (int32_t)dt->width;
+            if (fb_h <= 0 || (int32_t)dt->height < fb_h) fb_h = (int32_t)dt->height;
+        }
         dt->current_layout = rp->depth_final_layout;
         vcount++;
     }
 
-    fb = vk_get_or_create_fb(vk, rp->render_pass, views, vcount, w, h);
+    /* M21: offscreen framebuffers are created at the attachments' allocated size
+     * and keyed on it, so rendering a smaller sub-rectangle (dynamic resolution,
+     * reduced shadow tiers) only changes renderArea/viewport/scissor and never
+     * creates framebuffers or evicts the cache. */
+    if (swapchain_fb || fb_w <= 0 || fb_h <= 0) {
+        fb_w = w;
+        fb_h = h;
+    }
+    if (w > fb_w) w = fb_w;
+    if (h > fb_h) h = fb_h;
+    if (w <= 0 || h <= 0) return SAGE_ERR_ARGUMENT;
+    fb = vk_get_or_create_fb(vk, rp->render_pass, views, vcount, fb_w, fb_h);
     if (fb == VK_NULL_HANDLE) return SAGE_ERR_RENDER;
 
     memset(&rpbi, 0, sizeof(rpbi));
@@ -3544,10 +3620,14 @@ static SageResult vk_frame_end(void* impl) {
         vk->in_render_pass = 0;
         vk->active_render_pass = VK_NULL_HANDLE;
     }
+    if (vk->ts_pool != VK_NULL_HANDLE) {
+        vk->fpCmdWriteTimestamp(vk->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk->ts_pool, 1u);
+    }
     if (vk->fpEndCommandBuffer(vk->cmd) != VK_SUCCESS) {
         vk->in_frame = 0;
         return SAGE_ERR_RENDER;
     }
+    if (vk->ts_pool != VK_NULL_HANDLE) vk->ts_pending = 1;
 
     t0 = vk_now_ns();
     {
@@ -3592,6 +3672,7 @@ static SageResult vk_frame_end(void* impl) {
             return SAGE_ERR_RENDER;
         }
 
+        vk->ts_frame_presented = (any_present && vk->fpQueuePresentKHR) ? 1 : 0;
         if (any_present && vk->fpQueuePresentKHR) {
             if (vk->frame_has_swapchain) {
                 VkPresentInfoKHR pi;
@@ -3634,6 +3715,14 @@ static SageResult vk_frame_end(void* impl) {
     }
     t1 = vk_now_ns();
     if (t1 >= t0) vk->last_gpu_time_ms = (double)(t1 - t0) / 1000000.0;
+    if (!vk->ts_frame_presented) {
+        /* Offscreen frames were waited on above: their timestamps are ready now. */
+        vk_collect_timestamps(vk);
+    }
+    /* Swapchain frames report the last completed frame's GPU timestamps
+     * (collected at the next frame_begin); the submit-time fallback stays
+     * only when the device has no timestamp support. */
+    if (vk->ts_valid) vk->last_gpu_time_ms = vk->ts_gpu_ms;
 
     vk->in_frame = 0;
     return SAGE_OK;
@@ -3723,6 +3812,7 @@ static void vk_destroy(void* impl) {
         }
         if (vk->desc_pool != VK_NULL_HANDLE) vk->fpDestroyDescriptorPool(vk->device, vk->desc_pool, NULL);
         if (vk->cmd_pool != VK_NULL_HANDLE) vk->fpDestroyCommandPool(vk->device, vk->cmd_pool, NULL);
+        if (vk->ts_pool != VK_NULL_HANDLE && vk->fpDestroyQueryPool) vk->fpDestroyQueryPool(vk->device, vk->ts_pool, NULL);
         if (vk->fence != VK_NULL_HANDLE) vk->fpDestroyFence(vk->device, vk->fence, NULL);
         if (vk->util_fence != VK_NULL_HANDLE) vk->fpDestroyFence(vk->device, vk->util_fence, NULL);
         if (vk->img_avail_sem != VK_NULL_HANDLE) vk->fpDestroySemaphore(vk->device, vk->img_avail_sem, NULL);
@@ -4701,6 +4791,15 @@ void* sage_gpu_vk_create(const SageGpuDeviceConfig* config, const SageGpuBackend
     memset(&props, 0, sizeof(props));
     vk->fpGetPhysicalDeviceProperties(vk->phys, &props);
     vk->api_version_packed = props.apiVersion;
+    {
+        /* VkPhysicalDeviceLimits starts at byte 296 of VkPhysicalDeviceProperties;
+         * timestampPeriod is at byte 720 (rest[] begins at byte 292). */
+        float period = 0.0f;
+        uint32_t valid_bits = qprops[vk->queue_family].timestampValidBits;
+        memcpy(&period, props.rest + (720u - 292u), sizeof(period));
+        vk->ts_period_ns = (period > 0.0f && period < 1.0e6f) ? (double)period : 0.0;
+        vk->ts_mask = (valid_bits >= 64u) ? ~0ull : (valid_bits > 0u ? ((1ull << valid_bits) - 1ull) : 0ull);
+    }
     snprintf(vk->device_name, sizeof(vk->device_name), "%s", props.deviceName);
     snprintf(vk->api_version, sizeof(vk->api_version), "Vulkan %u.%u.%u",
              (props.apiVersion >> 22) & 0x7Fu,
@@ -4917,6 +5016,26 @@ void* sage_gpu_vk_create(const SageGpuDeviceConfig* config, const SageGpuBackend
     if (vk->fpCreateFence(vk->device, &fci, NULL, &vk->fence) != VK_SUCCESS) goto fail;
     fci.flags = 0u;
     if (vk->fpCreateFence(vk->device, &fci, NULL, &vk->util_fence) != VK_SUCCESS) goto fail;
+
+    /* Optional GPU timestamps (M21). Missing support keeps the CPU-side fallback. */
+    if (vk->ts_period_ns > 0.0 && vk->ts_mask != 0u) {
+        vk->fpCreateQueryPool = (PFN_vkCreateQueryPool)vk_resolve_dev(vk, "vkCreateQueryPool");
+        vk->fpDestroyQueryPool = (PFN_vkDestroyQueryPool)vk_resolve_dev(vk, "vkDestroyQueryPool");
+        vk->fpCmdResetQueryPool = (PFN_vkCmdResetQueryPool)vk_resolve_dev(vk, "vkCmdResetQueryPool");
+        vk->fpCmdWriteTimestamp = (PFN_vkCmdWriteTimestamp)vk_resolve_dev(vk, "vkCmdWriteTimestamp");
+        vk->fpGetQueryPoolResults = (PFN_vkGetQueryPoolResults)vk_resolve_dev(vk, "vkGetQueryPoolResults");
+        if (vk->fpCreateQueryPool && vk->fpDestroyQueryPool && vk->fpCmdResetQueryPool &&
+            vk->fpCmdWriteTimestamp && vk->fpGetQueryPoolResults) {
+            VkQueryPoolCreateInfo qpci;
+            memset(&qpci, 0, sizeof(qpci));
+            qpci.sType = SAGE_VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            qpci.queryType = SAGE_VK_QUERY_TYPE_TIMESTAMP;
+            qpci.queryCount = 2u;
+            if (vk->fpCreateQueryPool(vk->device, &qpci, NULL, &vk->ts_pool) != VK_SUCCESS) {
+                vk->ts_pool = VK_NULL_HANDLE;
+            }
+        }
+    }
 
     memset(&smci, 0, sizeof(smci));
     smci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;

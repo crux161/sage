@@ -36,6 +36,14 @@ struct SageSequencer {
 
     SageSeqCueCallback cue_cb;
     void* cue_cb_ud;
+
+    /* M21 quality windows */
+    SageSeqQualityWindow quality_windows[SAGE_SEQ_MAX_QUALITY_WINDOWS];
+    uint32_t quality_window_count;
+    SageRender3D* quality_r3d;
+    int32_t quality_active;  /* Applied window index, -1 = none */
+    int32_t engaged;         /* play() until stop/clear/end-of-timeline */
+    SageR3dQualityProfile quality_saved;
 };
 
 static void seq_copy_str(char* dst, size_t cap, const char* src) {
@@ -63,7 +71,88 @@ SageSequencer* sage_seq_create(const SageAllocator* allocator) {
     SageSequencer* seq = (SageSequencer*)sage_calloc(&alloc, 1u, sizeof(*seq));
     if (!seq) return NULL;
     seq->allocator = alloc;
+    seq->quality_active = -1;
     return seq;
+}
+
+/* Applies the window under the playhead to the bound renderer (or restores). */
+static void seq_sync_quality(SageSequencer* seq) {
+    int32_t want = -1;
+    uint32_t i;
+    if (!seq->quality_r3d) {
+        seq->quality_active = -1;
+        return;
+    }
+    if (seq->engaged) {
+        for (i = 0u; i < seq->quality_window_count; ++i) {
+            const SageSeqQualityWindow* w = &seq->quality_windows[i];
+            if (seq->time_s >= w->start_s && seq->time_s < w->end_s) {
+                want = (int32_t)i;
+                break;
+            }
+        }
+    }
+    if (want == seq->quality_active) return;
+    if (seq->quality_active < 0) {
+        sage_r3d_get_quality_profile(seq->quality_r3d, &seq->quality_saved);
+    }
+    if (want >= 0) {
+        (void)sage_r3d_set_quality_profile(seq->quality_r3d, &seq->quality_windows[want].profile);
+    } else {
+        (void)sage_r3d_set_quality_profile(seq->quality_r3d, &seq->quality_saved);
+    }
+    seq->quality_active = want;
+}
+
+static void seq_release_quality(SageSequencer* seq) {
+    int32_t engaged = seq->engaged;
+    seq->engaged = 0;
+    seq_sync_quality(seq);
+    seq->engaged = engaged;
+}
+
+void sage_seq_bind_renderer(SageSequencer* seq, SageRender3D* r3d) {
+    if (!seq || seq->quality_r3d == r3d) return;
+    seq_release_quality(seq);
+    seq->quality_r3d = r3d;
+    seq->quality_active = -1;
+    seq_sync_quality(seq);
+}
+
+SageResult sage_seq_add_quality_window(SageSequencer* seq, float start_s, float end_s,
+                                       const SageR3dQualityProfile* profile) {
+    SageSeqQualityWindow w;
+    uint32_t i;
+    if (!seq || !profile || !(start_s >= 0.0f) || !(end_s > start_s)) return SAGE_ERR_ARGUMENT;
+    if (seq->quality_window_count >= SAGE_SEQ_MAX_QUALITY_WINDOWS) return SAGE_ERR_LIMIT;
+    for (i = 0u; i < seq->quality_window_count; ++i) {
+        const SageSeqQualityWindow* o = &seq->quality_windows[i];
+        if (start_s < o->end_s && o->start_s < end_s) return SAGE_ERR_ARGUMENT;
+    }
+    memset(&w, 0, sizeof(w));
+    w.start_s = start_s;
+    w.end_s = end_s;
+    if (sage_r3d_quality_validate(profile, &w.profile, NULL) != SAGE_OK) return SAGE_ERR_ARGUMENT;
+    seq->quality_windows[seq->quality_window_count++] = w;
+    if (end_s > seq->duration_s) seq->duration_s = end_s;
+    seq_sync_quality(seq);
+    return SAGE_OK;
+}
+
+uint32_t sage_seq_quality_window_count(const SageSequencer* seq) {
+    return seq ? seq->quality_window_count : 0u;
+}
+
+int32_t sage_seq_active_quality_window(const SageSequencer* seq) {
+    return seq ? seq->quality_active : -1;
+}
+
+SageResult sage_seq_reserve_quality(SageSequencer* seq) {
+    SageR3dQualityProfile profiles[SAGE_SEQ_MAX_QUALITY_WINDOWS];
+    uint32_t i;
+    if (!seq || !seq->quality_r3d) return SAGE_ERR_ARGUMENT;
+    for (i = 0u; i < seq->quality_window_count; ++i) profiles[i] = seq->quality_windows[i].profile;
+    return sage_r3d_reserve_quality_profiles(seq->quality_r3d, profiles, seq->quality_window_count);
 }
 
 static void seq_drain_volumes(SageSequencer *seq) {
@@ -75,6 +164,7 @@ static void seq_drain_volumes(SageSequencer *seq) {
 void sage_seq_destroy(SageSequencer* seq) {
     if (!seq) return;
     seq_drain_volumes(seq);
+    seq_release_quality(seq);
     SageAllocator alloc = seq->allocator;
     sage_free(&alloc, seq);
 }
@@ -82,6 +172,9 @@ void sage_seq_destroy(SageSequencer* seq) {
 void sage_seq_clear(SageSequencer* seq) {
     if (!seq) return;
     seq_drain_volumes(seq);
+    seq->engaged = 0;
+    seq_sync_quality(seq);
+    seq->quality_window_count = 0u;
     seq->cam_key_count = 0u;
     seq->cue_count = 0u;
     seq->volume_track_count = 0u;
@@ -239,6 +332,8 @@ void sage_seq_play(SageSequencer* seq) {
     }
     seq->playing = 1;
     seq->finished = 0;
+    seq->engaged = 1;
+    seq_sync_quality(seq);
 }
 
 void sage_seq_pause(SageSequencer* seq) {
@@ -249,6 +344,7 @@ void sage_seq_stop(SageSequencer* seq) {
     if (!seq) return;
     seq->playing = 0;
     seq->finished = 0;
+    seq->engaged = 0;
     sage_seq_seek(seq, 0.0f);
 }
 
@@ -261,6 +357,8 @@ void sage_seq_seek(SageSequencer* seq, float time_s) {
     for (uint32_t i = 0u; i < seq->cue_count; ++i) {
         seq->cues[i].fired = (seq->cues[i].time_s < time_s) ? 1 : 0;
     }
+    if (seq->finished) seq->engaged = 0;
+    seq_sync_quality(seq);
 }
 
 int32_t sage_seq_is_playing(const SageSequencer* seq) { return seq ? seq->playing : 0; }
@@ -302,10 +400,12 @@ void sage_seq_update(SageSequencer* seq, float dt_seconds,
             seq->time_s = seq->duration_s;
             seq->playing = 0;
             seq->finished = 1;
+            seq->engaged = 0;
         }
     } else {
         seq->time_s = next_t;
     }
+    seq_sync_quality(seq);
 }
 
 int32_t sage_seq_eval_camera(const SageSequencer* seq, SageCamera3D* out_camera) {
@@ -752,5 +852,8 @@ SageResult sage_seq_restore(SageSequencer* seq, const uint8_t* bytes, size_t siz
         memcpy(&seq->cues[i].fired, bytes + off, 4u);
         off += 4u;
     }
+    /* Quality windows follow the restored playhead (a paused mid-shot keeps its window). */
+    seq->engaged = (seq->playing || (!seq->finished && seq->time_s > 0.0f)) ? 1 : 0;
+    seq_sync_quality(seq);
     return SAGE_OK;
 }

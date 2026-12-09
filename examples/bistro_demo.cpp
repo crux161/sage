@@ -136,7 +136,101 @@ struct BistroState {
     double hud_fps;
     double hud_frame_ms;
     double hud_p99_ms;
+
+    /* M21 quality profiles: --quality=, --quality-cycle=, --no-dynres */
+    int quality_preset;   /* -1 = legacy SageRender3DConfig profile */
+    float quality_cycle_s; /* > 0 cycles all presets mid-shot */
+    int dynres_off;
+    float dynres_target_ms; /* > 0 overrides the preset's GPU-time target */
+    int q_idx;            /* Preset requested for the frame being built */
+    int q_prev_idx;       /* Preset that rendered the frame whose dt we just measured */
+    int q_switch_frames;  /* Remaining samples attributed to a switch */
+    uint32_t q_cycles;    /* Completed passes over all presets */
+    double q_clock;
+    float q_samples[SAGE_R3D_QUALITY_PRESET_COUNT][kMaxFrameSamples / 4u];
+    uint32_t q_count[SAGE_R3D_QUALITY_PRESET_COUNT];
+    float q_switch_worst[SAGE_R3D_QUALITY_PRESET_COUNT];
+    double q_gpu_sum[SAGE_R3D_QUALITY_PRESET_COUNT];
+    double q_scale_sum[SAGE_R3D_QUALITY_PRESET_COUNT];
+    uint32_t q_gpu_n[SAGE_R3D_QUALITY_PRESET_COUNT];
+    float q_switch_ratio[SAGE_R3D_QUALITY_PRESET_COUNT]; /* worst switch frame / median of the 8 frames before */
+    float q_recent[8];
+    uint32_t q_recent_n;
+    uint32_t q_first_sample; /* frame_ms_samples index where recording started */
+    int q_recording;
 };
+
+static float compute_percentile_ms(const float* samples, uint32_t count, float pct);
+
+static SageR3dQualityProfile bistro_profile(const BistroState* st, int idx) {
+    SageR3dQualityProfile q;
+    (void)sage_r3d_quality_preset((SageR3dQualityPreset)idx, &q);
+    if (st->dynres_off) q.dynamic_resolution = 0u;
+    if (st->dynres_target_ms > 0.0f && q.dynamic_resolution) q.dynres_target_gpu_ms = st->dynres_target_ms;
+    return q;
+}
+
+static void bistro_apply_quality(BistroState* st) {
+    if (!st->r3d || st->quality_preset < 0) return;
+    if (st->quality_cycle_s > 0.0f) {
+        SageR3dQualityProfile all[SAGE_R3D_QUALITY_PRESET_COUNT];
+        for (int i = 0; i < (int)SAGE_R3D_QUALITY_PRESET_COUNT; ++i) all[i] = bistro_profile(st, i);
+        SageResult rr = sage_r3d_reserve_quality_profiles(st->r3d, all, SAGE_R3D_QUALITY_PRESET_COUNT);
+        std::printf("Quality: reserved targets for all presets (%s)\n", rr == SAGE_OK ? "ok" : "over budget");
+    }
+    SageR3dQualityProfile q = bistro_profile(st, st->quality_preset);
+    (void)sage_r3d_set_quality_profile(st->r3d, &q);
+    st->q_idx = st->q_prev_idx = st->quality_preset;
+    std::printf("Quality: %s%s%s\n", sage_r3d_quality_preset_name((SageR3dQualityPreset)st->quality_preset),
+                q.dynamic_resolution ? " + dynamic resolution" : "",
+                st->quality_cycle_s > 0.0f ? " (cycling presets)" : "");
+}
+
+/* Attributes the measured frame to the profile that rendered it, then advances the cycle. */
+static void bistro_quality_frame(BistroState* st, float ms, float dt) {
+    if (st->quality_preset < 0 || !st->r3d) return;
+    int pi = st->q_prev_idx;
+    int record = st->quality_cycle_s <= 0.0f || st->q_cycles >= 1u; /* first cycle warms up */
+    if (record && !st->q_recording) {
+        st->q_recording = 1;
+        st->q_first_sample = st->sample_count > 0u ? st->sample_count - 1u : 0u;
+    }
+    if (record && pi >= 0 && pi < (int)SAGE_R3D_QUALITY_PRESET_COUNT) {
+        if (st->q_switch_frames > 0) {
+            if (ms > st->q_switch_worst[pi]) st->q_switch_worst[pi] = ms;
+            if (st->q_recent_n >= 8u) {
+                float local = compute_percentile_ms(st->q_recent, 8u, 0.50f);
+                float ratio = local > 0.0f ? ms / local : 0.0f;
+                if (ratio > st->q_switch_ratio[pi]) st->q_switch_ratio[pi] = ratio;
+            }
+        } else if (st->q_count[pi] < kMaxFrameSamples / 4u) {
+            st->q_samples[pi][st->q_count[pi]++] = ms;
+        }
+        SageRender3DStats rs;
+        sage_r3d_get_stats(st->r3d, &rs);
+        st->q_gpu_sum[pi] += rs.gpu_time_ms;
+        st->q_scale_sum[pi] += rs.render_scale;
+        st->q_gpu_n[pi]++;
+    }
+    if (st->q_switch_frames > 0) {
+        st->q_switch_frames--;
+    } else {
+        st->q_recent[st->q_recent_n % 8u] = ms;
+        st->q_recent_n++;
+    }
+    if (st->quality_cycle_s > 0.0f) {
+        st->q_clock += dt;
+        if (st->q_clock >= st->quality_cycle_s) {
+            st->q_clock -= st->quality_cycle_s;
+            st->q_idx = (st->q_idx + 1) % (int)SAGE_R3D_QUALITY_PRESET_COUNT;
+            if (st->q_idx == st->quality_preset) st->q_cycles++;
+            SageR3dQualityProfile q = bistro_profile(st, st->q_idx);
+            (void)sage_r3d_set_quality_profile(st->r3d, &q);
+            st->q_switch_frames = 2; /* the switch frame and the one after it */
+        }
+    }
+    st->q_prev_idx = st->q_idx;
+}
 
 static float next_rand01(uint32_t* s) {
     uint32_t x = *s;
@@ -687,6 +781,12 @@ extern "C" SageResult bistro_gpu_render(SageApp* app, SageGpuDevice*, int32_t w,
     (void)sage_r3d_resize(st->r3d, w, h);
     submit_bistro_scene(st, app);
     SageResult r = sage_r3d_render(st->r3d);
+    if (r != SAGE_OK && st->frames_rendered == 0u) {
+        SageRender3DStats fs;
+        sage_r3d_get_stats(st->r3d, &fs);
+        std::fprintf(stderr, "sage_r3d_render failed (%d); VRAM %.1f / %.1f MiB\n", (int)r,
+                     fs.vram_used_bytes / 1048576.0, fs.vram_budget_bytes / 1048576.0);
+    }
     if (r == SAGE_OK) {
         SageRender3DStats stats;
         sage_r3d_get_stats(st->r3d, &stats);
@@ -726,6 +826,7 @@ extern "C" void bistro_frame(SageApp* app, float dt, void* ud) {
             st->frame_ms_samples[st->sample_count++] = ms;
         }
         st->hud_accum_s += (double)dt;
+        bistro_quality_frame(st, ms, dt);
     }
 
     if (st->cinematic_tour) {
@@ -1027,6 +1128,7 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
     SageResult lr = load_bistro_scene(st, app, vfs);
     if (lr != SAGE_OK) return lr;
 
+    bistro_apply_quality(st);
     apply_camera_preset(st, 0);
 
     /* Create Jolt grounded character controller for Walk Mode (toggled with F) */
@@ -1106,6 +1208,37 @@ extern "C" void bistro_shutdown(SageApp* app, void* ud) {
                     avg_tris / 1e6, mtris_per_sec, avg_draws);
         std::printf("  VRAM Used:      %.1f MiB / %.0f MiB budget\n",
                     vram_mb, (double)last_stats.vram_budget_bytes / (1024.0 * 1024.0));
+        if (st->quality_preset >= 0) {
+            std::printf("  Quality:        %u switches, %u reallocations, targets %.1f MiB\n",
+                        last_stats.quality_switches, last_stats.quality_reallocations,
+                        (double)last_stats.quality_target_bytes / (1024.0 * 1024.0));
+            if (st->q_recording && st->sample_count > st->q_first_sample + 1u) {
+                const float* rs = st->frame_ms_samples + st->q_first_sample;
+                uint32_t rn = st->sample_count - st->q_first_sample;
+                float rmed = compute_percentile_ms(rs, rn, 0.50f);
+                float rmax = 0.0f;
+                uint32_t over = 0u;
+                for (uint32_t k = 0u; k < rn; ++k) {
+                    if (rs[k] > rmax) rmax = rs[k];
+                    if (rs[k] > 2.0f * rmed) over++;
+                }
+                std::printf("  Recorded:       %u frames, median %.2f ms, max %.2f ms (%.2fx), %u frames > 2x median\n",
+                            rn, rmed, rmax, rmed > 0.0f ? rmax / rmed : 0.0f, over);
+            }
+            for (int i = 0; i < (int)SAGE_R3D_QUALITY_PRESET_COUNT; ++i) {
+                if (st->q_gpu_n[i] == 0u) continue;
+                float qp50 = compute_percentile_ms(st->q_samples[i], st->q_count[i], 0.50f);
+                float qp99 = compute_percentile_ms(st->q_samples[i], st->q_count[i], 0.99f);
+                std::printf("    %-10s p50=%.2f ms p99=%.2f ms gpu=%.2f ms scale=%.2f",
+                            sage_r3d_quality_preset_name((SageR3dQualityPreset)i), qp50, qp99,
+                            st->q_gpu_sum[i] / st->q_gpu_n[i], st->q_scale_sum[i] / st->q_gpu_n[i]);
+                if (st->quality_cycle_s > 0.0f && qp50 > 0.0f) {
+                    std::printf(" | worst switch-in frame %.2f ms (%.2fx the 8 frames before it)",
+                                st->q_switch_worst[i], st->q_switch_ratio[i]);
+                }
+                std::printf("\n");
+            }
+        }
         std::printf("=========================================\n");
     }
 
@@ -1140,6 +1273,10 @@ int main(int argc, char** argv) {
     int32_t lights_enabled = 1;
     int32_t glass_enabled = 1;
     int vsync_explicit = 0;
+    int quality_preset = -1;
+    float quality_cycle_s = 0.0f;
+    int dynres_off = 0;
+    float dynres_target_ms = 0.0f;
 
     app_cfg.width = 1280;
     app_cfg.height = 720;
@@ -1180,6 +1317,23 @@ int main(int argc, char** argv) {
             lights_enabled = 0;
         } else if (std::strcmp(argv[i], "--no-glass") == 0) {
             glass_enabled = 0;
+        } else if (std::strncmp(argv[i], "--quality=", 10) == 0) {
+            SageR3dQualityPreset qp;
+            if (sage_r3d_quality_preset_from_name(argv[i] + 10, &qp) == SAGE_OK) {
+                quality_preset = (int)qp;
+            } else {
+                std::fprintf(stderr, "Unknown --quality preset '%s' (kumo, desktop, cinematic, authoring)\n", argv[i] + 10);
+                return 2;
+            }
+        } else if (std::strncmp(argv[i], "--quality-cycle=", 16) == 0) {
+            quality_cycle_s = (float)std::atof(argv[i] + 16);
+            if (quality_preset < 0) quality_preset = (int)SAGE_R3D_QUALITY_KUMO_G610;
+        } else if (std::strncmp(argv[i], "--dynres-target-ms=", 19) == 0) {
+            dynres_target_ms = (float)std::atof(argv[i] + 19);
+        } else if (std::strcmp(argv[i], "--no-dynres") == 0) {
+            dynres_off = 1;
+        } else if (std::strncmp(argv[i], "--gpu-budget-mib=", 17) == 0) {
+            app_cfg.gpu_memory_budget_bytes = (uint64_t)std::atoll(argv[i] + 17) * 1024ull * 1024ull;
         } else if (std::strncmp(argv[i], "--bench-seconds=", 16) == 0) {
             app_cfg.bench_seconds = std::atof(argv[i] + 16);
         } else if (std::strncmp(argv[i], "--backend=", 10) == 0) {
@@ -1256,6 +1410,10 @@ int main(int argc, char** argv) {
     state.prepass_enabled = prepass_enabled;
     state.lights_enabled = lights_enabled;
     state.glass_enabled = glass_enabled;
+    state.quality_preset = quality_preset;
+    state.quality_cycle_s = quality_cycle_s;
+    state.dynres_off = dynres_off;
+    state.dynres_target_ms = dynres_target_ms;
 
     const SageResult r = sage_app_run(app, bistro_init, bistro_frame, bistro_shutdown, &state);
     sage_app_destroy(app);

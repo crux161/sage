@@ -11,6 +11,7 @@
     vec4 params0;  /* x = dir_x, y = dir_y, z = world_to_uv_scale, w = depth_falloff */
     vec4 params1;  /* x = near_plane, y = far_plane, z = is_gl_ndc, w = tap_count */
     vec4 taps[13]; /* rgb = per-channel Christensen-Burley weight, w = signed offset_m */
+    vec4 params2;  /* M21: xy = render uv scale (render size / target size) */
 } sss;
 
 @s2l_tex2d(1, u_tex1) /* Input HDR diffuse buffer (alpha > 0.005 marks SSS pixels) */
@@ -30,8 +31,9 @@ float linearize_depth(float raw_d) {
 }
 
 void main() {
-    vec4 center = texture(u_tex1, v_uv);
-    float raw_d = texture(u_tex2, v_uv).r;
+    vec2 rs = sss.params2.xy;
+    vec4 center = texture(u_tex1, v_uv * rs);
+    float raw_d = texture(u_tex2, v_uv * rs).r;
 
     /* Fast skip for sky (depth == 1.0) and all non-SSS surfaces (alpha == 0.0) */
     if (raw_d >= 0.9999 || center.a <= 0.005) {
@@ -54,7 +56,7 @@ void main() {
         vec4 tap_k = sss.taps[i];
         vec3 w = tap_k.rgb;
         float off_m = tap_k.w;
-        vec2 suv = clamp(v_uv + step_dir * off_m, vec2(0.002), vec2(0.998));
+        vec2 suv = clamp(v_uv + step_dir * off_m, vec2(0.002), vec2(0.998)) * rs;
 
         vec4 tap_c = texture(u_tex1, suv);
         float tap_d = texture(u_tex2, suv).r;

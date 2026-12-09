@@ -17,6 +17,18 @@
 > NVIDIA design center) and the `V`/`G`/`I`/`D`/`C` enabling tracks are in
 > [Path to a AAA-Class Reference](#path-to-a-aaa-class-reference-meiro-hardware-profiles--enabling-tracks).
 
+> **Direction update 2026-12-09 (user):**
+> - **Vibrant replaces ZibraVDB.** The in-house, Apache-2.0 Vibrant project (`../vibrant`:
+>   OpenVDB/NanoVDB ingest, Haar-wavelet brick codec, Vulkan brick decode) is the
+>   promoted volumetric-compression path. ZibraVDB is dropped. `SAGE_VOLUME_VIBRANT`
+>   takes the reserved backend slot; `SAGE_VOLUME_ZIBRA` remains only as a deprecated alias.
+> - **Meiro is on hold.** Its current plan is not executed. The game's essential
+>   assets must exist and the plan in SEED must be revised before it can realistically
+>   start. Until then the Meiro V-phase gating in §7 below is suspended, and feature
+>   milestones proceed in numeric order, starting with M21.
+> - **Main-line hygiene.** Milestone work lands on short-lived branches off the current
+>   tip and merges back promptly, to avoid long-lived divergent branches.
+
 ## Guiding constraints
 
 1. **C-first boundaries.** Every subsystem exposes a plain C99 header. Jolt/Bullet,
@@ -132,7 +144,7 @@ pins down concrete requirements that shape M1–M4:
 | AI, Navigation & Population (`sage_ai`) | **M10 scoped implementation complete** — navigation, utility behavior and ambient population; production-scale upgrades in M49 |
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` rendering and the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
-| Cinematic rendering & numerical upgrades | **M21–M30 planned** |
+| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22–M30 planned** |
 | Production capability & shipping qualification | **M31–M60 planned** — assessed below; no engine-wide parity claim |
 
 ## RAGE feature map
@@ -723,10 +735,13 @@ Tracked in detail in [docs/MATERIALS_ROADMAP.md](MATERIALS_ROADMAP.md):
   the portable backend fulfills the Tier 2 gameplay fire/smoke requirements.
 - [ ] Optional SPlisHSPlasH adapter and dependency/portability qualification
   (desktop reference oracle, not required by the portable core).
-- **Deferred by user (2026-12-08): ZibraVDB.** M20's cinematic completion path is
-  the open OpenVDB-to-`SAGEVDB1` pipeline. A licensed Zibra SDK is not a completion
-  requirement; its reserved backend remains unavailable until a future adapter
-  is implemented and tested. The user's Vibrant successor is not yet ready.
+- **Dropped by user (2026-12-09): ZibraVDB → Vibrant.** M20's cinematic completion
+  path is the open OpenVDB-to-`SAGEVDB1` pipeline. The reserved backend slot is now
+  `SAGE_VOLUME_VIBRANT`, for the in-house Apache-2.0 Vibrant codec (`../vibrant`).
+  Vibrant is at its M1 scaffold: the core codec and OpenVDB ingest pass their unit
+  tests, and the Vulkan layer decodes RAW_FP16 bricks. A SAGE adapter through
+  `SageVolumePlaybackOps` will be added once Vibrant's HAAR_Q8 benchmarks (its M3)
+  land. No proprietary SDK is planned.
 - **Deferred: NVIDIA NvFlow vendor adapter.** The public BSD-3-Clause SDK requires
   an NVIDIA CUDA/Vulkan host; it cannot execute on the verified Apple M4 Pro or
   KUMO QEMU targets. The plugin boundary (`SageFluidOps` gas hooks) and portable
@@ -758,10 +773,16 @@ window; the gas solver and SDK archives remain portable.
 **Goal:** cut-scenes with cinematic polish and gameplay that looks good while
 staying fast. Both come from one renderer that scales features down rather
 than forking. `sage_render3d` already has the M16 PBR uber-shader, the M17 SSS
-tiers, `SAGEIBL1` IBL, bloom / exposure / ACES·AgX / LUT post, GTAO, SSR,
-`sage_sky` fog and CSM. It lacks a temporal pipeline, cinematic camera
-effects, indirect lighting beyond IBL, authored decals, and one switch that
-scales everything together. Each milestone below adds a tier per feature and
+tiers, `SAGEIBL1` IBL, bloom / exposure / ACES·AgX / LUT post, `sage_sky` fog
+and CSM. *Correction (2026-12-09):* earlier text listed GTAO and SSR here, but
+neither exists in `sage_render3d`. The post push block still carries an
+`ssao_strength` field, but the post shader computes no AO and is never given
+depth. SSR exists only as `sage_rt`'s screen-space first pass
+(`SageRtFrameParams.enable_ssr`). M21 therefore reserves their profile fields and
+forces them off, reporting `SAGE_R3D_QUALITY_ADJ_AO_UNAVAILABLE` /
+`_SSR_UNAVAILABLE`, until a milestone implements them. The renderer lacks a
+temporal pipeline, cinematic camera effects, indirect lighting beyond IBL,
+authored decals, and, until M21, one switch that scales everything together. Each milestone below adds a tier per feature and
 plugs it into the M21 profile; nothing is mandatory on KUMO.
 
 | Milestone | Scope | Why it matters |
@@ -775,28 +796,130 @@ plugs it into the M21 profile; nothing is mandatory on KUMO.
 Further upgrades are scheduled below: virtualized geometry/textures in M45,
 volumetric local lighting in M46, hair/cloth shading in M47 and simulation in M48.
 
-#### M21 — Render Quality Profiles & Dynamic Resolution
+#### M21 — Render Quality Profiles & Dynamic Resolution ✅ (2026-12-09; two exit items qualified, see gaps)
 
-- [ ] **`SageR3dQualityProfile` ([sage_render3d.h](../include/sage/sage_render3d.h)):**
-      one versioned struct selecting every per-feature tier — shadow cascades,
-      resolution and PCF taps; GTAO and SSR on/off and resolution; SSS tier
-      (folds in today's `SageSssTier`); transmission resolution; bloom; cloud
-      resolution; `sage_rt` tier (off / hybrid / full); and the M22–M25 tiers
-      as they land.
-- [ ] **Presets:** `KUMO_G610` (gameplay, 128 MiB), `DESKTOP`, `CINEMATIC`
-      (cut-scenes), `AUTHORING` (SAGE-Lab previews, `SAGE_BUDGET_AUTHORING`).
-- [ ] **Hitch-free switching:** every pipeline variant a profile can select is
-      prebuilt into the `VkPipelineCache` at load; the switch happens at a frame
-      boundary and reallocates transient targets inside the active budget.
-- [ ] **`sage_seq` profile cue track:** a cut-scene requests `CINEMATIC` on entry
-      and restores the gameplay profile on exit.
-- [ ] **Dynamic resolution:** optional internal-resolution controller driven
-      by `sage_profile` GPU frame time, bounded per profile. It reaches full
-      quality once M22 upscaling lands.
+- [x] **`SageR3dQualityProfile` ([sage_render3d.h](../include/sage/sage_render3d.h),
+      [sage_r3d_quality.c](../src/sage_r3d_quality.c)):** one versioned
+      (`SAGE_R3D_QUALITY_PROFILE_VERSION 1`), padding-free struct selecting every
+      per-feature tier:
+      - shadow cascades (0/1/2), far/near map sizes, PCF radius (1 tap, 3×3, 5×5);
+      - SSS tier (the M17 `SageSssTier`; `sage_r3d_set_sss_tier()` now writes the profile);
+      - transmission and cloud resolution tiers (off / quarter / half / full);
+      - bloom, depth pre-pass (auto / off / on), and an advisory `sage_rt` tier for
+        hosts that drive RT;
+      - render scale, dynamic-resolution bounds and target, and a VRAM budget.
+
+      GTAO and SSR fields are reserved and forced off with an explicit adjust bit,
+      because neither exists in raster yet (see the correction above). The M22–M25
+      fields (TAA, upscaler, DoF, motion blur, probe GI, decals) are likewise
+      reserved and forced off. `sage_r3d_quality_validate()` clamps every field and
+      reports what it changed. Without a profile, the renderer derives a `CUSTOM`
+      profile from `SageRender3DConfig`, so existing hosts render as before.
+- [x] **Presets:**
+      - `KUMO_G610`: 1024/512 shadows, on-tile SSS, quarter-res clouds and
+        transmission, dynres 0.5–1.0 at a 30 ms target, 128 MiB budget.
+      - `DESKTOP`: 2048/1024 shadows, auto SSS, half-res tiers, dynres 0.67–1.0 at 15 ms.
+      - `CINEMATIC`: 4096/2048 shadows, 5×5 PCF, separable SSS, full-res tiers,
+        fixed resolution, hybrid RT advised.
+      - `AUTHORING`: desktop tiers at fixed resolution for repeatable previews,
+        under the 2 GiB `SAGE_BUDGET_AUTHORING` profile.
+
+      Each preset has a name and a lookup by name.
+- [x] **Hitch-free switching:**
+      - Every pipeline a profile can select is already built in `sage_r3d_create()`.
+      - Profiles are queued and applied at the next frame boundary.
+      - `sage_r3d_reserve_quality_profiles()` allocates targets once, at the largest
+        size any listed profile needs, and refuses with `SAGE_ERR_LIMIT`, allocating
+        nothing, if that would exceed the device budget.
+      - Smaller tiers and internal resolutions render into a sub-rectangle of the
+        reserved targets. Shaders clamp their taps to it: PBR shadow and
+        transmission sampling, SSSS, the Kawase blur, the sky composite and post.
+      - Vulkan offscreen framebuffers are now created and cached at the attachments'
+        size, with the requested size used only for renderArea/viewport/scissor. A
+        scale step therefore never creates a framebuffer or evicts the cache.
+      - Switching among reserved profiles performs no allocation; stats count
+        switches and reallocations.
+- [x] **`sage_seq` quality windows ([sage_seq.h](../include/sage/sage_seq.h)):**
+      - `sage_seq_add_quality_window(start, end, profile)` defines non-overlapping
+        windows.
+      - On entering a window, the bound renderer's profile is captured. It is
+        restored on leaving every window, and on `stop`, `clear`, `destroy`, at the
+        end of the timeline, or when the renderer is rebound. Pause keeps the window.
+      - Window state is derived from the playhead, so S5 snapshots restore it
+        without format changes.
+      - `sage_seq_reserve_quality()` pre-reserves every window's targets.
+- [x] **Dynamic resolution:**
+      - A pure, deterministic controller (`sage_r3d_dynres_update()`): EMA-filtered
+        GPU time and a √cost model.
+      - Shrink above 104 % of target, grow below 80 %, in 0.05 steps with a 6-frame
+        cooldown, inside the profile's bounds.
+      - The renderer runs it from `stats.gpu_time_ms`. Vulkan now reports real GPU
+        time from timestamp queries: `TOP_OF_PIPE`→`BOTTOM_OF_PIPE`, read after the
+        frame's fence. The old swapchain-path value measured only queue submission,
+        around 0.02 ms.
+      - A bound M20 volumetric pass pins the scale to 1.0
+        (`stats.dynres_suspended`), because volumetric callbacks render at full
+        target size.
+      - Quality improves further once M22 upscaling lands; until then the reduced
+        image is bilinearly upscaled in post.
 
 **Exit:** Bistro flythrough renders under every preset; `KUMO_G610` stays
 inside the 128 MiB budget on Vulkan and Ink; switching profiles in the middle
 of a `sage_seq` shot produces no frame longer than 2× the median frame time.
+
+**M21 evidence (Apple M4 Pro, MoltenVK; 2026-12-09):** `sage_m21_test` passes within
+the **45/45 CTest** suite.
+
+`sage_m21_test` covers:
+- preset and validation round-trips;
+- 1080p target estimates: KUMO 46.5 MiB, DESKTOP 83.3 MiB, CINEMATIC 167 MiB;
+- dynres convergence on a synthetic √cost model: a 24 ms scene settles at 0.75 scale
+  (13.8 ms), with no late oscillation;
+- `sage_seq` windows on Ink: enter, pause, leave, snapshot/restore, end, stop, destroy;
+- Vulkan renders of every preset, each within 0.005 MAE of the legacy image;
+- 0.5 render scale filling the frame (0.005 MAE, edges within 0.003 luma);
+- zero reallocations across reserved switches;
+- switch frames ≤ 1.42× their profile's steady median;
+- dynres stepping under a 1 ms target without reallocating;
+- volumetric pinning;
+- KUMO at 1920×1080 using **70.0 / 128 MiB** on Vulkan. Ink KUMO also stays inside
+  128 MiB, but Ink r3d renders only the post pass;
+- a CINEMATIC reservation on that 128 MiB device failing cleanly with `SAGE_ERR_LIMIT`
+  and leaving targets unchanged.
+
+**Bistro exterior** (`sage_bistro_demo --bench-seconds=… --quality=…`, 2560×1440
+swapchain, cinematic tour; GPU time now from timestamps):
+
+| Preset | p50 frame | GPU | Targets | Notes |
+| --- | --- | --- | --- | --- |
+| legacy (no profile) | 7.39 ms | 6.49 ms | — | baseline |
+| `kumo_g610` | 8.06 ms | 7.43 ms | 32.3 MiB | |
+| `desktop` | 7.54 ms | 6.86 ms | 32.3 MiB | |
+| `cinematic` | 9.30 ms | 8.62 ms | 97.6 MiB | 1 realloc (unreserved; 4096/2048 shadows) |
+| `authoring` | 7.86 ms | 7.86 ms | 32.3 MiB | |
+
+Cycling all four presets every 2.5 s mid-tour (`--quality-cycle=2.5`, 40 s,
+reserved up front):
+- 17 switches, **0 reallocations**;
+- worst switch-in frame **1.03–1.44×** the 8 frames before it, both with and without dynres;
+- the Bistro interior gives 0.64–1.47×.
+
+Run-wide, the recorded maximum is 2.34× the median, from 4–9 isolated frames.
+Single-preset runs with no switching show the same background spikes (2–131
+frames > 2× median, max 3–5×), so these come from swapchain and OS pacing rather
+than from profile switches. A strict whole-run "no frame > 2× median" therefore
+also needs frame-pacing work outside M21.
+
+**Gaps found and recorded:**
+1. Bistro exterior's own assets need ≈ 457 MiB. Under a 128 MiB device budget it
+   fails to render with or without M21. KUMO's budget is evidenced on the test scene;
+   fitting Bistro in 128 MiB needs texture residency/streaming (M45).
+2. On M4 Bistro is geometry- and shadow-bound. With `--dynres-target-ms=4` the
+   controller drops to its 0.67 floor with no reallocation, but GPU time only moves
+   from 6.86 to 6.32 ms. Dynamic resolution pays off on fill-bound GPUs (Mali) and
+   with M22 upscaling.
+3. Before M21, Vulkan swapchain GPU time measured only queue submission (≈ 0.02 ms);
+   it now comes from timestamp queries.
 
 #### M22 — Temporal Foundation: Motion Vectors, TAA & Temporal Upscaling
 
@@ -2137,6 +2260,12 @@ all three small.
       acceptance test is the Meiro V2 trailer.
 
 ### 7. Sequencing rule: foundations first, features pulled by Meiro
+
+> **Suspended 2026-12-09 (user):** Meiro is on hold until its essential assets exist
+> and the plan in SEED is revised. Until a revised plan replaces this section,
+> feature milestones proceed in numeric order (M21 → M22 → …), interleaved with
+> foundation work. Rules 2–4 below describe the original gating and do not
+> currently apply.
 
 1. M20's open-core path is complete and evidenced; keep the NvFlow vendor adapter
    as an optional, host-gated follow-on and do not abandon the integrated demo.

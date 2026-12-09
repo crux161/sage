@@ -12,6 +12,8 @@ layout(std140) uniform SagePushConstants {
     float ssao_strength;
     float near_plane;
     float far_plane;
+    float src_uv_x; /* M21: render width / HDR target width */
+    float src_uv_y;
 } pc;
 
 out vec2 v_uv;

@@ -14,13 +14,22 @@
     float ssao_strength;
     float near_plane;
     float far_plane;
+    float src_uv_x; /* M21: render width / HDR target width */
+    float src_uv_y;
 } pc;
 
 @s2l_in(0, vec2, v_uv)
 @s2l_frag_out(0, vec4, out_rgba)
 
+/* M21: the scene may occupy a sub-rectangle of the HDR target (dynamic resolution). */
+vec2 src_uv(vec2 uv) {
+    vec2 s = vec2(pc.src_uv_x, pc.src_uv_y);
+    vec2 half_texel = 0.5 / vec2(textureSize(u_tex0, 0));
+    return clamp(uv * s, half_texel, s - half_texel);
+}
+
 vec3 bloom_tap(vec2 uv) {
-    vec3 c = texture(u_tex0, uv).rgb;
+    vec3 c = texture(u_tex0, src_uv(uv)).rgb;
     float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
     float w = max(lum - pc.bloom_threshold, 0.0) / max(lum, 1e-4);
     return c * w;
@@ -61,7 +70,7 @@ vec3 agx_tonemap(vec3 x) {
 void main() {
     vec2 inv_res = vec2(1.0) / max(vec2(pc.res_x, pc.res_y), vec2(1.0));
     vec2 px = inv_res * 2.5;
-    vec3 hdr = texture(u_tex0, v_uv).rgb;
+    vec3 hdr = texture(u_tex0, src_uv(v_uv)).rgb;
 
     vec3 bloom = bloom_tap(v_uv) * 0.24
                + bloom_tap(v_uv + vec2( px.x,  px.y)) * 0.11

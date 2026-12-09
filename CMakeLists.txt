@@ -401,7 +401,7 @@ target_compile_features(sage_sky PUBLIC c_std_99)
 set_target_properties(sage_sky PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_sky PUBLIC sage_asset sage_audio sage_ecs)
 
-add_library(sage_render3d STATIC src/sage_render3d.c)
+add_library(sage_render3d STATIC src/sage_render3d.c src/sage_r3d_quality.c)
 target_include_directories(sage_render3d PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_render3d PUBLIC c_std_99)
 set_target_properties(sage_render3d PROPERTIES C_EXTENSIONS OFF)
@@ -1527,6 +1527,18 @@ if(SAGE_BUILD_TESTS)
         endif()
         add_test(NAME sage_m17_test
                  COMMAND sage_m17_test
+                     "${CMAKE_CURRENT_SOURCE_DIR}"
+                     "${CMAKE_CURRENT_BINARY_DIR}"
+                     "demo.sagepack")
+
+        add_executable(sage_m21_test tests/sage_m21_test.cpp)
+        target_compile_features(sage_m21_test PRIVATE cxx_std_17)
+        target_link_libraries(sage_m21_test PRIVATE sage_seq sage_render3d sage_sky sage_pack_lib sage_asset sage_material sage_gpu sage_platform sage_ecs)
+        if(TARGET sage_demo_pack)
+            add_dependencies(sage_m21_test sage_demo_pack)
+        endif()
+        add_test(NAME sage_m21_test
+                 COMMAND sage_m21_test
                      "${CMAKE_CURRENT_SOURCE_DIR}"
                      "${CMAKE_CURRENT_BINARY_DIR}"
                      "demo.sagepack")

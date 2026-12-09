@@ -5,6 +5,10 @@
     float inv_y;
     float spread;
     float pad;
+    float src_uv_x; /* M21: render width / HDR target width */
+    float src_uv_y;
+    float pad1;
+    float pad2;
 } pc;
 
 @s2l_in(0, vec2, v_uv)
@@ -12,14 +16,15 @@
 
 void main() {
     vec2 d = vec2(pc.inv_x, pc.inv_y) * max(pc.spread, 1.0);
-    vec3 c  = texture(u_tex0, v_uv).rgb * 0.28;
-    c += texture(u_tex0, clamp(v_uv + vec2( d.x,  d.y), vec2(0.002), vec2(0.998))).rgb * 0.12;
-    c += texture(u_tex0, clamp(v_uv + vec2(-d.x,  d.y), vec2(0.002), vec2(0.998))).rgb * 0.12;
-    c += texture(u_tex0, clamp(v_uv + vec2( d.x, -d.y), vec2(0.002), vec2(0.998))).rgb * 0.12;
-    c += texture(u_tex0, clamp(v_uv + vec2(-d.x, -d.y), vec2(0.002), vec2(0.998))).rgb * 0.12;
-    c += texture(u_tex0, clamp(v_uv + vec2( d.x * 2.0, 0.0), vec2(0.002), vec2(0.998))).rgb * 0.06;
-    c += texture(u_tex0, clamp(v_uv + vec2(-d.x * 2.0, 0.0), vec2(0.002), vec2(0.998))).rgb * 0.06;
-    c += texture(u_tex0, clamp(v_uv + vec2(0.0,  d.y * 2.0), vec2(0.002), vec2(0.998))).rgb * 0.06;
-    c += texture(u_tex0, clamp(v_uv + vec2(0.0, -d.y * 2.0), vec2(0.002), vec2(0.998))).rgb * 0.06;
+    vec2 s = vec2(pc.src_uv_x, pc.src_uv_y);
+    vec3 c  = texture(u_tex0, clamp(v_uv, vec2(0.002), vec2(0.998)) * s).rgb * 0.28;
+    c += texture(u_tex0, clamp(v_uv + vec2( d.x,  d.y), vec2(0.002), vec2(0.998)) * s).rgb * 0.12;
+    c += texture(u_tex0, clamp(v_uv + vec2(-d.x,  d.y), vec2(0.002), vec2(0.998)) * s).rgb * 0.12;
+    c += texture(u_tex0, clamp(v_uv + vec2( d.x, -d.y), vec2(0.002), vec2(0.998)) * s).rgb * 0.12;
+    c += texture(u_tex0, clamp(v_uv + vec2(-d.x, -d.y), vec2(0.002), vec2(0.998)) * s).rgb * 0.12;
+    c += texture(u_tex0, clamp(v_uv + vec2( d.x * 2.0, 0.0), vec2(0.002), vec2(0.998)) * s).rgb * 0.06;
+    c += texture(u_tex0, clamp(v_uv + vec2(-d.x * 2.0, 0.0), vec2(0.002), vec2(0.998)) * s).rgb * 0.06;
+    c += texture(u_tex0, clamp(v_uv + vec2(0.0,  d.y * 2.0), vec2(0.002), vec2(0.998)) * s).rgb * 0.06;
+    c += texture(u_tex0, clamp(v_uv + vec2(0.0, -d.y * 2.0), vec2(0.002), vec2(0.998)) * s).rgb * 0.06;
     out_hdr = vec4(c, 1.0);
 }

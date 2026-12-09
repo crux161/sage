@@ -198,6 +198,15 @@ typedef struct SageRender3DStats {
     uint64_t asset_physical_bytes;
     double gpu_time_ms;
     int32_t vram_warning_exceeded; /* 1 when non-fatal GPU warning_budget_bytes is exceeded */
+    /* M21 quality profile & internal resolution state (last rendered frame). */
+    int32_t render_width;            /* Internal scene resolution (<= configured width) */
+    int32_t render_height;
+    float render_scale;              /* render_width / configured width */
+    uint32_t quality_preset;         /* SageR3dQualityPreset of the active profile */
+    uint32_t quality_switches;       /* Profile changes applied at frame boundaries */
+    uint32_t quality_reallocations;  /* Switches that had to (re)allocate GPU targets */
+    int32_t dynres_suspended;        /* 1 while a volumetric pass pins the scale to 1.0 */
+    uint64_t quality_target_bytes;   /* Renderer-owned profile targets currently allocated */
 } SageRender3DStats;
 
 /* Optional shader bundle loaded from SAGEPAK2 via SageAssetManager. */
@@ -229,9 +238,153 @@ typedef struct SageRender3DShaders {
 } SageRender3DShaders;
 
 /* =========================================================================
+ * M21 Render Quality Profiles & Dynamic Resolution
+ *
+ * One versioned struct selects every per-feature tier. Presets cover KUMO
+ * gameplay, desktop gameplay, cut-scenes and SAGE-Lab previews. Profiles are
+ * applied at a frame boundary (the start of the next sage_r3d_render*), never
+ * mid-frame. Render targets are allocated once at the largest size any
+ * reserved profile needs; smaller tiers and lower internal resolutions render
+ * into a sub-rectangle of those targets, so switching among reserved profiles
+ * and dynamic-resolution steps allocate nothing and build no pipelines (every
+ * pipeline is created up front in sage_r3d_create()).
+ * =========================================================================*/
+#define SAGE_R3D_QUALITY_PROFILE_VERSION 1u
+#define SAGE_R3D_QUALITY_NAME_CAPACITY 32u
+#define SAGE_R3D_RENDER_SCALE_MIN 0.25f
+#define SAGE_R3D_DYNRES_SCALE_STEP 0.05f
+
+typedef enum SageR3dQualityPreset {
+    SAGE_R3D_QUALITY_KUMO_G610 = 0, /* Mali-G610 gameplay, 128 MiB budget, 30 Hz constrained target */
+    SAGE_R3D_QUALITY_DESKTOP = 1,   /* Desktop gameplay, 60 Hz target, dynamic resolution */
+    SAGE_R3D_QUALITY_CINEMATIC = 2, /* sage_seq cut-scenes: every tier at its highest setting */
+    SAGE_R3D_QUALITY_AUTHORING = 3, /* SAGE-Lab previews under SAGE_BUDGET_AUTHORING; deterministic */
+    SAGE_R3D_QUALITY_PRESET_COUNT = 4,
+    SAGE_R3D_QUALITY_CUSTOM = 255   /* Derived from SageRender3DConfig or edited by the host */
+} SageR3dQualityPreset;
+
+/* Resolution of a screen-space pass relative to the internal render resolution (per axis). */
+typedef enum SageR3dResTier {
+    SAGE_R3D_RES_OFF = 0,
+    SAGE_R3D_RES_QUARTER = 1,
+    SAGE_R3D_RES_HALF = 2,
+    SAGE_R3D_RES_FULL = 3
+} SageR3dResTier;
+
+/* sage_rt tier a host should drive alongside raster (sage_render3d itself only rasterizes). */
+typedef enum SageR3dRtTier {
+    SAGE_R3D_RT_OFF = 0,
+    SAGE_R3D_RT_HYBRID = 1,
+    SAGE_R3D_RT_FULL = 2
+} SageR3dRtTier;
+
+/* Bits reported by sage_r3d_quality_validate() for fields it had to change. */
+typedef enum SageR3dQualityAdjust {
+    SAGE_R3D_QUALITY_ADJ_RANGE = 1u << 0,         /* A value was clamped into its valid range */
+    SAGE_R3D_QUALITY_ADJ_AO_UNAVAILABLE = 1u << 1, /* GTAO is not implemented yet: forced OFF */
+    SAGE_R3D_QUALITY_ADJ_SSR_UNAVAILABLE = 1u << 2, /* SSR is not implemented yet: forced OFF */
+    SAGE_R3D_QUALITY_ADJ_FUTURE_TIER = 1u << 3     /* An M22-M25 tier was requested: forced OFF */
+} SageR3dQualityAdjust;
+
+typedef struct SageR3dQualityProfile {
+    uint32_t version;   /* SAGE_R3D_QUALITY_PROFILE_VERSION */
+    uint32_t preset;    /* SageR3dQualityPreset this profile was derived from */
+    char name[SAGE_R3D_QUALITY_NAME_CAPACITY];
+
+    /* Directional sun shadows */
+    uint32_t shadow_cascades;   /* 0 = off, 1 = far cascade only, 2 = far + crisp near cascade */
+    uint32_t shadow_far_size;   /* Square D32F map, 64..4096 texels */
+    uint32_t shadow_near_size;  /* Square D32F map, 64..4096 texels */
+    uint32_t shadow_pcf_radius; /* 0 = 1 tap, 1 = 3x3, 2 = 5x5 */
+
+    /* Screen-space and material passes */
+    uint32_t ambient_occlusion; /* SageR3dResTier. Reserved: GTAO is not implemented yet */
+    uint32_t reflections;       /* SageR3dResTier. Reserved: SSR is not implemented yet */
+    uint32_t sss_tier;          /* SageSssTier (M17) */
+    uint32_t transmission;      /* SageR3dResTier of the M16 BTDF background; OFF = translucent fallback */
+    uint32_t clouds;            /* SageR3dResTier of the M5 cloud raymarch; OFF skips it */
+    uint32_t bloom;             /* 0 = off, 1 = on */
+    int32_t depth_prepass;      /* -1 = auto (off on Apple HSR / Mali FPK GPUs), 0 = off, 1 = on */
+    uint32_t rt_tier;           /* SageR3dRtTier (advisory for hosts driving sage_rt) */
+
+    /* Internal resolution */
+    float render_scale;          /* Fixed scale, or the starting scale with dynamic resolution */
+    uint32_t dynamic_resolution; /* 1 = sage_r3d adjusts the scale from GPU frame time */
+    float dynres_min_scale;
+    float dynres_max_scale;
+    float dynres_target_gpu_ms;
+
+    /* Tiers reserved for M22-M25. Must stay 0 (off) until those milestones land. */
+    uint32_t temporal_aa;
+    uint32_t upscaler;
+    uint32_t depth_of_field;
+    uint32_t motion_blur;
+    uint32_t probe_gi;
+    uint32_t decals;
+    uint32_t reserved0; /* Must be 0; keeps the struct free of padding */
+
+    /* VRAM budget the profile is designed for (0 = use the device budget). */
+    uint64_t vram_budget_bytes;
+} SageR3dQualityProfile;
+
+SageResult sage_r3d_quality_preset(SageR3dQualityPreset preset, SageR3dQualityProfile* out_profile);
+const char* sage_r3d_quality_preset_name(SageR3dQualityPreset preset);
+/* Accepts "kumo", "kumo_g610", "desktop", "cinematic", "authoring" (case-insensitive). */
+SageResult sage_r3d_quality_preset_from_name(const char* name, SageR3dQualityPreset* out_preset);
+/* Copies `in` to `out` with every field clamped to its valid range and unavailable
+ * tiers forced off. Returns SAGE_ERR_ARGUMENT for a wrong version or NULL pointer.
+ * `out_adjusted` (optional) receives SageR3dQualityAdjust bits. `in` may equal `out`. */
+SageResult sage_r3d_quality_validate(const SageR3dQualityProfile* in,
+                                     SageR3dQualityProfile* out,
+                                     uint32_t* out_adjusted);
+/* Bytes of renderer-owned targets the profile needs at a width x height output:
+ * HDR color/depth, offscreen output, sky, shadow maps and the lazily allocated
+ * transmission/SSS targets. Excludes meshes, textures, IBL, LUTs and UBOs. */
+uint64_t sage_r3d_quality_target_bytes(const SageR3dQualityProfile* profile,
+                                       int32_t width,
+                                       int32_t height,
+                                       int32_t use_swapchain);
+
+/* Dynamic resolution controller. Pure and deterministic; the renderer runs one
+ * internally when the active profile enables it. Exposed for hosts and tests. */
+typedef struct SageR3dDynRes {
+    float scale;
+    float filtered_gpu_ms;
+    uint32_t cooldown_frames;
+    uint32_t samples;
+    uint32_t changes;
+} SageR3dDynRes;
+
+void sage_r3d_dynres_reset(SageR3dDynRes* dr, const SageR3dQualityProfile* profile);
+/* Feeds one frame's GPU time and returns the scale for the next frame. Steps are
+ * multiples of SAGE_R3D_DYNRES_SCALE_STEP inside [dynres_min_scale, dynres_max_scale]. */
+float sage_r3d_dynres_update(SageR3dDynRes* dr, const SageR3dQualityProfile* profile, double gpu_ms);
+
+/* =========================================================================
  * Renderer Lifecycle & Resources
  * =========================================================================*/
 typedef struct SageRender3D SageRender3D;
+
+/*
+ * M21 profile control. sage_r3d_create() starts from a CUSTOM profile derived
+ * from SageRender3DConfig, so existing hosts render exactly as before.
+ *   - set_* queues a validated profile; it takes effect at the next frame boundary.
+ *   - reserve_* pre-allocates targets for every listed profile so later switches
+ *     among them allocate nothing. Returns SAGE_ERR_LIMIT, allocating nothing,
+ *     when the combined targets would not fit the device VRAM budget.
+ *   - Switching to a profile larger than the reservation still works, but
+ *     reallocates (and counts in stats.quality_reallocations).
+ * A bound volumetric pass (M20) pins the internal resolution to 1.0.
+ */
+SageResult sage_r3d_set_quality_profile(SageRender3D* r3d, const SageR3dQualityProfile* profile);
+SageResult sage_r3d_set_quality_preset(SageRender3D* r3d, SageR3dQualityPreset preset);
+/* Latest requested profile (pending or already active). */
+void sage_r3d_get_quality_profile(const SageRender3D* r3d, SageR3dQualityProfile* out_profile);
+/* Profile used by the last rendered frame. */
+void sage_r3d_get_active_quality_profile(const SageRender3D* r3d, SageR3dQualityProfile* out_profile);
+SageResult sage_r3d_reserve_quality_profiles(SageRender3D* r3d,
+                                             const SageR3dQualityProfile* profiles,
+                                             uint32_t count);
 
 /* NULL disables the M20 volumetric pass and restores the direct HDR -> post path. */
 void sage_r3d_set_volumetric_pass(SageRender3D* r3d,

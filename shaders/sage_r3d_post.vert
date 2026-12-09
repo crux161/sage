@@ -12,6 +12,8 @@ layout(push_constant) uniform SagePostPush {
     float ssao_strength;
     float near_plane;
     float far_plane;
+    float src_uv_x; /* M21: render width / HDR target width */
+    float src_uv_y;
 } pc;
 
 layout(location = 0) out vec2 v_uv;
