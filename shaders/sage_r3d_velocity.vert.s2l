@@ -1,0 +1,45 @@
+/*
+ * M22 per-object motion vectors. Draws only items submitted with
+ * sage_r3d_submit_motion(); the batch UBO holds (current, previous) instance
+ * pairs. Rasterized with the jittered projection so coverage matches the scene;
+ * motion itself is computed from the unjittered matrices.
+ */
+@s2l_attr(0, vec3, a_pos)
+@s2l_attr(1, vec3, a_normal)
+@s2l_attr(2, vec2, a_uv)
+
+@s2l_ubo(0, SageUbo0) {
+    mat4 view_proj_jittered;
+    mat4 view_proj;
+    mat4 prev_view_proj;
+} vel;
+
+struct InstanceData {
+    vec4 pos_pad;
+    vec4 scale_pad;
+    vec4 quat;
+    vec4 albedo_rough;
+    vec4 metal_emis_ao;
+};
+
+@s2l_ubo(1, SageUbo1) {
+    InstanceData inst[128];
+} batch;
+
+@s2l_out(0, vec4, v_cur)
+@s2l_out(1, vec4, v_prev)
+
+vec3 quat_rot(vec4 q, vec3 v) {
+    vec3 t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
+void main() {
+    InstanceData d = batch.inst[S2L_INSTANCE_ID * 2];
+    InstanceData p = batch.inst[S2L_INSTANCE_ID * 2 + 1];
+    vec3 wp = d.pos_pad.xyz + quat_rot(d.quat, a_pos * d.scale_pad.xyz);
+    vec3 pp = p.pos_pad.xyz + quat_rot(p.quat, a_pos * p.scale_pad.xyz);
+    v_cur = vel.view_proj * vec4(wp, 1.0);
+    v_prev = vel.prev_view_proj * vec4(pp, 1.0);
+    gl_Position = vel.view_proj_jittered * vec4(wp, 1.0);
+}

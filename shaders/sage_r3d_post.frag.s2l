@@ -16,6 +16,8 @@
     float far_plane;
     float src_uv_x; /* M21: render width / HDR target width */
     float src_uv_y;
+    float sharpen; /* M22: 0..1 neighbourhood-limited sharpening after the TAA resolve */
+    float pad0;
 } pc;
 
 @s2l_in(0, vec2, v_uv)
@@ -71,6 +73,22 @@ void main() {
     vec2 inv_res = vec2(1.0) / max(vec2(pc.res_x, pc.res_y), vec2(1.0));
     vec2 px = inv_res * 2.5;
     vec3 hdr = texture(u_tex0, src_uv(v_uv)).rgb;
+    if (pc.sharpen > 0.0) {
+        /* Cross-neighbourhood unsharp mask limited to the local min/max (no ringing). */
+        vec2 t = 1.0 / vec2(textureSize(u_tex0, 0));
+        vec2 c = src_uv(v_uv);
+        vec2 s = vec2(pc.src_uv_x, pc.src_uv_y);
+        vec2 lo = 0.5 * t;
+        vec2 hi = s - 0.5 * t;
+        vec3 a = texture(u_tex0, clamp(c + vec2(t.x, 0.0), lo, hi)).rgb;
+        vec3 b = texture(u_tex0, clamp(c - vec2(t.x, 0.0), lo, hi)).rgb;
+        vec3 d = texture(u_tex0, clamp(c + vec2(0.0, t.y), lo, hi)).rgb;
+        vec3 e = texture(u_tex0, clamp(c - vec2(0.0, t.y), lo, hi)).rgb;
+        vec3 mn = min(hdr, min(min(a, b), min(d, e)));
+        vec3 mx = max(hdr, max(max(a, b), max(d, e)));
+        vec3 sharp = hdr + (hdr - 0.25 * (a + b + d + e)) * (2.0 * pc.sharpen);
+        hdr = clamp(sharp, mn, mx);
+    }
 
     vec3 bloom = bloom_tap(v_uv) * 0.24
                + bloom_tap(v_uv + vec2( px.x,  px.y)) * 0.11

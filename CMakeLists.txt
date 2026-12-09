@@ -401,7 +401,7 @@ target_compile_features(sage_sky PUBLIC c_std_99)
 set_target_properties(sage_sky PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_sky PUBLIC sage_asset sage_audio sage_ecs)
 
-add_library(sage_render3d STATIC src/sage_render3d.c src/sage_r3d_quality.c)
+add_library(sage_render3d STATIC src/sage_render3d.c src/sage_r3d_quality.c src/sage_r3d_temporal.c)
 target_include_directories(sage_render3d PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_render3d PUBLIC c_std_99)
 set_target_properties(sage_render3d PROPERTIES C_EXTENSIONS OFF)
@@ -806,6 +806,12 @@ if(NOT CMAKE_CROSSCOMPILING)
                 "S2L_SSS_SPECULAR_ONLY=1"
             --s2l shaders/r3d_ssss.frag frag
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_ssss.frag.s2l"
+            --s2l shaders/r3d_taa.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_taa.frag.s2l"
+            --s2l shaders/r3d_velocity.vert vert
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_velocity.vert.s2l"
+            --s2l shaders/r3d_velocity.frag frag
+                "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_velocity.frag.s2l"
             --s2l shaders/r3d_blur.vert vert
                 "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_blur.vert.s2l"
             --s2l shaders/r3d_blur.frag frag
@@ -935,6 +941,9 @@ if(NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_ssss.frag.s2l"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_blur.vert.s2l"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_blur.frag.s2l"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_taa.frag.s2l"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_velocity.vert.s2l"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_velocity.frag.s2l"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_depth.vert"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.vert"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_debug.frag"
@@ -1539,6 +1548,18 @@ if(SAGE_BUILD_TESTS)
         endif()
         add_test(NAME sage_m21_test
                  COMMAND sage_m21_test
+                     "${CMAKE_CURRENT_SOURCE_DIR}"
+                     "${CMAKE_CURRENT_BINARY_DIR}"
+                     "demo.sagepack")
+
+        add_executable(sage_m22_test tests/sage_m22_test.cpp)
+        target_compile_features(sage_m22_test PRIVATE cxx_std_17)
+        target_link_libraries(sage_m22_test PRIVATE sage_render3d sage_sky sage_rt sage_pack_lib sage_asset sage_material sage_gpu sage_platform)
+        if(TARGET sage_demo_pack)
+            add_dependencies(sage_m22_test sage_demo_pack)
+        endif()
+        add_test(NAME sage_m22_test
+                 COMMAND sage_m22_test
                      "${CMAKE_CURRENT_SOURCE_DIR}"
                      "${CMAKE_CURRENT_BINARY_DIR}"
                      "demo.sagepack")

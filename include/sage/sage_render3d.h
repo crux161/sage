@@ -207,6 +207,13 @@ typedef struct SageRender3DStats {
     uint32_t quality_reallocations;  /* Switches that had to (re)allocate GPU targets */
     int32_t dynres_suspended;        /* 1 while a volumetric pass pins the scale to 1.0 */
     uint64_t quality_target_bytes;   /* Renderer-owned profile targets currently allocated */
+    /* M22 temporal reconstruction */
+    int32_t taa_active;              /* 1 when this frame was jittered and temporally resolved */
+    int32_t taa_upscaling;           /* 1 when the resolve also reconstructed a lower internal resolution */
+    int32_t taa_history_valid;       /* 0 on frames that started a new history */
+    uint32_t taa_history_resets;     /* Cumulative history restarts */
+    uint32_t motion_objects;         /* Items drawn into the per-object motion target this frame */
+    float jitter_px[2];              /* Sub-pixel jitter applied this frame, in internal-resolution pixels */
 } SageRender3DStats;
 
 /* Optional shader bundle loaded from SAGEPAK2 via SageAssetManager. */
@@ -235,6 +242,12 @@ typedef struct SageRender3DShaders {
     SageShaderAssetView pbr_sss_diff_fs;
     SageShaderAssetView pbr_sss_spec_fs;
     SageShaderAssetView ssss_fs;
+    /* Optional M22 temporal shaders (zero = TAA/TAAU unavailable; profiles fall back to
+     * single-frame rendering with bilinear upscaling). velocity_* are only needed for
+     * per-object motion vectors. */
+    SageShaderAssetView taa_fs;      /* "shaders/r3d_taa.frag" (fullscreen, uses blur_vs) */
+    SageShaderAssetView velocity_vs; /* "shaders/r3d_velocity.vert" */
+    SageShaderAssetView velocity_fs; /* "shaders/r3d_velocity.frag" */
 } SageRender3DShaders;
 
 /* =========================================================================
@@ -249,7 +262,7 @@ typedef struct SageRender3DShaders {
  * and dynamic-resolution steps allocate nothing and build no pipelines (every
  * pipeline is created up front in sage_r3d_create()).
  * =========================================================================*/
-#define SAGE_R3D_QUALITY_PROFILE_VERSION 1u
+#define SAGE_R3D_QUALITY_PROFILE_VERSION 2u /* 2 = M22 temporal fields */
 #define SAGE_R3D_QUALITY_NAME_CAPACITY 32u
 #define SAGE_R3D_RENDER_SCALE_MIN 0.25f
 #define SAGE_R3D_DYNRES_SCALE_STEP 0.05f
@@ -283,8 +296,28 @@ typedef enum SageR3dQualityAdjust {
     SAGE_R3D_QUALITY_ADJ_RANGE = 1u << 0,         /* A value was clamped into its valid range */
     SAGE_R3D_QUALITY_ADJ_AO_UNAVAILABLE = 1u << 1, /* GTAO is not implemented yet: forced OFF */
     SAGE_R3D_QUALITY_ADJ_SSR_UNAVAILABLE = 1u << 2, /* SSR is not implemented yet: forced OFF */
-    SAGE_R3D_QUALITY_ADJ_FUTURE_TIER = 1u << 3     /* An M22-M25 tier was requested: forced OFF */
+    SAGE_R3D_QUALITY_ADJ_FUTURE_TIER = 1u << 3,    /* An unlanded M23-M25 tier (or FSR 2) was requested */
+    SAGE_R3D_QUALITY_ADJ_TEMPORAL = 1u << 4        /* Upscaler/motion settings made consistent with temporal_aa */
 } SageR3dQualityAdjust;
+
+/* M22 temporal anti-aliasing. */
+typedef enum SageR3dTemporalAA {
+    SAGE_R3D_TAA_OFF = 0, /* Single-frame rendering, no jitter */
+    SAGE_R3D_TAA_ON = 1   /* Halton jitter + YCoCg variance-clipped history resolve */
+} SageR3dTemporalAA;
+
+/* How a lower internal resolution reaches the output. */
+typedef enum SageR3dUpscaler {
+    SAGE_R3D_UPSCALE_BILINEAR = 0, /* Post samples the reduced image bilinearly */
+    SAGE_R3D_UPSCALE_TAAU = 1,     /* In-house temporal upscaling inside the TAA resolve (needs TAA) */
+    SAGE_R3D_UPSCALE_FSR2 = 2      /* Reserved: evaluated, not integrated; validated to TAAU */
+} SageR3dUpscaler;
+
+/* Source of the motion the TAA resolve reprojects history with. */
+typedef enum SageR3dMotionVectors {
+    SAGE_R3D_MOTION_CAMERA = 0,    /* Camera motion reconstructed from depth; no extra target (Mali tier) */
+    SAGE_R3D_MOTION_PER_OBJECT = 1 /* Plus an RGBA16F target for items given sage_r3d_submit_motion() */
+} SageR3dMotionVectors;
 
 typedef struct SageR3dQualityProfile {
     uint32_t version;   /* SAGE_R3D_QUALITY_PROFILE_VERSION */
@@ -314,14 +347,19 @@ typedef struct SageR3dQualityProfile {
     float dynres_max_scale;
     float dynres_target_gpu_ms;
 
-    /* Tiers reserved for M22-M25. Must stay 0 (off) until those milestones land. */
-    uint32_t temporal_aa;
-    uint32_t upscaler;
+    /* M22 temporal reconstruction */
+    uint32_t temporal_aa; /* SageR3dTemporalAA */
+    uint32_t upscaler;    /* SageR3dUpscaler; TAAU needs temporal_aa */
+
+    /* Tiers reserved for M23-M25. Must stay 0 (off) until those milestones land. */
     uint32_t depth_of_field;
     uint32_t motion_blur;
     uint32_t probe_gi;
     uint32_t decals;
-    uint32_t reserved0; /* Must be 0; keeps the struct free of padding */
+
+    uint32_t motion_vectors; /* SageR3dMotionVectors (used only with temporal_aa) */
+    float taa_sharpen;       /* 0..1 sharpening folded into the post pass after the resolve */
+    uint32_t reserved0;      /* Must be 0; keeps the struct free of padding */
 
     /* VRAM budget the profile is designed for (0 = use the device budget). */
     uint64_t vram_budget_bytes;
@@ -385,6 +423,82 @@ void sage_r3d_get_active_quality_profile(const SageRender3D* r3d, SageR3dQuality
 SageResult sage_r3d_reserve_quality_profiles(SageRender3D* r3d,
                                              const SageR3dQualityProfile* profiles,
                                              uint32_t count);
+
+/* =========================================================================
+ * M22 Temporal Foundation: jitter, motion vectors, TAA and temporal upscaling
+ *
+ * With temporal_aa on, the camera projection is offset by a Halton(2,3)
+ * sub-pixel jitter every frame and a resolve pass between the HDR scene and
+ * post accumulates an output-resolution history. Static geometry reprojects
+ * from depth and the previous frame's camera; items given a previous transform
+ * with sage_r3d_submit_motion() are also drawn into a per-object motion target
+ * when the profile asks for one. History is rejected on disocclusion (depth
+ * and motion) and clipped to the current neighbourhood's YCoCg variance box.
+ * When the internal resolution is below the output, the same resolve
+ * reconstructs the output resolution (TAAU).
+ * =========================================================================*/
+
+/* Phase count of the jitter sequence for a given upscale ratio (8 at native). */
+uint32_t sage_r3d_taa_phase_count(float render_scale);
+/* Halton(2,3) jitter for frame `index` of a `phase_count` cycle, in pixels in [-0.5, 0.5). */
+void sage_r3d_taa_jitter(uint32_t index, uint32_t phase_count, float out_px[2]);
+
+/* Gives the most recently submitted item its previous-frame transform, so a
+ * per-object motion profile reprojects it exactly. Call right after
+ * sage_r3d_submit_mesh() / sage_r3d_submit_mesh_mat(). */
+SageResult sage_r3d_submit_motion(SageRender3D* r3d, const SageTransform* prev_transform);
+
+/* Restarts the temporal history on the next frame (camera cuts, teleports). */
+void sage_r3d_reset_temporal_history(SageRender3D* r3d);
+
+/* Forces a sub-pixel offset (internal-resolution pixels) on frames without TAA;
+ * used to build supersampled references. enabled = 0 clears it. */
+void sage_r3d_set_subpixel_offset(SageRender3D* r3d, int32_t enabled, float x_px, float y_px);
+
+/* Buffers and matrices of the current temporal state, for consumers that reuse
+ * the history (e.g. SVGF reprojection of hybrid RT effects). Valid after a
+ * render; texture handles are owned by the renderer. */
+typedef struct SageR3dTemporalView {
+    int32_t active;              /* 1 when the last frame ran the TAA resolve */
+    int32_t history_valid;       /* 0 when the last frame restarted history */
+    SageGpuTexture history;      /* RGBA16F output-res: rgb = resolved HDR, a = linear view depth */
+    SageGpuTexture motion;       /* RGBA16F, render sub-rect: rg = prev_uv - cur_uv, b = view depth, a = 1 */
+    SageGpuTexture depth;        /* D32F scene depth, render sub-rect */
+    int32_t render_width, render_height; /* Rendered sub-rect of motion/depth */
+    int32_t target_width, target_height; /* Allocated size of motion/depth/history */
+    float view_proj[16];         /* Unjittered, this frame (graphics API convention) */
+    float prev_view_proj[16];    /* Unjittered, previous frame */
+    float rt_prev_view_proj[16]; /* Previous frame in sage_rt convention (GL clip, y up) */
+    float jitter_uv[2];          /* Offset applied this frame, in view-uv units */
+    uint32_t frame_index;
+} SageR3dTemporalView;
+
+void sage_r3d_get_temporal_view(const SageRender3D* r3d, SageR3dTemporalView* out_view);
+
+/* Pure C reference of the TAA/TAAU resolve. Runs the same algorithm as
+ * shaders/r3d_taa.frag on CPU float images; deterministic, used for golden
+ * images and as the Ink path. Images are row-major RGBA float, row 0 = uv.y 0. */
+typedef struct SageR3dTaaReferenceInput {
+    const float* color;        /* render_w x render_h RGBA (alpha ignored) */
+    const float* depth;        /* render_w x render_h raw depth in [0,1], NULL = all far plane */
+    const float* motion;       /* render_w x render_h RGBA per-object motion, NULL = camera only */
+    const float* history;      /* out_w x out_h RGBA previous output, NULL or !history_valid = restart */
+    int32_t render_w, render_h;
+    int32_t out_w, out_h;
+    float reproject[16];       /* prev_view_proj * inverse(view_proj), column-major, unjittered */
+    float jitter_uv[2];        /* This frame's offset in view-uv units */
+    float near_plane, far_plane;
+    int32_t gl_depth;          /* 1 = depth stored from [-1,1] NDC (GL), 0 = [0,1] (Vulkan) */
+    int32_t history_valid;
+    float exposure;            /* Post exposure; the resolve filters in a tonemapped domain (<= 0 = 1) */
+    float reserved;
+} SageR3dTaaReferenceInput;
+
+/* Writes out_w x out_h RGBA (rgb = resolved color, a = linear depth): the next history. */
+SageResult sage_r3d_taa_resolve_reference(const SageR3dTaaReferenceInput* in, float* out_history);
+
+/* Column-major 4x4 helpers used by the temporal path (exposed for hosts/tests). */
+int sage_mat4_inverse(const SageMat4* m, SageMat4* out);
 
 /* NULL disables the M20 volumetric pass and restores the direct HDR -> post path. */
 void sage_r3d_set_volumetric_pass(SageRender3D* r3d,

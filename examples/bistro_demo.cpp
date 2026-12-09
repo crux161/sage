@@ -142,6 +142,8 @@ struct BistroState {
     float quality_cycle_s; /* > 0 cycles all presets mid-shot */
     int dynres_off;
     float dynres_target_ms; /* > 0 overrides the preset's GPU-time target */
+    int taa_off;            /* M22 --no-taa: the preset's tiers without the temporal resolve */
+    float render_scale;     /* > 0: --render-scale= fixes the internal resolution (implies --no-dynres) */
     int q_idx;            /* Preset requested for the frame being built */
     int q_prev_idx;       /* Preset that rendered the frame whose dt we just measured */
     int q_switch_frames;  /* Remaining samples attributed to a switch */
@@ -167,6 +169,17 @@ static SageR3dQualityProfile bistro_profile(const BistroState* st, int idx) {
     (void)sage_r3d_quality_preset((SageR3dQualityPreset)idx, &q);
     if (st->dynres_off) q.dynamic_resolution = 0u;
     if (st->dynres_target_ms > 0.0f && q.dynamic_resolution) q.dynres_target_gpu_ms = st->dynres_target_ms;
+    if (st->taa_off) {
+        q.temporal_aa = SAGE_R3D_TAA_OFF;
+        q.upscaler = SAGE_R3D_UPSCALE_BILINEAR;
+        q.motion_vectors = SAGE_R3D_MOTION_CAMERA;
+        q.taa_sharpen = 0.0f;
+    }
+    if (st->render_scale > 0.0f) {
+        q.dynamic_resolution = 0u;
+        q.render_scale = st->render_scale;
+        q.dynres_min_scale = q.dynres_max_scale = st->render_scale;
+    }
     return q;
 }
 
@@ -1069,6 +1082,19 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
             return SAGE_ERR_NOT_FOUND;
         }
     }
+    /* M22 temporal shaders are optional: without them profiles render single-frame. */
+    {
+        static const char* kTaaNames[4] = {"shaders/r3d_blur.vert", "shaders/r3d_taa.frag",
+                                           "shaders/r3d_velocity.vert", "shaders/r3d_velocity.frag"};
+        SageShaderAssetView* tdst[4] = {&sh.blur_vs, &sh.taa_fs, &sh.velocity_vs, &sh.velocity_fs};
+        for (int i = 0; i < 4; ++i) {
+            SageAssetHandle h = 0u;
+            if (sage_asset_load(st->assets, kTaaNames[i], SAGE_ASSET_SHADER, &h) != SAGE_OK ||
+                sage_asset_get_shader(st->assets, h, tdst[i]) != SAGE_OK) {
+                *tdst[i] = SageShaderAssetView{};
+            }
+        }
+    }
     SageAssetHandle hui_vs = 0u, hui_fs = 0u;
     if (sage_asset_load(st->assets, "shaders/ui.vert", SAGE_ASSET_SHADER, &hui_vs) != SAGE_OK ||
         sage_asset_get_shader(st->assets, hui_vs, &st->sh_ui_vs) != SAGE_OK ||
@@ -1212,6 +1238,11 @@ extern "C" void bistro_shutdown(SageApp* app, void* ud) {
             std::printf("  Quality:        %u switches, %u reallocations, targets %.1f MiB\n",
                         last_stats.quality_switches, last_stats.quality_reallocations,
                         (double)last_stats.quality_target_bytes / (1024.0 * 1024.0));
+            std::printf("  Temporal:       TAA %s%s, render %dx%d, history %s, %u resets, %u motion objects\n",
+                        last_stats.taa_active ? "on" : "off", last_stats.taa_upscaling ? " (TAAU)" : "",
+                        last_stats.render_width, last_stats.render_height,
+                        last_stats.taa_history_valid ? "valid" : "invalid", last_stats.taa_history_resets,
+                        last_stats.motion_objects);
             if (st->q_recording && st->sample_count > st->q_first_sample + 1u) {
                 const float* rs = st->frame_ms_samples + st->q_first_sample;
                 uint32_t rn = st->sample_count - st->q_first_sample;
@@ -1277,6 +1308,8 @@ int main(int argc, char** argv) {
     float quality_cycle_s = 0.0f;
     int dynres_off = 0;
     float dynres_target_ms = 0.0f;
+    int taa_off = 0;
+    float render_scale = 0.0f;
 
     app_cfg.width = 1280;
     app_cfg.height = 720;
@@ -1332,6 +1365,10 @@ int main(int argc, char** argv) {
             dynres_target_ms = (float)std::atof(argv[i] + 19);
         } else if (std::strcmp(argv[i], "--no-dynres") == 0) {
             dynres_off = 1;
+        } else if (std::strcmp(argv[i], "--no-taa") == 0) {
+            taa_off = 1;
+        } else if (std::strncmp(argv[i], "--render-scale=", 15) == 0) {
+            render_scale = (float)std::atof(argv[i] + 15);
         } else if (std::strncmp(argv[i], "--gpu-budget-mib=", 17) == 0) {
             app_cfg.gpu_memory_budget_bytes = (uint64_t)std::atoll(argv[i] + 17) * 1024ull * 1024ull;
         } else if (std::strncmp(argv[i], "--bench-seconds=", 16) == 0) {
@@ -1414,6 +1451,8 @@ int main(int argc, char** argv) {
     state.quality_cycle_s = quality_cycle_s;
     state.dynres_off = dynres_off;
     state.dynres_target_ms = dynres_target_ms;
+    state.taa_off = taa_off;
+    state.render_scale = render_scale;
 
     const SageResult r = sage_app_run(app, bistro_init, bistro_frame, bistro_shutdown, &state);
     sage_app_destroy(app);

@@ -14,6 +14,8 @@ layout(push_constant) uniform SagePostPush {
     float far_plane;
     float src_uv_x; /* M21: render width / HDR target width */
     float src_uv_y;
+    float sharpen; /* M22: 0..1 neighbourhood-limited sharpening after the TAA resolve */
+    float pad0;
 } pc;
 
 layout(location = 0) out vec2 v_uv;

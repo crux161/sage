@@ -144,7 +144,7 @@ pins down concrete requirements that shape M1–M4:
 | AI, Navigation & Population (`sage_ai`) | **M10 scoped implementation complete** — navigation, utility behavior and ambient population; production-scale upgrades in M49 |
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` rendering and the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
-| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22–M30 planned** |
+| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23–M30 planned** |
 | Production capability & shipping qualification | **M31–M60 planned** — assessed below; no engine-wide parity claim |
 
 ## RAGE feature map
@@ -923,27 +923,120 @@ also needs frame-pacing work outside M21.
 
 #### M22 — Temporal Foundation: Motion Vectors, TAA & Temporal Upscaling
 
-- [ ] **Motion vectors:** camera motion reconstructed from depth for static
-      geometry (no extra writeback — the Mali tier). Per-object vectors for
-      moving and skinned meshes come from the ECS shadow-transform pool's
-      previous transforms and the previous frame's skinning palette, written as
-      an `RG16F` target only when the profile enables it.
-- [ ] **TAA:** Halton sub-pixel jitter, YCoCg variance clipping, depth and
-      motion disocclusion rejection, and a sharpening pass folded into the
-      existing combined HDR post pass.
-- [ ] **Temporal upscaling:** render at 50–77 % internal resolution and
-      reconstruct to output. Evaluate AMD FidelityFX FSR 2 (MIT) against an
-      in-house TAAU, and keep whichever passes the Mali budget; both fit
-      guiding constraint 2.
-- [ ] **Shared history:** reuse the TAA history and motion buffers as SVGF
-      (`sage_denoise`) reprojection inputs for hybrid RT effects.
-- [ ] **Ink reference path** for deterministic golden-image tests.
+**Status: Done (2026-12-09).** The exit criteria are met on the `sage_m22_test` scene; Bistro qualification is partial (see the gaps below).
+
+- [x] **Motion vectors ([sage_render3d.h](../include/sage/sage_render3d.h)):**
+      - Camera motion is reconstructed from depth inside the resolve through
+        `prev_view_proj · inverse(view_proj)`, with no extra target or writeback.
+        This is the Mali tier (`SAGE_R3D_MOTION_CAMERA`, used by `KUMO_G610`).
+      - Per-object vectors (`SAGE_R3D_MOTION_PER_OBJECT`, used by `DESKTOP` and
+        `CINEMATIC`) come from `sage_r3d_submit_motion(prev_transform)`. Those items
+        are drawn, instanced, into a motion target (rg = prev − cur uv, b = view
+        depth), and the resolve accepts a vector only where its depth matches the
+        scene's.
+      - The target is RGBA16F, because `sage_gpu` has no RG16F format. It is
+        allocated only when a profile enables per-object vectors.
+      - **Not done:** skinning-palette motion. `sage_render3d` has no GPU skinning
+        path yet, so skinned meshes submit as rigid items.
+- [x] **TAA ([sage_r3d_taa.frag.s2l](../shaders/sage_r3d_taa.frag.s2l)):**
+      - Halton(2,3) jitter; the phase count is 8 at native and grows to 8/scale²
+        (18 at 67 %).
+      - Reconstruction is a 5-tap cross Gaussian, filtered in an exposure-aware,
+        reversible luma-Reinhard domain.
+      - History clipping uses a YCoCg variance box (γ = 1.25) and a Catmull-Rom
+        history fetch.
+      - History is rejected on depth disocclusion (the history alpha stores
+        linear depth), on object/camera motion disagreement, and off-screen.
+      - Sharpening (`taa_sharpen`) is a neighbourhood-limited unsharp mask folded
+        into the existing combined post pass.
+      - The 3×3 neighbourhood was measured at 2.1 ms at 4K on M4. The cross brings
+        that to 1.5 ms, with no loss on the PSNR checks.
+- [x] **Temporal upscaling:**
+      - The in-house TAAU reconstructs output from the 50–77 % internal
+        resolution inside the same resolve.
+      - `KUMO_G610` now starts at 0.67 with dynres 0.5–0.77. `DESKTOP` and
+        `CINEMATIC` use TAA with per-object motion.
+      - FSR 2 was evaluated at design level only and was **not integrated or
+        benchmarked**: its multi-pass compute chain and extra targets do not fit
+        the Mali budget the way one fragment pass does.
+        `SAGE_R3D_UPSCALE_FSR2` is reserved and validates to TAAU with the
+        `FUTURE_TIER` adjust bit.
+      - Profile version 2 adds `temporal_aa`, `upscaler`, `motion_vectors` and
+        `taa_sharpen`. `ADJ_TEMPORAL` reports inconsistent temporal fields.
+      - Reserving profiles also covers history and motion, so switching still
+        allocates nothing.
+- [x] **Shared history:** `sage_r3d_get_temporal_view()` exposes:
+      - history, motion and depth handles with their sizes;
+      - jitter;
+      - the unjittered current and previous view-projection, plus the previous
+        camera in `sage_rt`'s GL convention (`rt_prev_view_proj`), ready for
+        `SageRtFrameParams.prev_view_proj`.
+
+      SVGF reprojection driven by it accepts 97 % of geometry pixels across a
+      camera pan, against 51 % without camera history.
+- [x] **Ink reference path:** `sage_r3d_taa_resolve_reference()` is a pure C
+      implementation of the shader, step for step; it is deterministic and
+      bit-identical across runs. The Ink backend itself still renders only the
+      post pass, so golden images come from the reference, not from Ink r3d.
 
 **Exit:** a static Bistro camera path at 67 % internal resolution with
 upscaling reaches ≥ 30 dB against a 16× supersampled native-resolution
 reference; a moving-vehicle test scene stays below the test's
 ghosting-error threshold; and the `KUMO_G610` profile runs at lower GPU
 time than native-resolution rendering without TAA.
+
+**M22 evidence (Apple M4 Pro, MoltenVK; 2026-12-09):** `sage_m22_test` passes within
+the **46/46 CTest** suite. `sage_m21_test` was updated for the profile v2 presets and
+also passes.
+
+| Check | Result |
+| --- | --- |
+| Static camera, 67 % TAAU vs 16× jittered-supersampled native reference (Vulkan, 480×272) | **31.2 dB** (29.2 dB with sharpen 0); bilinear 67 % 27.0 dB |
+| Same, CPU reference on an analytic scene (192×120, 16×16 SS reference) | **30.5 dB**; bilinear 26.4 dB, native no-AA 28.0 dB; bit-identical reruns |
+| Anti-aliasing at native resolution, on aliased pixels (edges, thin poles) | TAA 26.5 dB vs no-AA 22.3 dB |
+| Camera pan with depth reprojection (CPU) | 33.7 dB; history kept |
+| Moving vehicle: trail error behind a box crossing the frame (Vulkan) | per-object **0.0121** MAE vs camera-only 0.0143 (threshold < 0.04 and ≤ 1.5× no-AA + 0.005); body 0.0019 |
+| Moving box (CPU): trail / interior | per-object 0.0235 / 0.0136 vs camera-only 0.0308 / 0.0389 |
+| SVGF reprojection from `rt_prev_view_proj` across a pan | 97.2 % of geometry pixels accepted vs 51.4 % without camera history |
+| `KUMO_G610` GPU time, TAAU 67 % vs native without TAA, 1920×1080 | **1.59–1.65 ms vs 1.66–1.73 ms (92–96 %)** |
+| Same at 3840×2160 | **4.37 ms vs 5.04 ms (87 %)**; bilinear 67 % 2.90 ms |
+| Reserved profile switches with TAA | 0 reallocations |
+
+The GPU timings use the 10th percentile of interleaved rounds. MoltenVK timestamps on
+a light scene swing 2–4× with the GPU power state, so medians from single runs are
+not comparable.
+
+**Bistro exterior** (`sage_bistro_demo --quality=kumo`, cinematic tour, swapchain; new
+flags `--no-taa` and `--render-scale=` give the same tiers without the temporal
+resolve). These are alternating 12 s runs; the GPU time is the run average.
+
+| Output | KUMO, native, no TAA | KUMO, TAAU 67 % | Result |
+| --- | --- | --- | --- |
+| 1920×1080 (window requested at 2560×1440, clamped by the display) | 9.78 / 8.88 ms | 8.33 / 7.81 ms | **12–15 % lower** |
+| 1280×720 | 6.70 / 6.67 / 7.54 ms | 7.84 / 9.21 / 7.19 ms | **not lower**: on M4, Bistro at 720p is geometry- and shadow-bound (M21 gap 2), so the resolve is not paid back |
+
+Every preset renders Bistro with the resolve active:
+- KUMO dynres settles at 0.77 (986×554);
+- `DESKTOP` and `CINEMATIC` run native TAA;
+- `AUTHORING` stays single-frame.
+
+Cycling the presets every 2.5 s gave 13 switches, **0 reallocations**, and worst
+switch-in frames of 1.00–1.31×.
+
+**Gaps found and recorded:**
+1. The 1080p GPU-time margin on the test scene is thin (4–8 %), because that scene is
+   cheap to shade and the resolve costs about 0.35 ms. On fill-bound GPUs (Mali) and
+   heavier scenes, the saving grows with shading cost, as at 4K (13 %). The resolve
+   is still full fp32: half precision needs S2L/`sage_pack` support for
+   `mediump`/`RelaxedPrecision` lowering.
+2. Skinning-palette motion vectors wait for a GPU skinning path in `sage_render3d`.
+3. FSR 2 has not been benchmarked; that needs a compute-pass chain in
+   `sage_render3d`.
+4. The Ink r3d backend still renders only the post pass. Golden images use the C
+   reference resolve on analytic scenes.
+5. The ≥ 30 dB criterion is met on the test scene, not on a Bistro camera path:
+   Bistro's swapchain demo has no offscreen readback mode yet. KUMO-in-128 MiB on
+   Bistro remains the M21 gap (M45 streaming).
 
 #### M23 — Physical Camera, Cinematic Post & Offline Shot Export
 

@@ -1,0 +1,194 @@
+/*
+ * M22 TAA / TAAU resolve. Single-source S2L compiled offline to SPIR-V (Vulkan 1.2),
+ * GLSL 330 and ESSL 310. Fullscreen over the output-resolution history target.
+ *
+ * Specification: sage_r3d_taa_resolve_reference() in src/sage_r3d_temporal.c.
+ * Every step below mirrors that function in the same order; keep them in step.
+ *
+ *  1. Locate the output pixel in the jittered internal-resolution sample grid.
+ *  2. 5-tap cross Gaussian reconstruction of the current frame (upsamples for TAAU)
+ *     and YCoCg moments of the neighbourhood; closest-depth texel for motion.
+ *  3. Motion: per-object target when it belongs to that surface, else camera
+ *     reprojection from depth through prev_view_proj * inverse(view_proj).
+ *  4. Catmull-Rom history fetch; reject off-screen and depth-disoccluded history.
+ *  5. Clip history to the YCoCg variance box; feedback from sample confidence,
+ *     speed and object/camera motion disagreement; luma-weighted blend.
+ *  Output: rgb = resolved HDR, a = linear view depth (next frame's disocclusion test).
+ */
+@s2l_ubo(0, SageUbo0) {
+    mat4 reproject; /* prev_view_proj * inverse(view_proj), unjittered */
+    vec4 p0;        /* xy = internal render size (px), zw = output size (px) */
+    vec4 p1;        /* xy = jitter in view-uv units, z = near plane, w = far plane */
+    vec4 p2;        /* x = GL depth convention, y = history valid, z = per-object motion bound, w = exposure */
+} taa;
+
+@s2l_tex2d(1, u_cur)    /* HDR scene color, internal-resolution sub-rect of its target */
+@s2l_tex2d(2, u_depth)  /* Stored D32F scene depth, same sub-rect */
+@s2l_tex2d(3, u_hist)   /* Previous resolved history (output resolution) */
+@s2l_tex2d(4, u_motion) /* Per-object motion: rg = prev_uv - cur_uv, b = view depth, a = 1 */
+
+@s2l_in(0, vec2, v_uv)
+@s2l_frag_out(0, vec4, out_hist)
+
+vec3 rgb_to_ycocg(vec3 c) {
+    return vec3(0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+                0.5 * c.r - 0.5 * c.b,
+                -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);
+}
+
+vec3 ycocg_to_rgb(vec3 c) {
+    return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+}
+
+float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+
+vec3 fetch_rgb(ivec2 t) {
+    vec3 c = texelFetch(u_cur, t, 0).rgb;
+    c = max(c, vec3(0.0));
+    return min(c, vec3(65504.0));
+}
+
+float linear_depth(float raw) {
+    float n = taa.p1.z;
+    float f = taa.p1.w;
+    if (raw >= 0.99999) return f;
+    if (taa.p2.x > 0.5) {
+        float ndc = raw * 2.0 - 1.0;
+        return (2.0 * n * f) / max(f + n - ndc * (f - n), 1e-4);
+    }
+    return (n * f) / max(f - raw * (f - n), 1e-4);
+}
+
+vec3 history_catmull_rom(vec2 uv) {
+    vec2 size = taa.p0.zw;
+    vec2 p = uv * size;
+    vec2 c = floor(p - 0.5) + 0.5;
+    vec2 f = p - c;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+    vec2 w12 = w1 + w2;
+    vec2 o12 = w2 / w12;
+    vec2 inv = 1.0 / size;
+    vec2 t0 = (c - 1.0) * inv;
+    vec2 t12 = (c + o12) * inv;
+    vec2 t3 = (c + 2.0) * inv;
+    vec3 acc = vec3(0.0);
+    float ws = 0.0;
+    float wt;
+    wt = w12.x * w0.y;  acc += texture(u_hist, vec2(t12.x, t0.y)).rgb * wt;  ws += wt;
+    wt = w0.x * w12.y;  acc += texture(u_hist, vec2(t0.x, t12.y)).rgb * wt;  ws += wt;
+    wt = w12.x * w12.y; acc += texture(u_hist, vec2(t12.x, t12.y)).rgb * wt; ws += wt;
+    wt = w3.x * w12.y;  acc += texture(u_hist, vec2(t3.x, t12.y)).rgb * wt;  ws += wt;
+    wt = w12.x * w3.y;  acc += texture(u_hist, vec2(t12.x, t3.y)).rgb * wt;  ws += wt;
+    return max(acc / max(ws, 1e-6), vec3(0.0));
+}
+
+vec3 clip_aabb(vec3 h, vec3 mn, vec3 mx) {
+    vec3 c = 0.5 * (mn + mx);
+    vec3 e = 0.5 * (mx - mn) + vec3(1e-5);
+    vec3 v = h - c;
+    vec3 a = abs(v / e);
+    float m = max(a.x, max(a.y, a.z));
+    return (m <= 1.0) ? h : c + v / m;
+}
+
+/* Reversible luma-Reinhard domain (exposure-aware) the resolve filters in. */
+vec3 tm(vec3 c) { float e = taa.p2.w; return c * (e / (1.0 + e * luma(c))); }
+vec3 itm(vec3 c) { float e = taa.p2.w; return c / (e * max(1.0 - luma(c), 1e-4)); }
+
+void main() {
+    vec2 rsize = taa.p0.xy;
+    vec2 osize = taa.p0.zw;
+    ivec2 rmax = ivec2(rsize) - ivec2(1);
+    vec2 uo = (floor(v_uv * osize) + 0.5) / osize;
+
+    /* 1. Output pixel in the jittered render-texel grid. */
+    vec2 q = (uo + taa.p1.xy) * rsize - 0.5;
+    ivec2 cc = ivec2(floor(q + 0.5));
+
+    /* 2. 5-tap cross (mobile cost): Gaussian reconstruction + YCoCg moments in the
+     *    tonemapped domain, and the closest depth. */
+    vec3 sum = vec3(0.0);
+    vec3 m1 = vec3(0.0);
+    vec3 m2 = vec3(0.0);
+    vec3 nearest_c = vec3(0.0);
+    float wsum = 0.0;
+    float wpeak = 0.0;
+    float best_d2 = 1e9;
+    float best_raw = 2.0;
+    ivec2 best_t = cc;
+    ivec2 cross_o[5] = ivec2[5](ivec2(0, 0), ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+    for (int k = 0; k < 5; ++k) {
+        ivec2 t = clamp(cc + cross_o[k], ivec2(0), rmax);
+        vec2 d = vec2(t) - q;
+        float d2 = dot(d, d);
+        float w = exp(-2.29 * d2);
+        float raw = texelFetch(u_depth, t, 0).r;
+        vec3 c = tm(fetch_rgb(t));
+        vec3 y = rgb_to_ycocg(c);
+        sum += c * w;
+        wsum += w;
+        wpeak = max(wpeak, w);
+        if (d2 < best_d2) { best_d2 = d2; nearest_c = c; }
+        m1 += y;
+        m2 += y * y;
+        if (raw < best_raw) { best_raw = raw; best_t = t; }
+    }
+    vec3 cur = (wsum > 1e-4) ? sum / wsum : nearest_c;
+    best_raw = min(best_raw, 1.0);
+    float lin_closest = linear_depth(best_raw);
+
+    /* 3. Camera motion from depth; per-object motion on that surface. */
+    float ndc_z = (taa.p2.x > 0.5) ? best_raw * 2.0 - 1.0 : best_raw;
+    vec4 prev = taa.reproject * vec4(uo * 2.0 - 1.0, ndc_z, 1.0);
+    float pw = (abs(prev.w) < 1e-6) ? 1e-6 : prev.w;
+    vec2 mot = (prev.xy / pw) * 0.5 + 0.5 - uo;
+    /* reproject * (ndc, 1) is the previous clip position scaled by 1 / w_cur. */
+    float expected_depth = pw * lin_closest;
+    bool mismatch = false;
+    if (taa.p2.z > 0.5) {
+        vec4 mv = texelFetch(u_motion, best_t, 0);
+        if (mv.a > 0.5 && abs(mv.b - lin_closest) <= 0.02 * lin_closest + 0.05) {
+            mot = mv.rg;
+            expected_depth = -1.0;
+        }
+        /* 3b. Motion disocclusion: a neighbouring object moves differently. */
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                vec4 nv = texelFetch(u_motion, clamp(cc + ivec2(dx, dy), ivec2(0), rmax), 0);
+                vec2 e = (nv.rg - mot) * osize;
+                if (nv.a > 0.5 && dot(e, e) > 4.0) mismatch = true;
+            }
+        }
+    }
+
+    /* 4. History fetch and depth disocclusion. */
+    vec2 hu = uo + mot;
+    bool reject = (taa.p2.y < 0.5) || hu.x < 0.0 || hu.x > 1.0 || hu.y < 0.0 || hu.y > 1.0;
+    vec3 hist = cur;
+    if (!reject) {
+        ivec2 ht = clamp(ivec2(floor(hu * osize)), ivec2(0), ivec2(osize) - ivec2(1));
+        float hist_depth = texelFetch(u_hist, ht, 0).a;
+        hist = tm(history_catmull_rom(hu));
+        if (expected_depth > 0.0 && hist_depth > 0.0 &&
+            abs(hist_depth - expected_depth) > 0.10 * expected_depth + 0.05) {
+            reject = true;
+        }
+    }
+
+    /* 5. Variance clip, feedback, blend; back to linear HDR. */
+    vec3 mu = m1 / 5.0;
+    vec3 sigma = sqrt(max(m2 / 5.0 - mu * mu, vec3(0.0)));
+    hist = ycocg_to_rgb(clip_aabb(rgb_to_ycocg(hist), mu - 1.25 * sigma, mu + 1.25 * sigma));
+    hist = max(hist, vec3(0.0));
+
+    float alpha = 0.04 + (0.16 - 0.04) * clamp(wpeak, 0.0, 1.0);
+    alpha += min(length(mot * osize) * 0.004, 0.15);
+    if (mismatch) alpha = max(alpha, 0.5);
+    if (reject) alpha = 1.0;
+
+    vec3 res = itm(mix(hist, cur, alpha));
+    out_hist = vec4(min(res, vec3(65504.0)), lin_closest);
+}

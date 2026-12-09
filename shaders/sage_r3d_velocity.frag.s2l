@@ -1,0 +1,10 @@
+/* M22 per-object motion: rg = prev_uv - cur_uv (view-uv units), b = view depth, a = 1 (valid). */
+@s2l_in(0, vec4, v_cur)
+@s2l_in(1, vec4, v_prev)
+@s2l_frag_out(0, vec4, out_motion)
+
+void main() {
+    vec2 c = (v_cur.xy / v_cur.w) * 0.5 + 0.5;
+    vec2 p = (v_prev.xy / v_prev.w) * 0.5 + 0.5;
+    out_motion = vec4(p - c, v_cur.w, 1.0);
+}

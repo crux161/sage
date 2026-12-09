@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * SAGE M21 render quality profiles: presets, validation, target sizing and the
- * dynamic-resolution controller. Pure C99 with no GPU or OS dependencies; the
+ * dynamic-resolution controller (M22 adds the temporal fields). Pure C99 with no GPU or OS dependencies; the
  * renderer integration lives in sage_render3d.c.
  */
 #include "sage/sage_render3d.h"
@@ -41,6 +41,10 @@ static SageR3dQualityProfile q_base(SageR3dQualityPreset preset, const char* nam
     p.dynres_min_scale = 1.0f;
     p.dynres_max_scale = 1.0f;
     p.dynres_target_gpu_ms = 0.0f;
+    p.temporal_aa = SAGE_R3D_TAA_OFF;
+    p.upscaler = SAGE_R3D_UPSCALE_BILINEAR;
+    p.motion_vectors = SAGE_R3D_MOTION_CAMERA;
+    p.taa_sharpen = 0.0f;
     return p;
 }
 
@@ -57,15 +61,26 @@ SageResult sage_r3d_quality_preset(SageR3dQualityPreset preset, SageR3dQualityPr
         p.sss_tier = SAGE_SSS_TIER_MOBILE_ONTILE;
         p.transmission = SAGE_R3D_RES_QUARTER;
         p.clouds = SAGE_R3D_RES_QUARTER;
+        /* M22: render at 50-77 % and reconstruct the output with TAAU; camera
+         * motion from depth only, so no motion target is written. */
+        p.temporal_aa = SAGE_R3D_TAA_ON;
+        p.upscaler = SAGE_R3D_UPSCALE_TAAU;
+        p.motion_vectors = SAGE_R3D_MOTION_CAMERA;
+        p.taa_sharpen = 0.25f;
+        p.render_scale = 0.67f;
         p.dynamic_resolution = 1u;
         p.dynres_min_scale = 0.5f;
-        p.dynres_max_scale = 1.0f;
+        p.dynres_max_scale = 0.77f;
         p.dynres_target_gpu_ms = 30.0f;
         p.vram_budget_bytes = SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES;
         break;
     case SAGE_R3D_QUALITY_DESKTOP:
         /* Desktop gameplay: 60 Hz target (16.67 ms) with ~10 % headroom. */
         p = q_base(preset, "desktop");
+        p.temporal_aa = SAGE_R3D_TAA_ON;
+        p.upscaler = SAGE_R3D_UPSCALE_TAAU;
+        p.motion_vectors = SAGE_R3D_MOTION_PER_OBJECT;
+        p.taa_sharpen = 0.2f;
         p.dynamic_resolution = 1u;
         p.dynres_min_scale = 0.67f;
         p.dynres_max_scale = 1.0f;
@@ -81,9 +96,14 @@ SageResult sage_r3d_quality_preset(SageR3dQualityPreset preset, SageR3dQualityPr
         p.transmission = SAGE_R3D_RES_FULL;
         p.clouds = SAGE_R3D_RES_FULL;
         p.rt_tier = SAGE_R3D_RT_HYBRID;
+        p.temporal_aa = SAGE_R3D_TAA_ON;
+        p.upscaler = SAGE_R3D_UPSCALE_TAAU;
+        p.motion_vectors = SAGE_R3D_MOTION_PER_OBJECT;
+        p.taa_sharpen = 0.15f;
         break;
     case SAGE_R3D_QUALITY_AUTHORING:
-        /* SAGE-Lab previews: desktop tiers, fixed resolution for repeatable images. */
+        /* SAGE-Lab previews: desktop tiers, fixed resolution and no temporal
+         * history, so every frame is a repeatable single-frame image. */
         p = q_base(preset, "authoring");
         p.vram_budget_bytes = 2048ull * 1024ull * 1024ull;
         break;
@@ -192,8 +212,22 @@ SageResult sage_r3d_quality_validate(const SageR3dQualityProfile* in,
         p.dynres_min_scale = p.render_scale;
         p.dynres_max_scale = p.render_scale;
     }
-    q_force_off(&p.temporal_aa, SAGE_R3D_QUALITY_ADJ_FUTURE_TIER, &adj);
-    q_force_off(&p.upscaler, SAGE_R3D_QUALITY_ADJ_FUTURE_TIER, &adj);
+    p.temporal_aa = q_clamp_u(p.temporal_aa, 0u, (uint32_t)SAGE_R3D_TAA_ON, &adj);
+    p.upscaler = q_clamp_u(p.upscaler, 0u, (uint32_t)SAGE_R3D_UPSCALE_FSR2, &adj);
+    if (p.upscaler == (uint32_t)SAGE_R3D_UPSCALE_FSR2) {
+        /* FSR 2 was evaluated but not integrated (see ROADMAP M22). */
+        p.upscaler = (uint32_t)SAGE_R3D_UPSCALE_TAAU;
+        adj |= SAGE_R3D_QUALITY_ADJ_FUTURE_TIER;
+    }
+    p.motion_vectors = q_clamp_u(p.motion_vectors, 0u, (uint32_t)SAGE_R3D_MOTION_PER_OBJECT, &adj);
+    p.taa_sharpen = q_clamp_f(p.taa_sharpen, 0.0f, 1.0f, &adj);
+    if (!p.temporal_aa &&
+        (p.upscaler != (uint32_t)SAGE_R3D_UPSCALE_BILINEAR || p.motion_vectors != 0u || p.taa_sharpen != 0.0f)) {
+        p.upscaler = (uint32_t)SAGE_R3D_UPSCALE_BILINEAR;
+        p.motion_vectors = (uint32_t)SAGE_R3D_MOTION_CAMERA;
+        p.taa_sharpen = 0.0f;
+        adj |= SAGE_R3D_QUALITY_ADJ_TEMPORAL;
+    }
     q_force_off(&p.depth_of_field, SAGE_R3D_QUALITY_ADJ_FUTURE_TIER, &adj);
     q_force_off(&p.motion_blur, SAGE_R3D_QUALITY_ADJ_FUTURE_TIER, &adj);
     q_force_off(&p.probe_gi, SAGE_R3D_QUALITY_ADJ_FUTURE_TIER, &adj);
@@ -251,6 +285,13 @@ uint64_t sage_r3d_quality_target_bytes(const SageR3dQualityProfile* profile,
     if (profile->sss_tier != SAGE_SSS_TIER_MOBILE_ONTILE) {
         need_stored_depth = 1;
         bytes += w * h * 8u; /* SSSS ping RGBA16F */
+    }
+    if (profile->temporal_aa) {
+        need_stored_depth = 1;
+        bytes += 2u * w * h * 8u; /* Ping-pong RGBA16F output-resolution history */
+        if (profile->motion_vectors == (uint32_t)SAGE_R3D_MOTION_PER_OBJECT) {
+            bytes += w * h * 8u; /* RGBA16F per-object motion (its depth reuses the transient HDR depth) */
+        }
     }
     if (need_stored_depth) bytes += w * h * 4u;
     return bytes;

@@ -99,14 +99,15 @@ static void test_presets_and_validation() {
     CHECK(sage_r3d_quality_validate(&bad, &out, &adj) == SAGE_ERR_ARGUMENT);
     CHECK(sage_r3d_quality_validate(nullptr, &out, &adj) == SAGE_ERR_ARGUMENT);
 
-    /* Unavailable GTAO / SSR and reserved M22-M25 tiers are forced off and reported */
+    /* Unavailable GTAO / SSR and reserved M23-M25 tiers are forced off and reported
+     * (temporal_aa landed in M22 and is exercised by sage_m22_test). */
     bad = desk;
     bad.ambient_occlusion = SAGE_R3D_RES_HALF;
     bad.reflections = SAGE_R3D_RES_FULL;
-    bad.temporal_aa = 1u;
+    bad.depth_of_field = 1u;
     bad.decals = 2u;
     CHECK(sage_r3d_quality_validate(&bad, &out, &adj) == SAGE_OK);
-    CHECK(out.ambient_occlusion == 0u && out.reflections == 0u && out.temporal_aa == 0u && out.decals == 0u);
+    CHECK(out.ambient_occlusion == 0u && out.reflections == 0u && out.depth_of_field == 0u && out.decals == 0u);
     CHECK((adj & SAGE_R3D_QUALITY_ADJ_AO_UNAVAILABLE) != 0u);
     CHECK((adj & SAGE_R3D_QUALITY_ADJ_SSR_UNAVAILABLE) != 0u);
     CHECK((adj & SAGE_R3D_QUALITY_ADJ_FUTURE_TIER) != 0u);
@@ -145,7 +146,8 @@ static void test_target_estimates() {
     std::printf("[m21] 1080p target bytes: kumo %.1f MiB, desktop %.1f MiB, cinematic %.1f MiB\n",
                 kumo / 1048576.0, desk / 1048576.0, cine / 1048576.0);
     CHECK(kumo > 0u && kumo < desk && desk < cine);
-    CHECK(kumo < SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES / 2u);
+    /* M22 adds the 2x RGBA16F TAAU history; KUMO targets still leave > 1/3 of 128 MiB for assets. */
+    CHECK(kumo < SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES * 2u / 3u);
     CHECK(sage_r3d_quality_target_bytes(nullptr, W, H, 0) == 0u);
     /* Swapchain output does not need an offscreen RGBA8 target */
     CHECK(sage_r3d_quality_target_bytes(&d, W, H, 1) + (uint64_t)W * H * 4u == desk);
@@ -335,6 +337,9 @@ static bool load_assets(SageAssetManager* mgr, Assets* out) {
         { "shaders/r3d_pbr_sss_diff.frag", &out->shaders.pbr_sss_diff_fs },
         { "shaders/r3d_pbr_sss_spec.frag", &out->shaders.pbr_sss_spec_fs },
         { "shaders/r3d_ssss.frag",         &out->shaders.ssss_fs },
+        { "shaders/r3d_taa.frag",          &out->shaders.taa_fs },
+        { "shaders/r3d_velocity.vert",     &out->shaders.velocity_vs },
+        { "shaders/r3d_velocity.frag",     &out->shaders.velocity_fs },
         { "shaders/r3d_blur.vert",         &out->shaders.blur_vs },
         { "shaders/r3d_blur.frag",         &out->shaders.blur_fs },
         { "shaders/r3d_debug.vert",        &out->shaders.debug_vs },
@@ -538,7 +543,8 @@ static void test_vulkan(const Assets& assets, SageMaterialLib* lib, const SageSk
                         sage_r3d_quality_preset_name(p), luma, mae, st.draw_calls,
                         st.quality_target_bytes / 1048576.0);
             CHECK(st.quality_preset == (uint32_t)p);
-            CHECK(st.render_width == W && st.render_height == H);
+            CHECK(st.render_width == (int32_t)(W * q.render_scale + 0.5f) &&
+                  st.render_height == (int32_t)(H * q.render_scale + 0.5f));
             CHECK(luma > 0.05 && luma < 0.95);
             CHECK(mae < 0.08); /* same scene, different tiers */
         }
