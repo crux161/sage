@@ -218,6 +218,11 @@ void sage_audio_music_position(const SageAudioMixer* mixer,
 SageResult sage_audio_music_start(SageAudioMixer* mixer, int restart_transport);
 SageResult sage_audio_music_pause(SageAudioMixer* mixer);
 
+/* S5 editor helpers: mute silences output while transport/state keep advancing
+ * (pair with sage_app_set_paused for play-in-editor silence). */
+void sage_audio_set_muted(SageAudioMixer* mixer, int32_t muted);
+int32_t sage_audio_is_muted(const SageAudioMixer* mixer);
+
 /* Events map names to one-shot or spatialized clips; event names are unique in a mixer. */
 SageResult sage_audio_event_create(SageAudioMixer* mixer,
                                    const char* name,

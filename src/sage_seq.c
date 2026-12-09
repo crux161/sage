@@ -21,6 +21,12 @@ struct SageSequencer {
     uint32_t cam_key_count;
     SageSeqCue cues[SAGE_SEQ_MAX_CUES];
     uint32_t cue_count;
+    SageSeqVolumeTrack volume_tracks[SAGE_SEQ_MAX_VOLUME_TRACKS];
+    uint32_t volume_track_count;
+    SageSeqVolumeState volume_pending[SAGE_SEQ_MAX_VOLUME_TRACKS];
+    uint32_t volume_pending_count, volume_pending_index;
+    int32_t volume_pending_active, volume_job_active;
+    SageJobPool *volume_jobs;
 
     float duration_s;
     float time_s;
@@ -60,21 +66,128 @@ SageSequencer* sage_seq_create(const SageAllocator* allocator) {
     return seq;
 }
 
+static void seq_drain_volumes(SageSequencer *seq) {
+    if (seq->volume_job_active)
+        (void)sage_volume_wait(seq->volume_pending[seq->volume_pending_index].player);
+    seq->volume_pending_active = seq->volume_job_active = 0;
+}
+
 void sage_seq_destroy(SageSequencer* seq) {
     if (!seq) return;
+    seq_drain_volumes(seq);
     SageAllocator alloc = seq->allocator;
     sage_free(&alloc, seq);
 }
 
 void sage_seq_clear(SageSequencer* seq) {
     if (!seq) return;
+    seq_drain_volumes(seq);
     seq->cam_key_count = 0u;
     seq->cue_count = 0u;
+    seq->volume_track_count = 0u;
     seq->duration_s = 0.0f;
     seq->time_s = 0.0f;
     seq->loop = 0;
     seq->playing = 0;
     seq->finished = 0;
+}
+
+SageResult sage_seq_add_volume_track(SageSequencer *seq, const SageSeqVolumeTrack *t) {
+    if (!seq || !t || !t->player || !isfinite(t->start_s) || !isfinite(t->end_s) ||
+        !isfinite(t->source_offset_s) || !isfinite(t->playback_rate) ||
+        !isfinite(t->fade_in_s) || !isfinite(t->fade_out_s) || !isfinite(t->gain) ||
+        t->start_s < 0 || t->end_s <= t->start_s || t->source_offset_s < 0 ||
+        t->playback_rate <= 0 || t->playback_rate > 1000 || t->fade_in_s < 0 ||
+        t->fade_out_s < 0 || t->gain < 0 || t->gain > 1)
+        return SAGE_ERR_ARGUMENT;
+    if (seq->volume_pending_active) return SAGE_ERR_BUSY;
+    if (seq->volume_track_count == SAGE_SEQ_MAX_VOLUME_TRACKS) return SAGE_ERR_LIMIT;
+    for (uint32_t i = 0; i < seq->volume_track_count; ++i)
+        if (seq->volume_tracks[i].player == t->player) return SAGE_ERR_ARGUMENT;
+    seq->volume_tracks[seq->volume_track_count++] = *t;
+    return SAGE_OK;
+}
+static uint32_t seq_volume_states(const SageSequencer *seq, SageSeqVolumeState *states) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < seq->volume_track_count; ++i) {
+        const SageSeqVolumeTrack *t = seq->volume_tracks + i;
+        double local = (double)seq->time_s - t->start_s;
+        double duration = (double)t->end_s - t->start_s;
+        if (local < 0 || local >= duration) continue;
+        double fade = 1;
+        if (t->fade_in_s > 0) fade = fmin(fade, local / t->fade_in_s);
+        if (t->fade_out_s > 0) fade = fmin(fade, (duration - local) / t->fade_out_s);
+        if (fade * t->gain <= 0) continue;
+        states[n].player = t->player;
+        states[n].track_index = i;
+        states[n].weight = (float)(fade * t->gain);
+        states[n].source_time_s = t->source_offset_s + local * t->playback_rate;
+        ++n;
+    }
+    return n;
+}
+SageResult sage_seq_eval_volumes(SageSequencer *seq, SageSeqVolumeState *out,
+                                uint32_t capacity, uint32_t *count) {
+    if (count) *count = 0;
+    if (!seq || !count || (!out && capacity)) return SAGE_ERR_ARGUMENT;
+    if (seq->volume_pending_active) return SAGE_ERR_BUSY;
+    SageSeqVolumeState pending[SAGE_SEQ_MAX_VOLUME_TRACKS];
+    uint32_t n = seq_volume_states(seq, pending);
+    if (n > capacity) return SAGE_ERR_LIMIT;
+    for (uint32_t i = 0; i < n; ++i) {
+        SageResult r = sage_volume_seek(pending[i].player, pending[i].source_time_s,
+                                       seq->volume_tracks[pending[i].track_index].loop);
+        if (r != SAGE_OK) return r;
+    }
+    if (n) memcpy(out, pending, n * sizeof(*out));
+    *count = n;
+    return SAGE_OK;
+}
+SageResult sage_seq_prepare_volumes_async(SageSequencer *seq, SageJobPool *pool) {
+    if (!seq || !pool) return SAGE_ERR_ARGUMENT;
+    if (seq->volume_pending_active) return SAGE_ERR_BUSY;
+    seq->volume_pending_count = seq_volume_states(seq, seq->volume_pending);
+    seq->volume_pending_index = 0;
+    seq->volume_jobs = pool;
+    seq->volume_pending_active = 1;
+    seq->volume_job_active = 0;
+    if (seq->volume_pending_count) {
+        SageSeqVolumeState *state = seq->volume_pending;
+        SageResult r = sage_volume_seek_async(state->player, state->source_time_s,
+            seq->volume_tracks[state->track_index].loop, pool);
+        if (r == SAGE_OK) seq->volume_job_active = 1;
+        else if (r != SAGE_ERR_BUSY) { seq->volume_pending_active = 0; return r; }
+    }
+    return SAGE_OK;
+}
+SageResult sage_seq_poll_volumes(SageSequencer *seq, SageSeqVolumeState *out,
+                                uint32_t capacity, uint32_t *count) {
+    if (count) *count = 0;
+    if (!seq || !count || (!out && capacity)) return SAGE_ERR_ARGUMENT;
+    if (!seq->volume_pending_active) return SAGE_ERR_NOT_FOUND;
+    if (capacity < seq->volume_pending_count) return SAGE_ERR_LIMIT;
+    while (seq->volume_pending_index < seq->volume_pending_count) {
+        SageSeqVolumeState *state = seq->volume_pending + seq->volume_pending_index;
+        if (seq->volume_job_active) {
+            SageResult r = sage_volume_poll(state->player);
+            if (r == SAGE_ERR_BUSY) return r;
+            seq->volume_job_active = 0;
+            if (r != SAGE_OK) { seq->volume_pending_active = 0; return r; }
+            ++seq->volume_pending_index;
+        } else {
+            SageResult r = sage_volume_seek_async(state->player, state->source_time_s,
+                seq->volume_tracks[state->track_index].loop, seq->volume_jobs);
+            if (r == SAGE_ERR_BUSY) return r;
+            if (r != SAGE_OK) { seq->volume_pending_active = 0; return r; }
+            seq->volume_job_active = 1;
+            return SAGE_ERR_BUSY;
+        }
+    }
+    if (seq->volume_pending_count)
+        memcpy(out, seq->volume_pending, seq->volume_pending_count * sizeof(*out));
+    *count = seq->volume_pending_count;
+    seq->volume_pending_active = 0;
+    return SAGE_OK;
 }
 
 void sage_seq_set_duration(SageSequencer* seq, float duration_s, int32_t loop) {
@@ -574,6 +687,70 @@ SageResult sage_checkpoint_load_bin1(const uint8_t* bytes,
                 seq_copy_str(v->str_val, sizeof(v->str_val), sval);
             }
         }
+    }
+    return SAGE_OK;
+}
+
+/* =========================================================================
+ * S5 deterministic tick snapshots (playhead + cue-fired flags).
+ * =========================================================================*/
+#define SAGE_SEQ_SNAP_MAGIC "SAGESEQ1"
+#define SAGE_SEQ_SNAP_VERSION 1u
+
+SageResult sage_seq_snapshot(const SageSequencer* seq,
+                             const SageAllocator* allocator,
+                             uint8_t** out_bytes, size_t* out_size) {
+    size_t total;
+    uint8_t* buf;
+    size_t off = 0u;
+    uint32_t version = SAGE_SEQ_SNAP_VERSION;
+    uint32_t i;
+
+    if (!seq || !out_bytes || !out_size) return SAGE_ERR_ARGUMENT;
+    *out_bytes = NULL;
+    *out_size = 0u;
+    total = 8u + 4u + 4u * 2u + 4u * 3u + 4u + (size_t)seq->cue_count * 4u;
+    buf = (uint8_t*)sage_alloc(allocator, total);
+    if (!buf) return SAGE_ERR_NOMEM;
+
+    memcpy(buf + off, SAGE_SEQ_SNAP_MAGIC, 8u); off += 8u;
+    memcpy(buf + off, &version, 4u); off += 4u;
+    memcpy(buf + off, &seq->duration_s, 4u); off += 4u;
+    memcpy(buf + off, &seq->time_s, 4u); off += 4u;
+    memcpy(buf + off, &seq->loop, 4u); off += 4u;
+    memcpy(buf + off, &seq->playing, 4u); off += 4u;
+    memcpy(buf + off, &seq->finished, 4u); off += 4u;
+    memcpy(buf + off, &seq->cue_count, 4u); off += 4u;
+    for (i = 0u; i < seq->cue_count; ++i) {
+        memcpy(buf + off, &seq->cues[i].fired, 4u);
+        off += 4u;
+    }
+    *out_bytes = buf;
+    *out_size = off;
+    return SAGE_OK;
+}
+
+SageResult sage_seq_restore(SageSequencer* seq, const uint8_t* bytes, size_t size) {
+    size_t off = 8u;
+    uint32_t version = 0u;
+    uint32_t cue_count = 0u;
+    uint32_t i;
+
+    if (!seq || !bytes || size < 32u || memcmp(bytes, SAGE_SEQ_SNAP_MAGIC, 8u) != 0)
+        return SAGE_ERR_ARGUMENT;
+    memcpy(&version, bytes + off, 4u); off += 4u;
+    if (version != SAGE_SEQ_SNAP_VERSION) return SAGE_ERR_ARGUMENT;
+    memcpy(&seq->duration_s, bytes + off, 4u); off += 4u;
+    memcpy(&seq->time_s, bytes + off, 4u); off += 4u;
+    memcpy(&seq->loop, bytes + off, 4u); off += 4u;
+    memcpy(&seq->playing, bytes + off, 4u); off += 4u;
+    memcpy(&seq->finished, bytes + off, 4u); off += 4u;
+    memcpy(&cue_count, bytes + off, 4u); off += 4u;
+    if (cue_count != seq->cue_count || size != off + (size_t)cue_count * 4u)
+        return SAGE_ERR_ARGUMENT;
+    for (i = 0u; i < cue_count; ++i) {
+        memcpy(&seq->cues[i].fired, bytes + off, 4u);
+        off += 4u;
     }
     return SAGE_OK;
 }

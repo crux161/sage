@@ -1587,3 +1587,452 @@ extern "C" uint64_t sage_phys_world_pose_hash64(const SagePhysicsWorld* physics)
 extern "C" SageResult sage_phys_last_error(const SagePhysicsWorld* physics) {
     return physics ? physics->last_error : SAGE_ERR_ARGUMENT;
 }
+
+/* =========================================================================
+ * S5 deterministic tick snapshots (Bullet3: per-body dynamic state)
+ * =========================================================================*/
+#include "sage/sage_platform.h"
+
+namespace {
+
+uint64_t bullet_snap_fnv(const void* data, size_t size, uint64_t seed) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 0xcbf29ce484222325ull ^ seed;
+    for (size_t i = 0u; i < size; ++i) {
+        h ^= p[i];
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+uint64_t bullet_body_fingerprint(const SagePhysicsWorld* physics) {
+    uint64_t h = 0u;
+    for (uint32_t i = 0u; i < physics->record_count; ++i) {
+        const BodyRecord* r = physics->records[i];
+        h = bullet_snap_fnv(&r->entity, sizeof(r->entity), h);
+        h = bullet_snap_fnv(&r->handle, sizeof(r->handle), h);
+    }
+    return h;
+}
+
+void* bullet_snap_alloc(const SageAllocator* a, size_t n) {
+    if (a && a->alloc) return a->alloc(n, a->user_data);
+    return std::malloc(n ? n : 1u);
+}
+
+void bullet_snap_free(const SageAllocator* a, void* p) {
+    if (!p) return;
+    if (a && a->free) a->free(p, a->user_data);
+    else std::free(p);
+}
+
+void bullet_put32(uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4u); }
+void bullet_put64(uint8_t* p, uint64_t v) { std::memcpy(p, &v, 8u); }
+uint32_t bullet_get32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4u); return v; }
+uint64_t bullet_get64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8u); return v; }
+
+/* Per body: entity u32, pos 3f, basis matrix 9f (row-major), linvel 3f,
+ * angvel 3f, activation i32, friction f32, restitution f32,
+ * deactivationTime f32 = 92 bytes.
+ * The basis matrix is Bullet's canonical rotation storage; snapshotting it
+ * directly (instead of getRotation(), which re-derives a lossy quaternion)
+ * guarantees bit-exact restore. */
+constexpr size_t kBulletBodySnapBytes = 92u;
+constexpr size_t kBulletConstraintSnapBytes = 16u;
+/* Per contact: 35 doubles (points/normal/impulses/friction dirs) + 6 i32. */
+constexpr size_t kBulletContactSnapBytes = 35u * 8u + 6u * 4u;
+
+void bullet_putf64(uint8_t* p, double v) { std::memcpy(p, &v, 8u); }
+double bullet_getf64(const uint8_t* p) { double v; std::memcpy(&v, p, 8u); return v; }
+
+constexpr size_t kBulletManifoldHeaderBytes = 24u;
+
+/* Serializes one persistent manifold (warm-start contact cache). */
+void bullet_snap_manifold(uint8_t* dst, const btPersistentManifold* m,
+                          uint32_t entity0, uint32_t entity1) {
+    bullet_put32(dst, entity0);
+    bullet_put32(dst + 4, entity1);
+    int n = m->getNumContacts();
+    bullet_put32(dst + 8, (uint32_t)n);
+    bullet_put32(dst + 12, (uint32_t)m->m_companionIdA);
+    bullet_put32(dst + 16, (uint32_t)m->m_companionIdB);
+    bullet_put32(dst + 20, (uint32_t)m->m_index1a);
+    size_t off = kBulletManifoldHeaderBytes;
+    for (int j = 0; j < n; ++j) {
+        const btManifoldPoint& pt = m->getContactPoint(j);
+        double vals[35] = {
+            (double)pt.m_localPointA.x(), (double)pt.m_localPointA.y(), (double)pt.m_localPointA.z(),
+            (double)pt.m_localPointB.x(), (double)pt.m_localPointB.y(), (double)pt.m_localPointB.z(),
+            (double)pt.m_positionWorldOnB.x(), (double)pt.m_positionWorldOnB.y(), (double)pt.m_positionWorldOnB.z(),
+            (double)pt.m_positionWorldOnA.x(), (double)pt.m_positionWorldOnA.y(), (double)pt.m_positionWorldOnA.z(),
+            (double)pt.m_normalWorldOnB.x(), (double)pt.m_normalWorldOnB.y(), (double)pt.m_normalWorldOnB.z(),
+            (double)pt.m_distance1,
+            (double)pt.m_combinedFriction,
+            (double)pt.m_combinedRollingFriction,
+            (double)pt.m_combinedSpinningFriction,
+            (double)pt.m_combinedRestitution,
+            (double)pt.m_appliedImpulse,
+            (double)pt.m_prevRHS,
+            (double)pt.m_appliedImpulseLateral1,
+            (double)pt.m_appliedImpulseLateral2,
+            (double)pt.m_contactMotion1,
+            (double)pt.m_contactMotion2,
+            (double)pt.m_contactCFM,
+            (double)pt.m_contactERP,
+            (double)pt.m_frictionCFM,
+            (double)pt.m_lateralFrictionDir1.x(), (double)pt.m_lateralFrictionDir1.y(), (double)pt.m_lateralFrictionDir1.z(),
+            (double)pt.m_lateralFrictionDir2.x(), (double)pt.m_lateralFrictionDir2.y(), (double)pt.m_lateralFrictionDir2.z()
+        };
+        for (int k = 0; k < 35; ++k) bullet_putf64(dst + off + (size_t)k * 8u, vals[k]);
+        off += 35u * 8u;
+        int32_t ints[6] = { pt.m_partId0, pt.m_partId1, pt.m_index0, pt.m_index1,
+                            pt.m_contactPointFlags, pt.m_lifeTime };
+        std::memcpy(dst + off, ints, sizeof(ints));
+        off += 6u * 4u;
+    }
+}
+
+uint32_t bullet_entity_of_object(const SagePhysicsWorld* physics, const btCollisionObject* obj) {
+    if (!obj) return SAGE_NULL_ENTITY;
+    const BodyRecord* r = static_cast<const BodyRecord*>(obj->getUserPointer());
+    return r ? r->entity : SAGE_NULL_ENTITY;
+}
+
+} // namespace
+
+extern "C" SageResult sage_phys_snapshot(const SagePhysicsWorld* physics,
+                                         const SageAllocator* allocator,
+                                         uint8_t** out_bytes, size_t* out_size) {
+    if (!physics || !out_bytes || !out_size) return SAGE_ERR_ARGUMENT;
+    *out_bytes = nullptr;
+    *out_size = 0u;
+
+    const uint32_t body_count = physics->record_count;
+    const uint32_t constraint_count = physics->constraint_count;
+    const int manifold_count = physics->dispatcher->getNumManifolds();
+    size_t manifold_bytes = 0u;
+    for (int i = 0; i < manifold_count; ++i) {
+        const btPersistentManifold* m = physics->dispatcher->getManifoldByIndexInternal(i);
+        manifold_bytes += kBulletManifoldHeaderBytes +
+                          (size_t)m->getNumContacts() * kBulletContactSnapBytes;
+    }
+    btHashedOverlappingPairCache* pair_cache =
+        static_cast<btHashedOverlappingPairCache*>(physics->dynamics_world->getPairCache());
+    const int pair_count = pair_cache->getOverlappingPairArray().size();
+    const size_t total = 24u + (size_t)body_count * kBulletBodySnapBytes + 4u +
+                         (size_t)constraint_count * kBulletConstraintSnapBytes +
+                         8u + 4u + manifold_bytes + 4u + (size_t)pair_count * 8u;
+    uint8_t* buf = static_cast<uint8_t*>(bullet_snap_alloc(allocator, total));
+    if (!buf) return SAGE_ERR_NOMEM;
+
+    std::memcpy(buf, "SAGEPHB1", 8u);
+    bullet_put32(buf + 8, 2u);
+    bullet_put32(buf + 12, body_count);
+    bullet_put64(buf + 16, bullet_body_fingerprint(physics));
+
+    size_t off = 24u;
+    for (uint32_t i = 0u; i < body_count; ++i) {
+        const BodyRecord* r = physics->records[i];
+        btRigidBody* body = r->rigid_body;
+        bullet_put32(buf + off, r->entity);
+        if (body) {
+            const btTransform& xf = body->getWorldTransform();
+            const btVector3& p = xf.getOrigin();
+            const btMatrix3x3& basis = xf.getBasis();
+            const btVector3& lv = body->getLinearVelocity();
+            const btVector3& av = body->getAngularVelocity();
+            float vals[21] = {
+                (float)p.x(), (float)p.y(), (float)p.z(),
+                (float)basis[0].x(), (float)basis[0].y(), (float)basis[0].z(),
+                (float)basis[1].x(), (float)basis[1].y(), (float)basis[1].z(),
+                (float)basis[2].x(), (float)basis[2].y(), (float)basis[2].z(),
+                (float)lv.x(), (float)lv.y(), (float)lv.z(),
+                (float)av.x(), (float)av.y(), (float)av.z()
+            };
+            std::memcpy(buf + off + 4, vals, 21u * 4u);
+            int32_t activation = body->getActivationState();
+            float friction = (float)body->getFriction();
+            float restitution = (float)body->getRestitution();
+            float deactivation_time = (float)body->getDeactivationTime();
+            std::memcpy(buf + off + 76, &activation, 4u);
+            std::memcpy(buf + off + 80, &friction, 4u);
+            std::memcpy(buf + off + 84, &restitution, 4u);
+            std::memcpy(buf + off + 88, &deactivation_time, 4u);
+        } else {
+            std::memset(buf + off + 4, 0, kBulletBodySnapBytes - 4u);
+        }
+        off += kBulletBodySnapBytes;
+    }
+
+    bullet_put32(buf + off, constraint_count);
+    off += 4u;
+    for (uint32_t i = 0u; i < constraint_count; ++i) {
+        const ConstraintRecord* c = physics->constraints[i];
+        bullet_put64(buf + off, c->handle);
+        int32_t enabled = (c->constraint && c->constraint->isEnabled()) ? 1 : 0;
+        bullet_put32(buf + off + 8, (uint32_t)enabled);
+        bullet_put32(buf + off + 12, 0u);
+        off += kBulletConstraintSnapBytes;
+    }
+
+    /* Solver row-ordering LCG state + warm-started contact manifolds. */
+    bullet_put64(buf + off, (uint64_t)physics->solver->getRandSeed());
+    off += 8u;
+    bullet_put32(buf + off, (uint32_t)manifold_count);
+    off += 4u;
+    for (int i = 0; i < manifold_count; ++i) {
+        const btPersistentManifold* m = physics->dispatcher->getManifoldByIndexInternal(i);
+        uint32_t e0 = bullet_entity_of_object(physics, m->getBody0());
+        uint32_t e1 = bullet_entity_of_object(physics, m->getBody1());
+        bullet_snap_manifold(buf + off, m, e0, e1);
+        off += kBulletManifoldHeaderBytes + (size_t)m->getNumContacts() * kBulletContactSnapBytes;
+    }
+
+    /* Broadphase pair iteration order feeds solver constraint ordering. */
+    bullet_put32(buf + off, (uint32_t)pair_count);
+    off += 4u;
+    {
+        const btBroadphasePairArray& pairs = pair_cache->getOverlappingPairArray();
+        for (int i = 0; i < pair_count; ++i) {
+            const btBroadphasePair& p = pairs[i];
+            uint32_t e0 = bullet_entity_of_object(physics,
+                static_cast<const btCollisionObject*>(p.m_pProxy0->m_clientObject));
+            uint32_t e1 = bullet_entity_of_object(physics,
+                static_cast<const btCollisionObject*>(p.m_pProxy1->m_clientObject));
+            bullet_put32(buf + off, e0);
+            bullet_put32(buf + off + 4, e1);
+            off += 8u;
+        }
+    }
+
+    *out_bytes = buf;
+    *out_size = total;
+    return SAGE_OK;
+}
+
+extern "C" SageResult sage_phys_restore(SagePhysicsWorld* physics,
+                                        const uint8_t* bytes, size_t size) {
+    if (!physics || !bytes) return SAGE_ERR_ARGUMENT;
+    if (size < 28u || std::memcmp(bytes, "SAGEPHB1", 8u) != 0) return SAGE_ERR_ARGUMENT;
+    if (bullet_get32(bytes + 8) != 2u) return SAGE_ERR_ARGUMENT;
+    const uint32_t body_count = bullet_get32(bytes + 12);
+    if (body_count != physics->record_count ||
+        bullet_get64(bytes + 16) != bullet_body_fingerprint(physics))
+        return SAGE_ERR_ARGUMENT;
+    const size_t constraints_at = 24u + (size_t)body_count * kBulletBodySnapBytes;
+    if (size < constraints_at + 4u) return SAGE_ERR_ARGUMENT;
+    const uint32_t constraint_count = bullet_get32(bytes + constraints_at);
+    if (constraint_count != physics->constraint_count) return SAGE_ERR_ARGUMENT;
+    const size_t seed_at = constraints_at + 4u +
+                           (size_t)constraint_count * kBulletConstraintSnapBytes;
+    if (size < seed_at + 12u) return SAGE_ERR_ARGUMENT;
+
+    size_t off = 24u;
+    for (uint32_t i = 0u; i < body_count; ++i) {
+        BodyRecord* r = physics->records[i];
+        btRigidBody* body = r->rigid_body;
+        if (bullet_get32(bytes + off) != r->entity) return SAGE_ERR_ARGUMENT;
+        if (body) {
+            float vals[21];
+            int32_t activation;
+            float friction, restitution, deactivation_time;
+            std::memcpy(vals, bytes + off + 4, 21u * 4u);
+            std::memcpy(&activation, bytes + off + 76, 4u);
+            std::memcpy(&friction, bytes + off + 80, 4u);
+            std::memcpy(&restitution, bytes + off + 84, 4u);
+            std::memcpy(&deactivation_time, bytes + off + 88, 4u);
+            btTransform xf;
+            xf.setOrigin(btVector3(vals[0], vals[1], vals[2]));
+            {
+                btMatrix3x3& basis = xf.getBasis();
+                basis[0].setValue(vals[3], vals[4], vals[5]);
+                basis[1].setValue(vals[6], vals[7], vals[8]);
+                basis[2].setValue(vals[9], vals[10], vals[11]);
+            }
+            body->setWorldTransform(xf);
+            body->setInterpolationWorldTransform(xf);
+            if (r->motion_state) r->motion_state->setWorldTransform(xf);
+            body->setLinearVelocity(btVector3(vals[12], vals[13], vals[14]));
+            body->setAngularVelocity(btVector3(vals[15], vals[16], vals[17]));
+            body->setActivationState(activation);
+            body->setDeactivationTime(deactivation_time);
+            body->setFriction(friction);
+            body->setRestitution(restitution);
+            /* Drop stale warm-started manifolds; the snapshot rebuilds the
+             * exact contact cache below. */
+            if (body->getBroadphaseHandle()) {
+                physics->dynamics_world->getPairCache()->cleanProxyFromPairs(
+                    body->getBroadphaseHandle(), physics->dispatcher);
+            }
+        }
+        off += kBulletBodySnapBytes;
+    }
+
+    off = constraints_at + 4u;
+    for (uint32_t i = 0u; i < constraint_count; ++i) {
+        ConstraintRecord* c = physics->constraints[i];
+        if (bullet_get64(bytes + off) != c->handle) return SAGE_ERR_ARGUMENT;
+        if (c->constraint)
+            c->constraint->setEnabled(bullet_get32(bytes + off + 8) != 0u);
+        off += kBulletConstraintSnapBytes;
+    }
+
+    physics->solver->setRandSeed((unsigned long)bullet_get64(bytes + seed_at));
+    const uint32_t manifold_count = bullet_get32(bytes + seed_at + 8u);
+    const size_t manifolds_at = seed_at + 12u;
+    off = manifolds_at;
+    for (uint32_t i = 0u; i < manifold_count; ++i) {
+        if (off + kBulletManifoldHeaderBytes > size) return SAGE_ERR_ARGUMENT;
+        uint32_t n = bullet_get32(bytes + off + 8);
+        if (n > 4u) return SAGE_ERR_ARGUMENT;
+        off += kBulletManifoldHeaderBytes + (size_t)n * kBulletContactSnapBytes;
+    }
+    if (off + 4u > size) return SAGE_ERR_ARGUMENT;
+    const uint32_t pair_count = bullet_get32(bytes + off);
+    const size_t pairs_at = off + 4u;
+    if (pairs_at + (size_t)pair_count * 8u != size) return SAGE_ERR_ARGUMENT;
+
+    /* cleanProxyFromPairs above emptied pairs/algorithms/manifolds. Rebuild
+     * pairs in snapshot order; each new algorithm owns a fresh manifold which
+     * is then filled with the snapshotted warm-start contact cache. The
+     * dispatcher manifold array order (solver iteration order) follows pair
+     * creation order. */
+    btHashedOverlappingPairCache* pair_cache =
+        static_cast<btHashedOverlappingPairCache*>(physics->dynamics_world->getPairCache());
+    for (uint32_t i = 0u; i < pair_count; ++i) {
+        uint32_t e0 = bullet_get32(bytes + pairs_at + (size_t)i * 8u);
+        uint32_t e1 = bullet_get32(bytes + pairs_at + (size_t)i * 8u + 4u);
+        btRigidBody* b0 = find_live_body(physics, e0);
+        btRigidBody* b1 = find_live_body(physics, e1);
+        if (!b0 || !b1 || !b0->getBroadphaseHandle() || !b1->getBroadphaseHandle())
+            return SAGE_ERR_ARGUMENT;
+        btBroadphasePair* pair =
+            pair_cache->addOverlappingPair(b0->getBroadphaseHandle(), b1->getBroadphaseHandle());
+        if (!pair) return SAGE_ERR_NOMEM;
+        btCollisionObjectWrapper w0(0, b0->getCollisionShape(), b0, b0->getWorldTransform(), -1, -1);
+        btCollisionObjectWrapper w1(0, b1->getCollisionShape(), b1, b1->getWorldTransform(), -1, -1);
+        pair->m_algorithm = physics->dispatcher->findAlgorithm(&w0, &w1, 0, BT_CONTACT_POINT_ALGORITHMS);
+        if (!pair->m_algorithm) return SAGE_ERR_ARGUMENT;
+        /* Convex algorithms create their manifold lazily in processCollision;
+         * force one dispatch at the restored poses, then overwrite the fresh
+         * contacts with the snapshotted warm-start cache below. */
+        {
+            int act0 = b0->getActivationState(), act1 = b1->getActivationState();
+            btScalar dt0 = b0->getDeactivationTime(), dt1 = b1->getDeactivationTime();
+            btDispatcherInfo di;
+            btManifoldResult mr(&w0, &w1);
+            pair->m_algorithm->processCollision(&w0, &w1, di, &mr);
+            b0->forceActivationState(act0);
+            b1->forceActivationState(act1);
+            b0->setDeactivationTime(dt0);
+            b1->setDeactivationTime(dt1);
+        }
+
+        /* Locate the snapshotted manifold for this body pair (either order). */
+        size_t moff = manifolds_at;
+        const uint8_t* msrc = NULL;
+        uint32_t mn = 0u;
+        for (uint32_t k = 0u; k < manifold_count; ++k) {
+            uint32_t me0 = bullet_get32(bytes + moff);
+            uint32_t me1 = bullet_get32(bytes + moff + 4);
+            uint32_t cnt = bullet_get32(bytes + moff + 8);
+            if ((me0 == e0 && me1 == e1) || (me0 == e1 && me1 == e0)) {
+                msrc = bytes + moff;
+                mn = cnt;
+                break;
+            }
+            moff += kBulletManifoldHeaderBytes + (size_t)cnt * kBulletContactSnapBytes;
+        }
+        if (!msrc) continue;
+
+        btPersistentManifold* m = NULL;
+        for (int k = 0; k < physics->dispatcher->getNumManifolds(); ++k) {
+            btPersistentManifold* cand = physics->dispatcher->getManifoldByIndexInternal(k);
+            const btCollisionObject* c0 = cand->getBody0();
+            const btCollisionObject* c1 = cand->getBody1();
+            if ((c0 == b0 && c1 == b1) || (c0 == b1 && c1 == b0)) { m = cand; break; }
+        }
+        if (!m) return SAGE_ERR_ARGUMENT;
+        m->m_companionIdA = (int)bullet_get32(msrc + 12);
+        m->m_companionIdB = (int)bullet_get32(msrc + 16);
+        m->m_index1a = (int)bullet_get32(msrc + 20);
+        /* Match the snapshot point count, then overwrite in place:
+         * addManifoldPoint() re-sorts the cache, which would reorder points
+         * relative to the original run and perturb the solver. */
+        while (m->getNumContacts() > (int)mn)
+            m->removeContactPoint(m->getNumContacts() - 1);
+        while (m->getNumContacts() < (int)mn) {
+            btManifoldPoint dummy;
+            m->addManifoldPoint(dummy);
+        }
+        size_t coff = kBulletManifoldHeaderBytes;
+        for (uint32_t j = 0u; j < mn; ++j) {
+            double vals[35];
+            int32_t ints[6];
+            for (int k = 0; k < 35; ++k) vals[k] = bullet_getf64(msrc + coff + (size_t)k * 8u);
+            std::memcpy(ints, msrc + coff + 35u * 8u, sizeof(ints));
+            coff += kBulletContactSnapBytes;
+            btManifoldPoint pt;
+            pt.m_localPointA.setValue((btScalar)vals[0], (btScalar)vals[1], (btScalar)vals[2]);
+            pt.m_localPointB.setValue((btScalar)vals[3], (btScalar)vals[4], (btScalar)vals[5]);
+            pt.m_positionWorldOnB.setValue((btScalar)vals[6], (btScalar)vals[7], (btScalar)vals[8]);
+            pt.m_positionWorldOnA.setValue((btScalar)vals[9], (btScalar)vals[10], (btScalar)vals[11]);
+            pt.m_normalWorldOnB.setValue((btScalar)vals[12], (btScalar)vals[13], (btScalar)vals[14]);
+            pt.m_distance1 = (btScalar)vals[15];
+            pt.m_combinedFriction = (btScalar)vals[16];
+            pt.m_combinedRollingFriction = (btScalar)vals[17];
+            pt.m_combinedSpinningFriction = (btScalar)vals[18];
+            pt.m_combinedRestitution = (btScalar)vals[19];
+            pt.m_appliedImpulse = (btScalar)vals[20];
+            pt.m_prevRHS = (btScalar)vals[21];
+            pt.m_appliedImpulseLateral1 = (btScalar)vals[22];
+            pt.m_appliedImpulseLateral2 = (btScalar)vals[23];
+            pt.m_contactMotion1 = (btScalar)vals[24];
+            pt.m_contactMotion2 = (btScalar)vals[25];
+            pt.m_contactCFM = (btScalar)vals[26];
+            pt.m_contactERP = (btScalar)vals[27];
+            pt.m_frictionCFM = (btScalar)vals[28];
+            pt.m_lateralFrictionDir1.setValue((btScalar)vals[29], (btScalar)vals[30], (btScalar)vals[31]);
+            pt.m_lateralFrictionDir2.setValue((btScalar)vals[32], (btScalar)vals[33], (btScalar)vals[34]);
+            pt.m_partId0 = ints[0];
+            pt.m_partId1 = ints[1];
+            pt.m_index0 = ints[2];
+            pt.m_index1 = ints[3];
+            pt.m_contactPointFlags = ints[4];
+            pt.m_lifeTime = ints[5];
+            m->getContactPoint((int)j) = pt;
+        }
+    }
+
+    /* Re-assert body dynamic state: algorithm creation/contact dispatch above
+     * must not leave any residual perturbation versus the snapshot. */
+    for (uint32_t i = 0u; i < body_count; ++i) {
+        BodyRecord* r = physics->records[i];
+        btRigidBody* body = r->rigid_body;
+        size_t boff = 24u + (size_t)i * kBulletBodySnapBytes;
+        if (!body) continue;
+        float vals[21];
+        int32_t activation;
+        float deactivation_time;
+        std::memcpy(vals, bytes + boff + 4, 21u * 4u);
+        std::memcpy(&activation, bytes + boff + 76, 4u);
+        std::memcpy(&deactivation_time, bytes + boff + 88, 4u);
+        btTransform xf;
+        xf.setOrigin(btVector3(vals[0], vals[1], vals[2]));
+        xf.getBasis()[0].setValue(vals[3], vals[4], vals[5]);
+        xf.getBasis()[1].setValue(vals[6], vals[7], vals[8]);
+        xf.getBasis()[2].setValue(vals[9], vals[10], vals[11]);
+        body->setWorldTransform(xf);
+        body->setInterpolationWorldTransform(xf);
+        if (r->motion_state) r->motion_state->setWorldTransform(xf);
+        body->setLinearVelocity(btVector3(vals[12], vals[13], vals[14]));
+        body->setAngularVelocity(btVector3(vals[15], vals[16], vals[17]));
+        body->forceActivationState(activation);
+        body->setDeactivationTime(deactivation_time);
+        body->updateInertiaTensor();
+    }
+
+    physics->contact_count = 0u;
+    physics->contact_cursor = 0u;
+    return SAGE_OK;
+}

@@ -118,11 +118,13 @@ endif()
 # ---------------------------------------------------------------------------
 # Pure C99 core libraries (zero OS / SDL / C++ runtime dependencies)
 # ---------------------------------------------------------------------------
-add_library(sage_ecs STATIC src/sage_ecs.c src/sage_build_info.c)
+add_library(sage_ecs STATIC src/sage_ecs.c src/sage_guid.c src/sage_alloc.c src/sage_build_info.c)
 target_include_directories(sage_ecs
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/xxhash
 )
 target_compile_features(sage_ecs PUBLIC c_std_99)
 set_target_properties(sage_ecs PROPERTIES C_EXTENSIONS OFF)
@@ -333,7 +335,7 @@ endif()
 # ---------------------------------------------------------------------------
 # OS-independent Platform HAL + sage_app loop (pure C99, zero SDL dependency)
 # ---------------------------------------------------------------------------
-add_library(sage_platform STATIC src/sage_platform.c src/sage_app.c src/sage_platform_kumo.c)
+add_library(sage_platform STATIC src/sage_platform.c src/sage_app.c src/sage_platform_kumo.c src/sage_platform_console.c)
 target_include_directories(sage_platform PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_platform PUBLIC c_std_99)
 set_target_properties(sage_platform PROPERTIES C_EXTENSIONS OFF)
@@ -380,7 +382,7 @@ target_compile_features(sage_material PUBLIC c_std_99)
 set_target_properties(sage_material PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_material PUBLIC sage_platform sage_ecs)
 
-add_library(sage_asset STATIC src/sage_asset.c src/sage_scene_io.c)
+add_library(sage_asset STATIC src/sage_asset.c src/sage_scene_io.c src/sage_schema_editor.c src/sage_schema_reflect.c)
 target_include_directories(sage_asset
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -492,6 +494,24 @@ target_compile_features(sage_ui PUBLIC c_std_99)
 set_target_properties(sage_ui PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_ui PUBLIC sage_asset sage_gpu sage_platform sage_ecs)
 
+add_library(sage_volume STATIC src/sage_volume.c)
+target_include_directories(sage_volume PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include> PRIVATE vendor/xxhash)
+target_compile_features(sage_volume PUBLIC c_std_99)
+set_target_properties(sage_volume PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_volume PUBLIC sage_asset sage_platform PRIVATE sage_lz4)
+
+add_library(sage_fluid STATIC src/sage_fluid.c src/sage_fluid_vk.c src/sage_fluid_gas.c)
+target_include_directories(sage_fluid PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_compile_features(sage_fluid PUBLIC c_std_99)
+set_target_properties(sage_fluid PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_fluid PUBLIC sage_jobs sage_material sage_phys sage_sky)
+
+add_library(sage_fluid_render STATIC src/sage_fluid_render.c)
+target_include_directories(sage_fluid_render PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_compile_features(sage_fluid_render PUBLIC c_std_99)
+set_target_properties(sage_fluid_render PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_fluid_render PUBLIC sage_fluid sage_volume sage_gpu sage_material)
+
 add_library(sage_seq STATIC src/sage_seq.c)
 target_include_directories(sage_seq
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
@@ -499,13 +519,27 @@ target_include_directories(sage_seq
 )
 target_compile_features(sage_seq PUBLIC c_std_99)
 set_target_properties(sage_seq PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(sage_seq PUBLIC sage_script sage_render3d sage_sky sage_audio sage_asset sage_platform sage_ecs)
+target_link_libraries(sage_seq PUBLIC sage_volume sage_script sage_render3d sage_sky sage_audio sage_asset sage_platform sage_ecs)
 
 add_library(sage_vfx STATIC src/sage_vfx.c)
 target_include_directories(sage_vfx PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_vfx PUBLIC c_std_99)
 set_target_properties(sage_vfx PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_vfx PUBLIC sage_render3d sage_sky sage_phys sage_asset sage_gpu sage_platform sage_ecs)
+
+# S5: play-in-editor deterministic timeline scrubbing (keyframe + input ring).
+add_library(sage_replay STATIC src/sage_replay.c)
+target_include_directories(sage_replay PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_compile_features(sage_replay PUBLIC c_std_99)
+set_target_properties(sage_replay PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_replay PUBLIC sage_seq sage_script sage_sky sage_phys sage_platform sage_ecs)
+
+# S6: permissive standalone player boot seam (runtime-core only, KUMO safe).
+add_library(sage_player_main STATIC src/sage_player_main.c)
+target_include_directories(sage_player_main PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_compile_features(sage_player_main PUBLIC c_std_99)
+set_target_properties(sage_player_main PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_player_main PUBLIC sage_asset sage_script sage_renderer sage_phys sage_platform sage_ecs)
 
 # ---------------------------------------------------------------------------
 # Offline asset compiler & .sagepack archive builder (host tool)
@@ -611,7 +645,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     endif()
 
     # Embeddable host-only incremental build library (libsage_pack.a)
-    add_library(sage_pack_lib STATIC src/sage_pack_lib.cpp)
+    add_library(sage_pack_lib STATIC src/sage_pack_lib.cpp src/sage_volume_pack.c)
     set_target_properties(sage_pack_lib PROPERTIES OUTPUT_NAME sage_pack)
     target_include_directories(sage_pack_lib
         PUBLIC
@@ -627,6 +661,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     target_link_libraries(sage_pack_lib
         PUBLIC
             sage_asset
+            sage_volume
             sage_platform
         PRIVATE
             miniaudio
@@ -636,6 +671,23 @@ if(NOT CMAKE_CROSSCOMPILING)
             sage_bc7enc
             sage_astcenc
     )
+
+    # S7: host-only authoring kernels (libsage_author.a). Desktop hosts only —
+    # never linked into the KUMO runtime / sage_player / exported games.
+    add_library(sage_author STATIC
+        src/sage_author_mesh.c
+        src/sage_author_sculpt.c
+        src/sage_author_paint.c
+        src/sage_author_vector.c
+        src/sage_author_bake.c)
+    target_include_directories(sage_author
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+    )
+    target_compile_features(sage_author PUBLIC c_std_99)
+    set_target_properties(sage_author PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(sage_author PUBLIC sage_jobs sage_ecs)
 
     # Thin CLI wrapper over libsage_pack
     add_executable(sage_pack tools/sage_pack.cpp)
@@ -958,6 +1010,15 @@ if(SAGE_BUILD_SDL3_DEMO OR SAGE_BUILD_SDL3_AUDIO)
     target_link_libraries(sage_platform_sdl3 PUBLIC sage_platform sage_audio_sdl3 SDL3::SDL3)
 endif()
 
+# S6: permissive standalone player CLI (desktop SDL3 or headless golden mode).
+if(TARGET sage_platform_sdl3 AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(sage_player tools/sage_player.cpp)
+    target_compile_features(sage_player PRIVATE cxx_std_17)
+    set_target_properties(sage_player PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_player)
+    target_link_libraries(sage_player PRIVATE sage_player_main sage_platform_sdl3)
+endif()
+
 if(SAGE_BUILD_SDL3_DEMO)
     add_executable(sage_sdl3_demo examples/sdl3_demo.cpp)
     target_compile_features(sage_sdl3_demo PRIVATE cxx_std_11)
@@ -1112,6 +1173,24 @@ if(SAGE_BUILD_SDL3_DEMO)
     if(TARGET sage_demo_pack)
         add_dependencies(sage_mesh_phys_demo sage_demo_pack)
     endif()
+
+    add_executable(sage_fluid_demo examples/fluid_demo.cpp)
+    target_compile_features(sage_fluid_demo PRIVATE cxx_std_17)
+    set_target_properties(sage_fluid_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_fluid_demo)
+    target_compile_definitions(sage_fluid_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_fluid_demo PRIVATE
+        sage_platform_sdl3 sage_render3d sage_material sage_phys sage_ui sage_sky sage_asset
+        sage_fluid sage_fluid_render sage_volume sage_seq sage_pack_lib)
+    if(TARGET sage_demo_pack)
+        add_dependencies(sage_fluid_demo sage_demo_pack)
+    endif()
+    if(SAGE_BUILD_TESTS)
+        add_test(NAME sage_fluid_demo_bench
+            COMMAND sage_fluid_demo --bench "${CMAKE_CURRENT_BINARY_DIR}" demo.sagepack 30)
+        set_tests_properties(sage_fluid_demo_bench PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endif()
 endif()
 
 # Unified KUMO / RK3588 Custom-OS Reference Sandbox (zero SDL, pure C99)
@@ -1130,6 +1209,59 @@ if(SAGE_BUILD_TESTS)
     target_compile_features(sage_ecs_test PRIVATE c_std_99)
     target_link_libraries(sage_ecs_test PRIVATE sage_ecs)
     add_test(NAME sage_ecs_test COMMAND sage_ecs_test)
+
+    # S3 exit gate: GUID identity, hierarchy, SAGEBIN1 round-trips, leak check.
+    add_executable(sage_scene_test tests/sage_scene_test.c)
+    target_compile_features(sage_scene_test PRIVATE c_std_99)
+    target_link_libraries(sage_scene_test PRIVATE sage_asset sage_phys sage_ecs)
+    add_test(NAME sage_scene_test COMMAND sage_scene_test)
+
+    # S4 exit gate: reflective META schemas, validation, editor round-trips.
+    add_executable(sage_schema_test tests/sage_schema_test.c)
+    target_compile_features(sage_schema_test PRIVATE c_std_99)
+    target_link_libraries(sage_schema_test PRIVATE sage_asset sage_ecs)
+    add_test(NAME sage_schema_test COMMAND sage_schema_test)
+
+    # S5 exit gate: 300-tick replay rewind/resume determinism + PIE controls.
+    add_executable(sage_replay_test tests/sage_replay_test.c)
+    target_compile_features(sage_replay_test PRIVATE c_std_99)
+    target_link_libraries(sage_replay_test PRIVATE sage_replay sage_asset sage_radio sage_render3d)
+    add_test(NAME sage_replay_test COMMAND sage_replay_test)
+
+    # S6 exit gate (part 1): versioned console vtable registration + dispatch.
+    add_executable(sage_console_ops_test tests/sage_console_ops_test.c)
+    target_compile_features(sage_console_ops_test PRIVATE c_std_99)
+    target_link_libraries(sage_console_ops_test PRIVATE sage_platform)
+    add_test(NAME sage_console_ops_test COMMAND sage_console_ops_test)
+
+    # S6 exit gate (part 2): standalone player boots a packed scene + script.
+    if(TARGET sage_pack_lib)
+        add_executable(sage_player_test tests/sage_player_test.cpp)
+        target_compile_features(sage_player_test PRIVATE cxx_std_17)
+        set_target_properties(sage_player_test PROPERTIES CXX_EXTENSIONS OFF)
+        sage_apply_cxx_portability(sage_player_test)
+        target_link_libraries(sage_player_test PRIVATE sage_player_main sage_pack_lib sage_platform)
+        add_test(NAME sage_player_test COMMAND sage_player_test)
+    endif()
+
+    # S7 exit gate: authoring kernels + 1M-tri 60 Hz / 8K touched-tile budgets.
+    if(TARGET sage_author)
+        add_executable(sage_author_test tests/sage_author_test.c)
+        target_compile_features(sage_author_test PRIVATE c_std_99)
+        target_link_libraries(sage_author_test PRIVATE sage_author sage_jobs)
+        add_test(NAME sage_author_test COMMAND sage_author_test)
+    endif()
+
+    # S7 exit gate: sculpted+painted prop round-trips libsage_pack -> sage_player.
+    if(TARGET sage_author AND TARGET sage_pack_lib AND TARGET sage_player_main)
+        add_executable(sage_author_roundtrip_test tests/sage_author_roundtrip_test.cpp)
+        target_compile_features(sage_author_roundtrip_test PRIVATE cxx_std_17)
+        set_target_properties(sage_author_roundtrip_test PROPERTIES CXX_EXTENSIONS OFF)
+        sage_apply_cxx_portability(sage_author_roundtrip_test)
+        target_link_libraries(sage_author_roundtrip_test PRIVATE
+            sage_author sage_pack_lib sage_player_main sage_asset sage_platform sage_ecs)
+        add_test(NAME sage_author_roundtrip_test COMMAND sage_author_roundtrip_test)
+    endif()
 
     add_executable(sage_platform_test tests/sage_platform_test.c)
     target_compile_features(sage_platform_test PRIVATE c_std_99)
@@ -1238,6 +1370,41 @@ if(SAGE_BUILD_TESTS)
     target_compile_features(sage_ai_test PRIVATE c_std_99)
     target_link_libraries(sage_ai_test PRIVATE sage_ai sage_stream sage_sky sage_phys sage_ecs)
     add_test(NAME sage_ai_test COMMAND sage_ai_test)
+
+    if(NOT CMAKE_CROSSCOMPILING)
+        add_executable(sage_volume_test tests/sage_volume_test.c)
+        target_link_libraries(sage_volume_test PRIVATE sage_volume sage_pack_lib sage_seq)
+        if(SAGE_ENABLE_PTHREADS AND NOT WIN32 AND Threads_FOUND)
+            target_compile_definitions(sage_volume_test PRIVATE SAGE_TEST_PTHREADS=1)
+            target_link_libraries(sage_volume_test PRIVATE Threads::Threads)
+        endif()
+        add_test(NAME sage_volume_test COMMAND sage_volume_test)
+        set_tests_properties(sage_volume_test PROPERTIES TIMEOUT 30)
+    endif()
+    if(NOT CMAKE_CROSSCOMPILING)
+        add_executable(sage_fluid_gpu_test tests/sage_fluid_gpu_test.cpp)
+        target_compile_features(sage_fluid_gpu_test PRIVATE cxx_std_17)
+        sage_apply_cxx_portability(sage_fluid_gpu_test)
+        target_link_libraries(sage_fluid_gpu_test PRIVATE sage_fluid sage_gpu)
+        add_test(NAME sage_fluid_gpu_test COMMAND sage_fluid_gpu_test)
+        set_tests_properties(sage_fluid_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
+    add_executable(sage_fluid_test tests/sage_fluid_test.c)
+    target_link_libraries(sage_fluid_test PRIVATE sage_fluid)
+    add_test(NAME sage_fluid_test COMMAND sage_fluid_test)
+
+    add_executable(sage_fluid_gas_test tests/sage_fluid_gas_test.c)
+    target_link_libraries(sage_fluid_gas_test PRIVATE sage_fluid)
+    add_test(NAME sage_fluid_gas_test COMMAND sage_fluid_gas_test)
+    set_tests_properties(sage_fluid_gas_test PROPERTIES TIMEOUT 60)
+
+    if(NOT CMAKE_CROSSCOMPILING)
+        add_executable(sage_fluid_render_test tests/sage_fluid_render_test.c)
+        target_link_libraries(sage_fluid_render_test PRIVATE
+            sage_fluid_render sage_fluid sage_volume sage_render3d sage_pack_lib)
+        add_test(NAME sage_fluid_render_test COMMAND sage_fluid_render_test)
+        set_tests_properties(sage_fluid_render_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
 
     add_executable(sage_m11_test tests/sage_m11_test.c)
     target_compile_features(sage_m11_test PRIVATE c_std_99)
@@ -1364,6 +1531,15 @@ if(SAGE_BUILD_TESTS)
                      "${CMAKE_CURRENT_BINARY_DIR}"
                      "demo.sagepack")
 
+        add_executable(sage_fluid_mesh_test tests/sage_fluid_mesh_test.cpp)
+        target_compile_features(sage_fluid_mesh_test PRIVATE cxx_std_17)
+        sage_apply_cxx_portability(sage_fluid_mesh_test)
+        target_link_libraries(sage_fluid_mesh_test PRIVATE sage_fluid sage_asset)
+        if(TARGET sage_demo_pack)
+            add_dependencies(sage_fluid_mesh_test sage_demo_pack)
+        endif()
+        add_test(NAME sage_fluid_mesh_test COMMAND sage_fluid_mesh_test "${CMAKE_CURRENT_BINARY_DIR}")
+
         add_executable(sage_m19_test tests/sage_m19_test.cpp)
         target_compile_features(sage_m19_test PRIVATE cxx_std_17)
         sage_apply_cxx_portability(sage_m19_test)
@@ -1405,6 +1581,11 @@ if(SAGE_BUILD_TESTS)
         "$<TARGET_FILE:sage_ui>"
         "$<TARGET_FILE:sage_seq>"
         "$<TARGET_FILE:sage_vfx>"
+        "$<TARGET_FILE:sage_fluid>"
+        "$<TARGET_FILE:sage_fluid_render>"
+        "$<TARGET_FILE:sage_volume>"
+        "$<TARGET_FILE:sage_replay>"
+        "$<TARGET_FILE:sage_player_main>"
     )
     string(JOIN " " SAGE_CORE_ARCHIVES_ARG ${SAGE_CORE_ARCHIVE_FILES})
     add_test(
@@ -1413,6 +1594,8 @@ if(SAGE_BUILD_TESTS)
             "-DSOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
             "-DARCHIVES=${SAGE_CORE_ARCHIVES_ARG}"
             "-DDEMO_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/examples/sdl3_demo.cpp"
+            "-DPLAYER_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/tools/sage_player.cpp"
+            "-DPLAYER_BINARY=$<$<TARGET_EXISTS:sage_player>:$<TARGET_FILE:sage_player>>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_boundaries.cmake"
     )
 endif()
@@ -1442,7 +1625,8 @@ set(SAGE_RUNTIME_CORE_TARGETS
     sage_ecs sage_jobs sage_profile sage_renderer sage_gpu sage_phys
     sage_audio sage_platform sage_material sage_asset sage_sky sage_render3d
     sage_vehicle sage_anim sage_radio sage_rt sage_rt_metal sage_stream
-    sage_ai sage_script sage_ui sage_seq sage_vfx
+    sage_ai sage_script sage_ui sage_seq sage_vfx sage_fluid sage_fluid_render sage_volume
+    sage_replay sage_player_main
 )
 
 if(NOT CMAKE_CROSSCOMPILING)
@@ -1499,9 +1683,37 @@ if(NOT CMAKE_CROSSCOMPILING)
     # the build-order edge; without this, parallel builds race libsage_pack.a.
     add_dependencies(sage_pack_shared sage_pack_lib)
 
+    # S7: host-only authoring kernels dylib (libsage_author_shared). SAGE-Lab
+    # dlopens this from the SDK zip; it is never linked into the runtime.
+    add_library(sage_author_shared SHARED src/sage_sdk_shared_anchor.c)
+    set_target_properties(sage_author_shared PROPERTIES
+        OUTPUT_NAME sage_author_shared
+        INSTALL_RPATH "@loader_path"
+        BUILD_WITH_INSTALL_RPATH ON
+    )
+    target_include_directories(sage_author_shared
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+    )
+    if(APPLE)
+        target_link_libraries(sage_author_shared PRIVATE
+            "-Wl,-force_load,$<TARGET_FILE:sage_author>"
+            sage_sdk_shared)
+    elseif(UNIX)
+        target_link_libraries(sage_author_shared PRIVATE
+            -Wl,--whole-archive sage_author -Wl,--no-whole-archive
+            sage_sdk_shared)
+        set_target_properties(sage_author_shared PROPERTIES INSTALL_RPATH "\$ORIGIN")
+    else()
+        target_link_libraries(sage_author_shared PRIVATE sage_author sage_sdk_shared)
+    endif()
+    add_dependencies(sage_author_shared sage_author)
+
     set(SAGE_SDK_ENGINE_DYLIB_REL "lib/${CMAKE_SHARED_LIBRARY_PREFIX}sage_sdk${CMAKE_SHARED_LIBRARY_SUFFIX}")
     set(SAGE_SDK_PACK_DYLIB_REL "lib/${CMAKE_SHARED_LIBRARY_PREFIX}sage_pack_shared${CMAKE_SHARED_LIBRARY_SUFFIX}")
     set(SAGE_SDK_PACK_CLI_REL "bin/sage_pack${CMAKE_EXECUTABLE_SUFFIX}")
+    set(SAGE_SDK_AUTHOR_DYLIB_REL "lib/${CMAKE_SHARED_LIBRARY_PREFIX}sage_author_shared${CMAKE_SHARED_LIBRARY_SUFFIX}")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -1516,24 +1728,29 @@ set(SAGE_PUBLIC_HEADERS
     include/sage/sage_ai.h
     include/sage/sage_anim.h
     include/sage/sage_asset.h
+    include/sage/sage_author.h
     include/sage/sage_audio.h
     include/sage/sage_audio_sdl3.h
     include/sage/sage_build_info.h
     include/sage/sage_denoise.h
     include/sage/sage_ecs.h
     include/sage/sage_gpu.h
+    include/sage/sage_guid.h
     include/sage/sage_jobs.h
     include/sage/sage_material.h
     include/sage/sage_npu_contract.h
     include/sage/sage_pack.h
     include/sage/sage_phys.h
     include/sage/sage_platform.h
+    include/sage/sage_platform_console.h
+    include/sage/sage_player.h
     include/sage/sage_platform_kumo.h
     include/sage/sage_platform_sdl3.h
     include/sage/sage_profile.h
     include/sage/sage_radio.h
     include/sage/sage_render3d.h
     include/sage/sage_renderer.h
+    include/sage/sage_replay.h
     include/sage/sage_rt.h
     include/sage/sage_rt_hw.h
     include/sage/sage_script.h
@@ -1542,6 +1759,10 @@ set(SAGE_PUBLIC_HEADERS
     include/sage/sage_stream.h
     include/sage/sage_ui.h
     include/sage/sage_vehicle.h
+    include/sage/sage_volume.h
+    include/sage/sage_volume_pack.h
+    include/sage/sage_fluid.h
+    include/sage/sage_fluid_render.h
     include/sage/sage_vfx.h
 )
 
@@ -1568,6 +1789,8 @@ if(NOT CMAKE_CROSSCOMPILING)
         sage_pack_lib
         sage_sdk_shared
         sage_pack_shared
+        sage_author
+        sage_author_shared
     )
 endif()
 if(TARGET sage_platform_sdl3)
@@ -1582,6 +1805,9 @@ install(TARGETS ${SAGE_EXPORT_TARGETS}
 )
 if(TARGET sage_pack)
     install(TARGETS sage_pack RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
+if(TARGET sage_player)
+    install(TARGETS sage_player RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 
 install(FILES ${SAGE_PUBLIC_HEADERS} DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/sage")
@@ -1632,6 +1858,8 @@ add_custom_target(sage_sdk_zip
     COMMAND "${CMAKE_COMMAND}" -E chdir "${SAGE_SDK_STAGE_DIR}"
         "${CMAKE_COMMAND}" -E tar cf "${SAGE_SDK_ZIP_FILE}" --format=zip .
     DEPENDS ${SAGE_EXPORT_TARGETS} $<$<TARGET_EXISTS:sage_pack>:sage_pack>
+        $<$<TARGET_EXISTS:sage_player>:sage_player>
+        $<$<TARGET_EXISTS:sage_author_shared>:sage_author_shared>
     COMMENT "Packaging versioned SAGE SDK pack: ${SAGE_SDK_ZIP_FILE}"
 )
 
@@ -1652,4 +1880,26 @@ if(SAGE_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
             "-DDLOPEN_BIN=$<TARGET_FILE:sdk_consumer_dlopen>"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sdk_smoke_test.cmake"
     )
+endif()
+
+# Optional host executable: OpenVDB's exceptions/RTTI never enter core archives.
+option(SAGE_BUILD_VDB_IMPORT "Build the host-only OpenVDB cache importer" OFF)
+if(SAGE_BUILD_VDB_IMPORT)
+    if(CMAKE_CROSSCOMPILING OR NOT TARGET sage_pack_lib)
+        message(FATAL_ERROR "SAGE_BUILD_VDB_IMPORT requires a native host pack build")
+    endif()
+    find_package(OpenVDB CONFIG REQUIRED)
+    if(OpenVDB_VERSION VERSION_LESS 12)
+        message(FATAL_ERROR "The importer requires Apache-2.0 OpenVDB 12 or newer")
+    endif()
+    add_executable(sage_vdb_import tools/sage_vdb_import.cpp)
+    target_compile_features(sage_vdb_import PRIVATE cxx_std_17)
+    target_link_libraries(sage_vdb_import PRIVATE sage_pack_lib OpenVDB::openvdb)
+    if(SAGE_BUILD_TESTS)
+        add_executable(sage_vdb_import_test tests/sage_vdb_import_test.cpp)
+        target_compile_features(sage_vdb_import_test PRIVATE cxx_std_17)
+        target_link_libraries(sage_vdb_import_test PRIVATE sage_pack_lib OpenVDB::openvdb)
+        add_test(NAME sage_vdb_import_test COMMAND sage_vdb_import_test
+            "${CMAKE_CURRENT_BINARY_DIR}/sage_vdb_import_fixture.vdb")
+    endif()
 endif()

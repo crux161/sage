@@ -906,3 +906,50 @@ void sage_sky_bake_cloud_map(uint8_t* out_rgba_128x128, uint32_t seed) {
         }
     }
 }
+
+/* =========================================================================
+ * S5 deterministic tick snapshots (full simulation state; allocator stays).
+ * =========================================================================*/
+#include <stddef.h>
+#include "sage/sage_platform.h"
+
+#define SAGE_SKY_SNAP_MAGIC "SAGESKY1"
+#define SAGE_SKY_SNAP_VERSION 1u
+#define SAGE_SKY_SNAP_OFFSET offsetof(SageSky, rng)
+#define SAGE_SKY_SNAP_BYTES (sizeof(SageSky) - SAGE_SKY_SNAP_OFFSET)
+
+SageResult sage_sky_snapshot(const SageSky* sky,
+                             const SageAllocator* allocator,
+                             uint8_t** out_bytes, size_t* out_size) {
+    size_t total = 8u + 4u + 4u + SAGE_SKY_SNAP_BYTES;
+    uint8_t* buf;
+    uint32_t version = SAGE_SKY_SNAP_VERSION;
+    uint32_t payload = (uint32_t)SAGE_SKY_SNAP_BYTES;
+
+    if (!sky || !out_bytes || !out_size) return SAGE_ERR_ARGUMENT;
+    *out_bytes = NULL;
+    *out_size = 0u;
+    buf = (uint8_t*)sage_alloc(allocator, total);
+    if (!buf) return SAGE_ERR_NOMEM;
+    memcpy(buf, SAGE_SKY_SNAP_MAGIC, 8u);
+    memcpy(buf + 8u, &version, 4u);
+    memcpy(buf + 12u, &payload, 4u);
+    memcpy(buf + 16u, (const uint8_t*)sky + SAGE_SKY_SNAP_OFFSET, SAGE_SKY_SNAP_BYTES);
+    *out_bytes = buf;
+    *out_size = total;
+    return SAGE_OK;
+}
+
+SageResult sage_sky_restore(SageSky* sky, const uint8_t* bytes, size_t size) {
+    uint32_t version = 0u;
+    uint32_t payload = 0u;
+    if (!sky || !bytes) return SAGE_ERR_ARGUMENT;
+    if (size != 16u + SAGE_SKY_SNAP_BYTES || memcmp(bytes, SAGE_SKY_SNAP_MAGIC, 8u) != 0)
+        return SAGE_ERR_ARGUMENT;
+    memcpy(&version, bytes + 8u, 4u);
+    memcpy(&payload, bytes + 12u, 4u);
+    if (version != SAGE_SKY_SNAP_VERSION || payload != SAGE_SKY_SNAP_BYTES)
+        return SAGE_ERR_ARGUMENT;
+    memcpy((uint8_t*)sky + SAGE_SKY_SNAP_OFFSET, bytes + 16u, SAGE_SKY_SNAP_BYTES);
+    return SAGE_OK;
+}

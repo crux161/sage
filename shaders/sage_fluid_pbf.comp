@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// 64 lanes in an 8x8 workgroup for Mali Valhall; all stages use SSBOs.
+layout(local_size_x=8,local_size_y=8,local_size_z=1) in;
+struct Particle {vec4 position_density;vec4 velocity_temperature;};
+struct Scratch {vec4 predicted;vec4 correction;vec4 velocity;ivec4 cell;};
+layout(std430,binding=0) buffer Particles {Particle p[];};
+layout(std430,binding=1) buffer Work {Scratch s[];};
+layout(std430,binding=2) buffer Heads {uint heads[];};
+layout(std430,binding=3) buffer Links {uint links[];};
+layout(std430,binding=4) readonly buffer Obstacles {uint obstacle[];};
+layout(push_constant) uniform Params {
+    uvec4 control; // stage, particles, buckets, dimensions
+    vec4 solver; // h, dt, mass, rest density
+    vec4 kernel; // poly6, spiky, viscosity, surface tension/rho
+    vec4 minimum; // lower xyz, friction
+    vec4 maximum; // upper xyz, radius
+    vec4 gravity; // xyz, spacing
+    vec4 wind; // xyz, rain intensity; rain <0 disables atmospheric forcing
+    uvec4 counts; // colliders
+} pc;
+const uint NONE=0xffffffffu;
+uint hashcell(ivec3 c){return (uint(c.x)*73856093u^uint(c.y)*19349663u^uint(c.z)*83492791u)&(pc.control.z-1u);}
+vec4 obstacle4(uint word){return vec4(uintBitsToFloat(obstacle[word]),uintBitsToFloat(obstacle[word+1]),uintBitsToFloat(obstacle[word+2]),uintBitsToFloat(obstacle[word+3]));}
+vec3 rotate(vec4 q,vec3 p){vec3 t=2*cross(q.xyz,p);return p+q.w*t+cross(q.xyz,t);}
+float sdfcell(uint off,uvec3 dims,uvec3 c){return uintBitsToFloat(obstacle[off+(c.z*dims.y+c.y)*dims.x+c.x]);}
+float field(uint c,vec3 world,out vec3 normal,out vec3 velocity){
+    uint base=c*28u;uvec3 dims=uvec3(obstacle[base],obstacle[base+1],obstacle[base+2]);uint offset=obstacle[base+3];
+    vec4 mn=obstacle4(base+4),mx=obstacle4(base+8),pose=obstacle4(base+12),q=obstacle4(base+16);
+    vec3 point=rotate(vec4(-q.xyz,q.w),(world-pose.xyz)/mx.w);
+    vec3 cp=clamp(point,mn.xyz,mx.xyz),outside=point-cp;
+    vec3 f=clamp((cp-mn.xyz)/mn.w,vec3(0),vec3(dims-1u)-vec3(.0001));uvec3 lo=uvec3(f);vec3 t=fract(f);
+    float value=0;vec3 grad=vec3(0);
+    for(uint z=0;z<2;++z)for(uint y=0;y<2;++y)for(uint x=0;x<2;++x){
+        float d=sdfcell(offset,dims,lo+uvec3(x,y,z));vec3 w=mix(1-t,t,bvec3(x!=0,y!=0,z!=0));
+        value+=d*w.x*w.y*w.z;
+        grad+=d*vec3((x!=0?1:-1)*w.y*w.z,(y!=0?1:-1)*w.x*w.z,(z!=0?1:-1)*w.x*w.y)/mn.w;
+    }
+    float ext=length(outside);
+    if(ext>1e-5){value=max(value,0)+ext;grad=outside/ext;}else grad=length(grad)>1e-6?normalize(grad):vec3(0,1,0);
+    normal=rotate(q,grad);velocity=obstacle4(base+20).xyz+cross(obstacle4(base+24).xyz,world-pose.xyz);
+    return value*mx.w;
+}
+vec3 collide(vec3 pos){
+    for(uint c=0;c<pc.counts.x;++c){vec3 normal,velocity;float distance=field(c,pos,normal,velocity);if(distance<pc.maximum.w)pos+=min(pc.maximum.w-distance,200000.0)*normal;}
+    pos=clamp(pos,pc.minimum.xyz+pc.maximum.www,pc.maximum.xyz-pc.maximum.www);if(pc.control.w==2)pos.z=0;return pos;
+}
+vec3 pairDirection(uint i,uint j){uint lo=min(i,j),hi=max(i,j),bits=(lo+1)*73856093u^(hi+1)*19349663u;vec3 d;for(uint k=0;k<3;++k){bits=bits*1664525u+1013904223u;d[k]=k<pc.control.w?float((bits>>8)&65535u)/32767.5-1:0;}return normalize(d)*(i<j?1:-1)*pc.solver.x*.001;}
+void main(){
+    uint i=gl_WorkGroupID.x*64u+gl_LocalInvocationIndex,stage=pc.control.x,n=pc.control.y;
+    float h=pc.solver.x,dt=pc.solver.y,mass=pc.solver.z,rho=pc.solver.w;
+    if(stage==1){if(i<pc.control.z)heads[4+i]=NONE;if(i==0)heads[0]=0;return;}
+    if(i>=n)return;
+    if(stage==0){vec3 v=p[i].velocity_temperature.xyz+pc.gravity.xyz*dt;
+        if(pc.wind.w>=0){vec3 rel=pc.wind.xyz-p[i].velocity_temperature.xyz;float area=3.141592653589793*.25*pc.gravity.w*pc.gravity.w;v+=min(.5*1.225*.47*area/mass*length(rel)*dt,1)*rel;v.y+=min(.013889*pc.wind.w*area/mass*dt,1)*(-9-v.y);}
+        if(pc.control.w==2)v.z=0;float speed=length(v);if(speed>h/dt*.4)v*=h/dt*.4/speed;
+        s[i].predicted=vec4(collide(p[i].position_density.xyz+v*dt),0);return;
+    }
+    if(stage==2){ivec3 cell=ivec3(floor(s[i].predicted.xyz/h));s[i].cell=ivec4(cell,0);links[i]=atomicExchange(heads[4+hashcell(cell)],i);return;}
+    if(stage==5){float largest=uintBitsToFloat(heads[0]);float relax=largest>h*h*.04?h*.2/sqrt(largest):1;s[i].predicted.xyz=collide(s[i].predicted.xyz+relax*s[i].correction.xyz);return;}
+    if(stage==6){s[i].velocity=vec4((s[i].predicted.xyz-p[i].position_density.xyz)/dt,0);return;}
+    vec3 grad=vec3(0),dp=vec3(0),dv=vec3(0);float density=0,sum=0;
+    ivec3 cell=s[i].cell.xyz;int zmin=pc.control.w==2?0:-1,zmax=pc.control.w==2?0:1;
+    for(int z=zmin;z<=zmax;++z)for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x){ivec3 c=cell+ivec3(x,y,z);
+        for(uint j=heads[4+hashcell(c)];j!=NONE;j=links[j]){
+            if(any(notEqual(s[j].cell.xyz,c)))continue;
+            vec3 d=s[i].predicted.xyz-s[j].predicted.xyz;float r2=dot(d,d);if(r2>=h*h)continue;
+            float q=h*h-r2;
+            if(stage==3)density+=mass*pc.kernel.x*q*q*q;
+            if(j==i)continue;
+            if(r2<1e-12){d=pairDirection(i,j);r2=dot(d,d);}
+            float r=sqrt(r2);
+            if(stage==3){vec3 g=mass/rho*pc.kernel.y*(h-r)*(h-r)/r*d;grad+=g;sum+=dot(g,g);}
+            if(stage==4){float qr=(h*h-r2)/(h*h*.91);qr=qr*qr*qr;float corr=-.001*h*h*qr*qr*qr*qr;dp+=(s[i].velocity.w+s[j].velocity.w+corr)*mass/rho*pc.kernel.y*(h-r)*(h-r)/r*d;}
+            if(stage==7){float w=2*mass*pc.kernel.x*q*q*q/max(s[i].predicted.w+s[j].predicted.w,rho);dv+=w*(pc.kernel.z*(s[j].velocity.xyz-s[i].velocity.xyz)-dt*pc.kernel.w*d/(r*h*h));}
+        }
+    }
+    if(stage==3){p[i].position_density.w=density;s[i].predicted.w=density;s[i].velocity.w=-max(0,density/rho-1)/(sum+dot(grad,grad)+.01/(h*h));}
+    if(stage==4){s[i].correction.xyz=dp;atomicMax(heads[0],floatBitsToUint(dot(dp,dp)));}
+    if(stage==7){vec3 pos=s[i].predicted.xyz,v=s[i].velocity.xyz+dv;
+        for(uint c=0;c<pc.counts.x;++c){vec3 normal,cv;float distance=field(c,pos,normal,cv);if(distance<=pc.maximum.w+.0001){float vn=dot(v-cv,normal);v-=min(vn,0)*normal+pc.minimum.w*(v-cv-vn*normal);}}
+        for(uint k=0;k<pc.control.w;++k){if(pos[k]<=pc.minimum[k]+pc.maximum.w+.00001)v[k]=max(v[k],0);if(pos[k]>=pc.maximum[k]-pc.maximum.w-.00001)v[k]=min(v[k],0);}if(pc.control.w==2)v.z=0;
+        p[i].position_density.xyz=pos;p[i].velocity_temperature.xyz=v;
+    }
+}

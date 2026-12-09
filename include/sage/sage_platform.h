@@ -428,6 +428,16 @@ void sage_app_request_quit(SageApp* app);
 /* Executes one deterministic frame tick (events -> ECS -> contacts/audio -> render -> present). */
 SageResult sage_app_step(SageApp* app, SageAppFrameFn on_frame, void* user_data, int* out_running);
 
+/* =========================================================================
+ * S5 play-in-editor host controls: while paused, sage_app_step() keeps
+ * polling input and rendering/presenting (live camera orbits, gizmos and
+ * inspector edits stay responsive) but does not advance simulation_tick.
+ * sage_app_single_step() requests exactly one fixed tick on the next step.
+ * =========================================================================*/
+void sage_app_set_paused(SageApp* app, int32_t paused);
+int32_t sage_app_is_paused(const SageApp* app);
+void sage_app_single_step(SageApp* app);
+
 /* Runs init (optional), loops sage_app_step until quit or bench completion, then runs shutdown. */
 SageResult sage_app_run(SageApp* app,
                         SageAppInitFn on_init,

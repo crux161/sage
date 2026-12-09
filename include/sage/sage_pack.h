@@ -61,6 +61,9 @@ typedef struct SagePackConfig {
     uint32_t worker_threads;
     /* Nonzero writes cold debug string trailer into SAGEPAK2 (default 1). */
     int32_t write_debug_trailer;
+    /* S4: nonzero strips the optional META chunk from cooked SAGEBIN1 schema
+     * payloads (shipping / KUMO packs: zero runtime reflection overhead). */
+    int32_t strip_meta;
     SagePackDiagFn diag_fn;
     void* diag_user_data;
     SagePackProgressFn progress_fn;
@@ -119,6 +122,16 @@ SageResult sage_pack_add_texture(SagePackContext* ctx,
 SageResult sage_pack_add_mesh(SagePackContext* ctx,
                               const char* vpath,
                               const char* gltf_path);
+/* S7 raw authoring-data seams (libsage_author exports). `vertices` is
+ * vertex_count SageMeshVertex records (position[3], normal[3], uv[2]); LOD
+ * generation and compression stay in libsage_pack. */
+SageResult sage_pack_add_mesh_raw(SagePackContext* ctx, const char* vpath,
+                                  const float* vertices, uint32_t vertex_count,
+                                  const uint32_t* indices, uint32_t index_count);
+SageResult sage_pack_add_texture_raw(SagePackContext* ctx, const char* vpath,
+                                     const uint8_t* rgba8, uint32_t width, uint32_t height);
+/* Packs a pre-serialized SAGEBIN1 scene blob with the SCENE asset type. */
+SageResult sage_pack_add_scene(SagePackContext* ctx, const char* vpath, const char* file_path);
 SageResult sage_pack_add_collider_mesh(SagePackContext* ctx,
                                        const char* vpath,
                                        const char* source_path);
@@ -140,6 +153,9 @@ SageResult sage_pack_add_schema(SagePackContext* ctx,
 SageResult sage_pack_add_blob(SagePackContext* ctx,
                               const char* vpath,
                               const char* file_path);
+/* Validates a compiled SAGEVDB1 cache and packs it for ranged playback. */
+SageResult sage_pack_add_volume(SagePackContext* ctx, const char* vpath,
+                                const char* file_path);
 SageResult sage_pack_add_pong_scene(SagePackContext* ctx,
                                     const char* vpath);
 SageResult sage_pack_add_subpack(SagePackContext* ctx,

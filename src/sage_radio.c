@@ -392,24 +392,12 @@ static void radio_sync_state(SageRadio* r) {
     }
 }
 
-SageRadio* sage_radio_create(SageAudioMixer* mixer,
-                             const SageAudioBankView* bank,
-                             const SageSchemaView* schema,
-                             SageAudioBus radio_bus,
-                             const SageAllocator* allocator) {
-    SageAllocator alloc = allocator ? *allocator : sage_allocator_default();
-    SageRadio* r;
+/* Parses [Station0], [Station1], ... sections from a SAGEBIN1 schema into
+ * r->stations (appending from r->station_count). Shared by create & reload. */
+static void radio_parse_stations(SageRadio* r,
+                                 const SageAudioBankView* bank,
+                                 const SageSchemaView* schema) {
     uint32_t s;
-    if (!mixer || !bank || !schema) return NULL;
-
-    r = (SageRadio*)sage_calloc(&alloc, 1u, sizeof(*r));
-    if (!r) return NULL;
-    r->allocator = alloc;
-    r->mixer = mixer;
-    r->radio_bus = radio_bus;
-    r->active_station = -1;
-
-    /* Parse [Station0], [Station1], ... sections from SAGEBIN1 schema. */
     for (s = 0u; s < SAGE_RADIO_MAX_STATIONS; ++s) {
         char sec_name[32];
         uint32_t sidx = 0u;
@@ -475,9 +463,67 @@ SageRadio* sage_radio_create(SageAudioMixer* mixer,
             radio_destroy_slot(&st->dj_storm);
         }
     }
+}
 
+SageRadio* sage_radio_create(SageAudioMixer* mixer,
+                             const SageAudioBankView* bank,
+                             const SageSchemaView* schema,
+                             SageAudioBus radio_bus,
+                             const SageAllocator* allocator) {
+    SageAllocator alloc = allocator ? *allocator : sage_allocator_default();
+    SageRadio* r;
+    if (!mixer || !bank || !schema) return NULL;
+
+    r = (SageRadio*)sage_calloc(&alloc, 1u, sizeof(*r));
+    if (!r) return NULL;
+    r->allocator = alloc;
+    r->mixer = mixer;
+    r->radio_bus = radio_bus;
+    r->active_station = -1;
+
+    radio_parse_stations(r, bank, schema);
     radio_sync_state(r);
     return r;
+}
+
+/*
+ * S5 authoring hot-reload: rebuilds stations from an updated SAGEBIN1 config
+ * in place, preserving the tuned station index (clamped to the new count).
+ * Playback restarts at the station's first track; audio objects are recreated.
+ */
+SageResult sage_radio_reload_schema(SageRadio* r,
+                                    const SageAudioBankView* bank,
+                                    const SageSchemaView* schema) {
+    int32_t prev_active;
+    uint32_t s, t;
+    if (!r || !bank || !schema) return SAGE_ERR_ARGUMENT;
+    prev_active = r->active_station;
+
+    if (r->active_voice != 0u && r->mixer) {
+        (void)sage_audio_voice_stop(r->mixer, r->active_voice);
+        r->active_voice = 0u;
+    }
+    for (s = 0u; s < r->station_count; ++s) {
+        RadioStation* st = &r->stations[s];
+        for (t = 0u; t < st->track_count; ++t) radio_destroy_slot(&st->tracks[t]);
+        radio_destroy_slot(&st->ident);
+        radio_destroy_slot(&st->dj_day);
+        radio_destroy_slot(&st->dj_night);
+        radio_destroy_slot(&st->dj_storm);
+        memset(st, 0, sizeof(*st));
+    }
+    r->station_count = 0u;
+    radio_parse_stations(r, bank, schema);
+
+    if (prev_active >= (int32_t)r->station_count)
+        prev_active = r->station_count ? (int32_t)r->station_count - 1 : -1;
+    r->active_station = -1;
+    if (prev_active >= 0) {
+        (void)sage_radio_set_station(r, prev_active);
+    } else {
+        radio_sync_state(r);
+    }
+    return SAGE_OK;
 }
 
 void sage_radio_destroy(SageRadio* r) {

@@ -74,6 +74,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--no-trailer") == 0) {
             cfg.write_debug_trailer = 0;
+        } else if (std::strcmp(argv[i], "--strip-meta") == 0) {
+            cfg.strip_meta = 1;
         } else if (std::strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
             cache_dir = argv[++i];
         } else if (std::strcmp(argv[i], "--glslc") == 0 && i + 1 < argc) {
@@ -100,6 +102,7 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--patch-base") == 0 && i + 1 < argc) {
             patch_base_path = argv[++i];
         } else if (std::strcmp(argv[i], "--no-trailer") == 0 ||
+                   std::strcmp(argv[i], "--strip-meta") == 0 ||
                    std::strcmp(argv[i], "--delta-patch") == 0) {
             /* handled in pre-scan */
         } else if ((std::strcmp(argv[i], "--cache-dir") == 0 ||
@@ -169,6 +172,9 @@ int main(int argc, char** argv) {
             const char* vp = argv[++i];
             const char* ini = argv[++i];
             ok = (sage_pack_add_schema(ctx, vp, ini) == SAGE_OK);
+        } else if (std::strcmp(argv[i], "--volume") == 0 && i + 2 < argc) {
+            const char* vp=argv[++i];const char* fp=argv[++i];
+            ok=sage_pack_add_volume(ctx,vp,fp)==SAGE_OK;
         } else if (std::strcmp(argv[i], "--blob") == 0 && i + 2 < argc) {
             const char* vp = argv[++i];
             const char* fp = argv[++i];
@@ -214,7 +220,7 @@ int main(int argc, char** argv) {
         if (output_path.empty()) {
             std::fprintf(stderr,
                 "Usage: sage_pack --output <out.sagepack> [--cache-dir <dir>] [--glslc <path>] [--jobs <N>] "
-                "[--shader|--s2l|--texture|--mesh|--collider-mesh|--collider-hull|--collider-dynamic|--audio-bank|--schema|--material|--bsdf-lut|--ibl|--blob|--pong-scene|--subpack|--patch-base|--delta-patch|--budget]\n");
+                "[--shader|--s2l|--texture|--mesh|--collider-mesh|--collider-hull|--collider-dynamic|--audio-bank|--schema|--material|--bsdf-lut|--ibl|--volume|--blob|--pong-scene|--subpack|--patch-base|--delta-patch|--budget] [--strip-meta]\n");
         }
         return 1;
     }

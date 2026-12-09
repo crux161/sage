@@ -203,6 +203,17 @@ void sage_sky_apply_audio(const SageSky* sky,
 void sage_sky_bake_noise_atlas(uint8_t* out_rgba_256x256, uint32_t seed);
 void sage_sky_bake_cloud_map(uint8_t* out_rgba_128x128, uint32_t seed);
 
+/* =========================================================================
+ * S5 deterministic tick snapshots: full simulation clock & weather state
+ * (time of day, transitions, modifiers, wetness, lightning, evaluated state).
+ * Runtime-only opaque blobs (same build); NOT a disk format.
+ * =========================================================================*/
+struct SageAllocator;
+SageResult sage_sky_snapshot(const SageSky* sky,
+                             const struct SageAllocator* allocator,
+                             uint8_t** out_bytes, size_t* out_size);
+SageResult sage_sky_restore(SageSky* sky, const uint8_t* bytes, size_t size);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

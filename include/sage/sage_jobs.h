@@ -60,6 +60,17 @@ SageResult sage_jobs_parallel_for(SageJobPool* pool,
                                   SageParallelForFn function,
                                   void* user_data);
 
+/* Submit one background task (function receives [0,1), worker index >= 1).
+ * A zero-worker pool executes inline. Only one batch may own a pool at once;
+ * BUSY leaves the output token and task untouched. Keep user_data alive until
+ * poll/wait returns OK. Poll/wait releases ownership; do not destroy a pool
+ * before waiting for its outstanding task. No allocations after pool creation.
+ * A token remains queryable until a later async submission completes. */
+SageResult sage_jobs_dispatch(SageJobPool* pool, SageParallelForFn function,
+                              void* user_data, uint64_t* out_token);
+SageResult sage_jobs_poll(SageJobPool* pool, uint64_t token);
+SageResult sage_jobs_wait(SageJobPool* pool, uint64_t token);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

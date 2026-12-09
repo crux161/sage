@@ -58,6 +58,11 @@ struct SageApp {
     int interpolate;
     int quit_requested;
     AppFrameStats stats;
+
+    /* S5 play-in-editor: paused frames keep polling/rendering/presenting but
+     * do not advance simulation_tick; single_step drives exactly one tick. */
+    int paused;
+    int single_step_pending;
 };
 
 static AppViewport compute_app_viewport(int32_t output_w,
@@ -333,12 +338,27 @@ static void update_stats_lines(SageApp* app, double fps) {
              app->interpolate ? "on" : "off");
 }
 
+void sage_app_set_paused(SageApp* app, int32_t paused) {
+    if (!app) return;
+    app->paused = paused ? 1 : 0;
+    if (!app->paused) app->single_step_pending = 0;
+}
+
+int32_t sage_app_is_paused(const SageApp* app) {
+    return app ? app->paused : 0;
+}
+
+void sage_app_single_step(SageApp* app) {
+    if (app && app->paused) app->single_step_pending = 1;
+}
+
 SageResult sage_app_step(SageApp* app,
                          SageAppFrameFn on_frame,
                          void* user_data,
                          int* out_running) {
     int quit = 0;
     int resized = 0;
+    int simulated = 0;
     uint64_t frame_begin_ns;
     uint64_t t0;
     uint64_t t1;
@@ -435,16 +455,27 @@ SageResult sage_app_step(SageApp* app,
     }
 
     t0 = sage_platform_time_ns(app->platform);
-    result = sage_ecs_advance(app->world, raw_delta_seconds);
+    if (!app->paused || app->single_step_pending) {
+        /* Single-step drives exactly one fixed tick regardless of wall time. */
+        float sim_delta = app->single_step_pending
+                              ? sage_ecs_fixed_step(app->world)
+                              : raw_delta_seconds;
+        app->single_step_pending = 0;
+        result = sage_ecs_advance(app->world, sim_delta);
+        simulated = 1;
+    } else {
+        result = SAGE_OK;
+    }
     t1 = sage_platform_time_ns(app->platform);
     sage_profiler_record(app->profiler, "ecs_advance", t0, t1, 0u);
     if (result != SAGE_OK) return result;
     if (app->physics && sage_phys_last_error(app->physics) != SAGE_OK)
         return sage_phys_last_error(app->physics);
 
-    app->elapsed_seconds += (double)sage_ecs_last_frame_delta(app->world);
+    if (simulated)
+        app->elapsed_seconds += (double)sage_ecs_last_frame_delta(app->world);
 
-    if (app->physics) {
+    if (app->physics && simulated) {
         int32_t contact_count;
         t0 = sage_platform_time_ns(app->platform);
         while ((contact_count = sage_phys_contacts_poll(

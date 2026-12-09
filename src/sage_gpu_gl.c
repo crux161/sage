@@ -815,6 +815,9 @@ static SageResult gl_graphics_pipeline_create(void* impl, const SageGpuGraphicsP
 
     if (!desc || !out_pipe || desc->vertex_attribute_count > SAGE_GPU_MAX_VERTEX_ATTRIBUTES)
         return SAGE_ERR_ARGUMENT;
+    /* GL 3.3 Core / ESSL 3.1 have no shader storage buffers. */
+    if (desc->storage_buffer_count > 0u)
+        return SAGE_ERR_UNSUPPORTED;
     vs = gl_get_shader(gl, desc->vertex_shader);
     fs = gl_get_shader(gl, desc->fragment_shader);
     if (!vs || !fs) return SAGE_ERR_ARGUMENT;

@@ -198,6 +198,9 @@ struct SageAudioMixer {
     float exterior_occlusion;
     SageAudioFdn fdn;
     uint64_t stolen_voices;
+
+    /* S5 editor mute: silence output while transport/state keep advancing. */
+    int muted;
 };
 
 static int valid_name(const char* name) {
@@ -1586,9 +1589,18 @@ SageResult sage_audio_mix(SageAudioMixer* mixer,
         if (left < -1.0f) left = -1.0f;
         if (right > 1.0f) right = 1.0f;
         if (right < -1.0f) right = -1.0f;
+        if (mixer->muted) { left = 0.0f; right = 0.0f; }
         output_interleaved_stereo[(size_t)frame * 2u] = left;
         output_interleaved_stereo[(size_t)frame * 2u + 1u] = right;
         mixer->rendered_frames++;
     }
     return SAGE_OK;
+}
+
+void sage_audio_set_muted(SageAudioMixer* mixer, int32_t muted) {
+    if (mixer) mixer->muted = muted ? 1 : 0;
+}
+
+int32_t sage_audio_is_muted(const SageAudioMixer* mixer) {
+    return mixer ? mixer->muted : 0;
 }

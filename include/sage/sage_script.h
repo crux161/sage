@@ -15,6 +15,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "sage_ecs.h"
 #include "sage_platform.h"
@@ -41,19 +42,20 @@ typedef struct SageScriptValue {
     char str[SAGE_SCRIPT_MAX_STR_LEN];
 } SageScriptValue;
 
+/* Values are canonical: unused str bytes are always zero so identical logical
+ * values have identical byte representations (S5 deterministic snapshots). */
 static inline SageScriptValue sage_script_nil(void) {
     SageScriptValue v;
+    memset(&v, 0, sizeof(v)); /* canonical bytes incl. padding (S5 snapshots) */
     v.type = SAGE_SCRIPT_VAL_NIL;
-    v.number = 0.0;
-    v.str[0] = '\0';
     return v;
 }
 
 static inline SageScriptValue sage_script_num(double n) {
     SageScriptValue v;
+    memset(&v, 0, sizeof(v)); /* canonical bytes incl. padding (S5 snapshots) */
     v.type = SAGE_SCRIPT_VAL_NUMBER;
     v.number = n;
-    v.str[0] = '\0';
     return v;
 }
 
@@ -164,6 +166,17 @@ SageResult sage_script_global_at(const SageScriptVm* vm,
 
 const char* sage_script_last_error(const SageScriptVm* vm);
 void sage_script_get_stats(const SageScriptVm* vm, SageScriptStats* out_stats);
+
+/* =========================================================================
+ * S5 deterministic tick snapshots: globals + fiber stacks / wait timers.
+ * Runtime-only opaque blobs (same build & loaded program); NOT a disk format.
+ * The program and native registry are host-owned and must match on restore.
+ * =========================================================================*/
+struct SageAllocator;
+SageResult sage_script_snapshot(const SageScriptVm* vm,
+                                const struct SageAllocator* allocator,
+                                uint8_t** out_bytes, size_t* out_size);
+SageResult sage_script_restore(SageScriptVm* vm, const uint8_t* bytes, size_t size);
 
 #ifdef __cplusplus
 } /* extern "C" */

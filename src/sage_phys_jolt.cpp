@@ -1990,4 +1990,160 @@ extern "C" SageResult sage_phys_last_error(const SagePhysicsWorld* physics) {
     return physics ? physics->last_error : SAGE_ERR_ARGUMENT;
 }
 
+/* =========================================================================
+ * S5 deterministic tick snapshots (Jolt: full PhysicsSystem state)
+ * =========================================================================*/
+#include "sage/sage_platform.h"
+#include <Jolt/Physics/StateRecorder.h>
+#include <vector>
+
+namespace {
+
+class SageStateStream final : public JPH::StateRecorder {
+public:
+    std::vector<uint8_t> data;
+    size_t read_pos = 0u;
+    bool failed = false;
+
+    void WriteBytes(const void* inData, size_t inNumBytes) override {
+        const uint8_t* p = static_cast<const uint8_t*>(inData);
+        data.insert(data.end(), p, p + inNumBytes);
+    }
+    void ReadBytes(void* outData, size_t inNumBytes) override {
+        if (read_pos + inNumBytes > data.size()) { failed = true; return; }
+        std::memcpy(outData, data.data() + read_pos, inNumBytes);
+        read_pos += inNumBytes;
+    }
+    bool IsEOF() const override { return read_pos >= data.size(); }
+    bool IsFailed() const override { return failed; }
+};
+
+uint64_t snap_fnv1a(const void* data, size_t size, uint64_t seed) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 0xcbf29ce484222325ull ^ seed;
+    for (size_t i = 0u; i < size; ++i) {
+        h ^= p[i];
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+/* Fingerprint of the live body set (dense order): restore requires an exact
+ * match so Jolt BodyIDs and constraint references stay valid. */
+uint64_t jolt_body_fingerprint(const SagePhysicsWorld* physics) {
+    uint64_t h = 0u;
+    for (uint32_t i = 0u; i < physics->record_count; ++i) {
+        const BodyRecord* r = physics->records[i];
+        h = snap_fnv1a(&r->entity, sizeof(r->entity), h);
+        h = snap_fnv1a(&r->handle, sizeof(r->handle), h);
+    }
+    return h;
+}
+
+void* jolt_snap_alloc(const SageAllocator* a, size_t n) {
+    if (a && a->alloc) return a->alloc(n, a->user_data);
+    return std::malloc(n ? n : 1u);
+}
+
+void jolt_snap_free(const SageAllocator* a, void* p) {
+    if (!p) return;
+    if (a && a->free) a->free(p, a->user_data);
+    else std::free(p);
+}
+
+void jolt_put32(uint8_t* p, uint32_t v) { std::memcpy(p, &v, 4u); }
+void jolt_put64(uint8_t* p, uint64_t v) { std::memcpy(p, &v, 8u); }
+uint32_t jolt_get32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4u); return v; }
+uint64_t jolt_get64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8u); return v; }
+
+} // namespace
+
+extern "C" SageResult sage_phys_snapshot(const SagePhysicsWorld* physics,
+                                         const SageAllocator* allocator,
+                                         uint8_t** out_bytes, size_t* out_size) {
+    if (!physics || !out_bytes || !out_size) return SAGE_ERR_ARGUMENT;
+    *out_bytes = nullptr;
+    *out_size = 0u;
+
+    SageStateStream stream;
+    physics->physics_system.SaveState(stream, JPH::EStateRecorderState::All);
+    if (stream.IsFailed()) return SAGE_ERR_PHYSICS;
+
+    const uint32_t body_count = physics->record_count;
+    const size_t header_bytes = 8u + 4u + 4u + 8u + (size_t)body_count * 12u;
+    const size_t total = header_bytes + 8u + stream.data.size();
+    uint8_t* buf = static_cast<uint8_t*>(jolt_snap_alloc(allocator, total));
+    if (!buf) return SAGE_ERR_NOMEM;
+
+    std::memcpy(buf, "SAGEPHJ1", 8u);
+    jolt_put32(buf + 8, 1u);
+    jolt_put32(buf + 12, body_count);
+    jolt_put64(buf + 16, jolt_body_fingerprint(physics));
+    {
+        const JPH::BodyLockInterfaceNoLock& bli =
+            physics->physics_system.GetBodyLockInterfaceNoLock();
+        size_t off = 24u;
+        for (uint32_t i = 0u; i < body_count; ++i) {
+            const BodyRecord* r = physics->records[i];
+            const JPH::Body* body = bli.TryGetBody(r->body_id);
+            float friction = body ? body->GetFriction() : 0.5f;
+            float restitution = body ? body->GetRestitution() : 0.0f;
+            jolt_put32(buf + off, r->entity);
+            std::memcpy(buf + off + 4, &friction, 4u);
+            std::memcpy(buf + off + 8, &restitution, 4u);
+            off += 12u;
+        }
+    }
+    jolt_put64(buf + header_bytes, (uint64_t)stream.data.size());
+    if (!stream.data.empty())
+        std::memcpy(buf + header_bytes + 8u, stream.data.data(), stream.data.size());
+
+    *out_bytes = buf;
+    *out_size = total;
+    return SAGE_OK;
+}
+
+extern "C" SageResult sage_phys_restore(SagePhysicsWorld* physics,
+                                        const uint8_t* bytes, size_t size) {
+    if (!physics || !bytes) return SAGE_ERR_ARGUMENT;
+    if (size < 32u || std::memcmp(bytes, "SAGEPHJ1", 8u) != 0) return SAGE_ERR_ARGUMENT;
+    if (jolt_get32(bytes + 8) != 1u) return SAGE_ERR_ARGUMENT;
+    const uint32_t body_count = jolt_get32(bytes + 12);
+    if (body_count != physics->record_count ||
+        jolt_get64(bytes + 16) != jolt_body_fingerprint(physics))
+        return SAGE_ERR_ARGUMENT;
+    const size_t header_bytes = 24u + (size_t)body_count * 12u;
+    if (size < header_bytes + 8u) return SAGE_ERR_ARGUMENT;
+    const uint64_t state_bytes = jolt_get64(bytes + header_bytes);
+    if (state_bytes != size - header_bytes - 8u) return SAGE_ERR_ARGUMENT;
+
+    {
+        JPH::BodyInterface& bi = physics->physics_system.GetBodyInterface();
+        size_t off = 24u;
+        for (uint32_t i = 0u; i < body_count; ++i) {
+            const BodyRecord* r = physics->records[i];
+            float friction, restitution;
+            if (jolt_get32(bytes + off) != r->entity) return SAGE_ERR_ARGUMENT;
+            std::memcpy(&friction, bytes + off + 4, 4u);
+            std::memcpy(&restitution, bytes + off + 8, 4u);
+            bi.SetFriction(r->body_id, friction);
+            bi.SetRestitution(r->body_id, restitution);
+            off += 12u;
+        }
+    }
+
+    SageStateStream stream;
+    stream.data.assign(bytes + header_bytes + 8u, bytes + size);
+    if (!physics->physics_system.RestoreState(stream) || stream.IsFailed())
+        return SAGE_ERR_PHYSICS;
+
+    /* Buffered contact events are audio-side effects, not simulation state. */
+    {
+        std::lock_guard<std::mutex> lock(physics->contact_mutex);
+        physics->contact_count = 0u;
+        physics->contact_cursor = 0u;
+    }
+    return SAGE_OK;
+}
+
 #include "sage_phys_jolt_m19.inl"

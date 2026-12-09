@@ -22,6 +22,31 @@ with their code and update the revision below when refreshing a snapshot.
 
 ## Notes
 
+### External M20 volume tools (not vendored or linked into core)
+
+`SAGE_BUILD_VDB_IMPORT=ON` builds a separate host executable against OpenVDB.
+The qualified local configuration on 2026-12-08 uses OpenVDB **14.0.0**
+(Apache-2.0), oneTBB **2023.2.0** (Apache-2.0), and Zstandard **1.6.0**
+(the BSD license option), plus platform zlib and C/C++ runtime libraries.
+The OpenVDB distribution also supplies BSD notices for its bundled Blosc and
+LZ4 components. Its installed license files and the executable's dynamic
+dependency list were inspected. Retain all applicable notices if distributing
+that executable or bundling its dependencies; this audit does not qualify every
+possible system OpenVDB build. The importer is currently built locally and is
+not included in the default SDK install.
+
+OpenVDB 14's license is available at
+[the pinned upstream LICENSE](https://github.com/AcademySoftwareFoundation/openvdb/blob/v14.0.0/LICENSE).
+Older OpenVDB releases must not be assumed to have the same license. The CMake
+importer gate requires version 12 or newer with an OpenVDB config package.
+
+`SAGEVDB1` playback and compilation use SAGE's original Apache-2.0 code and
+the already recorded BSD LZ4/xxHash dependencies. They do not depend on OpenVDB,
+ZibraVDB, or a proprietary decompressor at runtime. ZibraVDB SDK integration is
+deferred by user instruction and is not an M20 completion gate.
+
+### Vendored-library notes
+
 - **`Jolt/`** is tracked as a Git submodule and is SAGE's default physics backend
   (`SAGE_PHYSICS_BACKEND=JOLT`, built with exceptions, RTTI, object stream, debug
   renderer, profiler, and GPU compute backends disabled). `bullet3/` remains

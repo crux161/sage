@@ -2781,6 +2781,13 @@ static SageResult vk_graphics_pipeline_create(void* impl,
         bindings[bcount].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         bcount++;
     }
+    for (i = 0u; i < desc->storage_buffer_count && bcount < SAGE_GPU_MAX_BINDINGS; ++i) {
+        bindings[bcount].binding = bcount;
+        bindings[bcount].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[bcount].descriptorCount = 1u;
+        bindings[bcount].stageFlags = VK_SHADER_STAGE_ALL;
+        bcount++;
+    }
 
     if (bcount > 0u) {
         VkDescriptorSetLayoutCreateInfo dslci;

@@ -15,6 +15,78 @@
 
 ---
 
+## M20 volume payload: `SAGEVDB1` (implemented)
+
+Volume assets use type 13 and one uncompressed physical extent in `SAGEPAK2`.
+Individual frames inside that extent are independently LZ4-compressed, allowing
+range reads without loading the whole asset. The optional host-only
+`sage_vdb_import` compiles an ordered sequence of OpenVDB files; `sage_pack
+--volume` then inserts the compiled cache into an archive.
+
+Build with `-DSAGE_BUILD_VDB_IMPORT=ON` and an OpenVDB CMake config package
+(version 12 or newer; tested with 14.0.0). OpenVDB and its C++ exception/RTTI
+dependencies link only into the importer executable, never the portable runtime
+or pack archives. The default build does not require them. Example:
+
+```sh
+sage_vdb_import --output smoke.sagevdb --dims 128 128 128 \
+  --origin -2 0 -2 --voxel-size 0.03125 --fps 24 \
+  --density-max 4 --temperature-max 6500 --encoding fp16 \
+  smoke0001.vdb smoke0002.vdb
+sage_pack --output smoke.sagepack --volume volumes/smoke smoke.sagevdb
+```
+
+Output bounds are
+explicit and crop/resample source grids in world space using each grid's own
+transform. Grid names default to `density` and `temperature`; override with
+`--density-grid`/`--temperature-grid`, or select `--temperature-grid -` for zero
+temperature. Channels must be float grids; temperature values must already be
+kelvin. Invalid/negative samples fail compilation. Output files must not already
+exist. This importer uses OpenVDB's host I/O; capability-scoped playback still
+uses `SageVfs` and performs no OpenVDB calls.
+
+All integers and floating-point bit patterns are little-endian. Version 1 has
+an 80-byte header followed by one 32-byte directory entry per frame:
+
+| Header offset | Field |
+| --- | --- |
+| 0 | Eight bytes `SAGEVDB1` |
+| 8, 12 | uint32 version (1), encoding flag (1 = unsigned 8-bit; 2 = binary16) |
+| 16, 28 | Three uint32 dimensions, uint32 frame count |
+| 32, 36, 40 | float32 FPS, density scale, temperature scale |
+| 44, 56, 60 | float32 origin[3], voxel size in meters, uint32 mip count |
+| 64, 68, 72 | Directory XXH32, header XXH32, eight reserved zero bytes |
+
+Header hashing uses seed zero with its own hash field zeroed. A directory entry
+contains uint64 frame offset, uint32 compressed bytes, raw bytes, brick count,
+raw-frame XXH32, and eight reserved zero bytes. Frame extents are contiguous and
+end exactly at the asset boundary. These checksums detect corruption, not forgery.
+
+Each brick begins with a uint32 key `(mip << 24) | linear_brick_index` and four
+reserved zero bytes. Keys are strictly increasing. The payload is 512 voxels in
+x-fastest order, each containing interleaved density and temperature channels.
+Unsigned 8-bit bricks occupy 1,032 bytes; binary16 bricks occupy 2,056 bytes.
+Absent bricks are zero. Binary16 stores nonnegative physical values, requires
+both header scales to equal 1, and rejects negative, infinity and NaN encodings.
+Unsigned 8-bit samples multiply their respective header scales on decode.
+
+The compiler defaults to unsigned 8-bit. Its FP16 option rounds to nearest with
+ties to even, including subnormals, after saturation to the configured channel
+maxima (at most 65,504 for FP16). Density mip values average eight children,
+including zero outside the domain; temperature uses density-weighted averaging
+where density is nonzero. Sample centers are `origin + (index + 0.5) * voxel_size`.
+
+Current compiler limits are 256 voxels per axis, 65,536 frames, at most nine mip
+levels and 1 GiB compiled output. It uses dense staging for one frame and its mip
+construction. Playback reserves four decoded-frame slots and compressed scratch
+at open under a caller budget (32 MiB default); seek allocates no storage and
+publishes a new frame pair only after both frames validate. Sampling is trilinear
+in space and linear in time. `sage_volume_copy_dense()` exports the currently
+published pair at any mip as voxel-centre density/temperature pairs; the
+`sage_fluid_render` composite uploads that grid and ray marches it against
+renderer depth for Tier 3 playback. These limits are explicit capabilities of
+this implementation, not a claim of unrestricted cinematic-volume support.
+
 ## 1. Why redesign `SAGEPAK1` → `SAGEPAK2` before M4
 
 M3 shipped a clean, working `SAGEPAK1` archive (`sage_asset` + `sage_pack`) that

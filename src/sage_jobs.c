@@ -23,6 +23,7 @@ typedef struct SageWorkerArg {
 
 struct SageJobPool {
     uint32_t worker_count;
+    uint64_t generation, completed_async;
 #if defined(SAGE_ENABLE_PTHREADS)
     pthread_t* threads;
     SageWorkerArg* args;
@@ -31,7 +32,7 @@ struct SageJobPool {
     pthread_cond_t done_cv;
     int busy;
     int stop;
-    uint64_t generation;
+    int async;
     uint32_t active_workers;
 
     SageParallelForFn fn;
@@ -260,3 +261,35 @@ SageResult sage_jobs_parallel_for(SageJobPool* pool,
     return SAGE_OK;
 #endif
 }
+
+SageResult sage_jobs_dispatch(SageJobPool* pool,SageParallelForFn fn,void* data,uint64_t* token) {
+    if(!pool||!fn||!token)return SAGE_ERR_ARGUMENT;
+#if defined(SAGE_ENABLE_PTHREADS)
+    if(pool->worker_count){
+        pthread_mutex_lock(&pool->mutex);
+        if(pool->busy){pthread_mutex_unlock(&pool->mutex);return SAGE_ERR_BUSY;}
+        pool->busy=1;pool->async=1;pool->fn=fn;pool->user_data=data;pool->item_count=1;pool->grain_size=1;pool->next_index=0;pool->active_workers=pool->worker_count;
+        *token=++pool->generation;pthread_cond_broadcast(&pool->work_cv);pthread_mutex_unlock(&pool->mutex);return SAGE_OK;
+    }
+#endif
+    *token=++pool->generation;fn(0,1,0,data);pool->completed_async=*token;return SAGE_OK;
+}
+static SageResult async_complete(SageJobPool* pool,uint64_t token,int wait){
+    if(!pool||!token)return SAGE_ERR_ARGUMENT;
+#if defined(SAGE_ENABLE_PTHREADS)
+    if(pool->worker_count){
+        pthread_mutex_lock(&pool->mutex);
+        if(token==pool->completed_async){pthread_mutex_unlock(&pool->mutex);return SAGE_OK;}
+        if(token!=pool->generation||!pool->async){pthread_mutex_unlock(&pool->mutex);return SAGE_ERR_NOT_FOUND;}
+        if(wait){while(pool->active_workers)pthread_cond_wait(&pool->done_cv,&pool->mutex);}
+        if(pool->active_workers){pthread_mutex_unlock(&pool->mutex);return SAGE_ERR_BUSY;}
+        pool->fn=NULL;pool->user_data=NULL;pool->async=0;pool->busy=0;pool->completed_async=token;
+        pthread_mutex_unlock(&pool->mutex);return SAGE_OK;
+    }
+#else
+    (void)wait;
+#endif
+    return token==pool->completed_async?SAGE_OK:SAGE_ERR_NOT_FOUND;
+}
+SageResult sage_jobs_poll(SageJobPool* pool,uint64_t token){return async_complete(pool,token,0);}
+SageResult sage_jobs_wait(SageJobPool* pool,uint64_t token){return async_complete(pool,token,1);}

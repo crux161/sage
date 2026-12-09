@@ -6,6 +6,7 @@
  * Safely links alongside runtime libsage_asset.a with zero duplicate symbols.
  */
 #include "sage/sage_pack.h"
+#include "sage/sage_volume.h"
 #include "sage/sage_asset.h"
 #include "sage/sage_bistro_format.h"
 #include "sage/sage_ecs.h"
@@ -74,13 +75,16 @@ enum class EntryKind {
     AudioBank,
     Schema,
     Blob,
+    Volume,
     PongScene,
     Subpack,
     Material,
     BsdfLut,
     SssLut,
     S2lShader,
-    Ibl
+    Ibl,
+    MeshRaw,      /* S7: raw SageMeshVertex buffers from libsage_author */
+    TextureRaw    /* S7: raw RGBA8 pixels from libsage_author */
 };
 
 struct RegisteredEntry {
@@ -97,6 +101,14 @@ struct RegisteredEntry {
     std::string src_c;
     uint32_t max_hulls = 16u;
     std::vector<std::pair<std::string, std::string>> audio_items;
+
+    /* S7 raw-data inputs (MeshRaw / TextureRaw): edited source from
+     * libsage_author; LOD generation + compression stay here in sage_pack. */
+    std::vector<SageMeshVertex> raw_verts;
+    std::vector<uint32_t> raw_indices;
+    std::vector<uint8_t> raw_rgba8;
+    uint32_t raw_width = 0u;
+    uint32_t raw_height = 0u;
 };
 
 struct CookedEntry {
@@ -292,6 +304,9 @@ static uint64_t compute_entry_fingerprint(const RegisteredEntry& e, const std::s
         case EntryKind::PongScene:
         case EntryKind::BsdfLut:
         case EntryKind::SssLut:
+        case EntryKind::MeshRaw:
+        case EntryKind::TextureRaw:
+        case EntryKind::Volume:
             break;
     }
 
@@ -303,6 +318,15 @@ static uint64_t compute_entry_fingerprint(const RegisteredEntry& e, const std::s
     XXH64_update(st, &type_u, sizeof(type_u));
     XXH64_update(st, e.vpath.data(), e.vpath.size());
     XXH64_update(st, e.stage.data(), e.stage.size());
+    if (e.kind == EntryKind::MeshRaw) {
+        XXH64_update(st, e.raw_verts.data(), e.raw_verts.size() * sizeof(SageMeshVertex));
+        XXH64_update(st, e.raw_indices.data(), e.raw_indices.size() * sizeof(uint32_t));
+    }
+    if (e.kind == EntryKind::TextureRaw) {
+        XXH64_update(st, &e.raw_width, sizeof(e.raw_width));
+        XXH64_update(st, &e.raw_height, sizeof(e.raw_height));
+        XXH64_update(st, e.raw_rgba8.data(), e.raw_rgba8.size());
+    }
     if (e.kind == EntryKind::Shader || e.kind == EntryKind::S2lShader) {
         XXH64_update(st, glslc_path.data(), glslc_path.size());
         XXH64_update(st, e.src_b.data(), e.src_b.size()); /* S2L defines_csv */
@@ -550,6 +574,11 @@ static void downsample_box(const uint8_t* src, uint32_t sw, uint32_t sh,
     }
 }
 
+static bool pack_texture_cook_rgba(std::vector<uint8_t>& base_rgba, int iw, int ih,
+                                   const char* diag_path,
+                                   std::vector<uint8_t>& out_virt, std::vector<uint8_t>& out_phys,
+                                   const PackDiagSink& diag);
+
 static bool pack_texture_v2(const std::string& img_path,
                             std::vector<uint8_t>& out_virt,
                             std::vector<uint8_t>& out_phys,
@@ -586,6 +615,13 @@ static bool pack_texture_v2(const std::string& img_path,
         stbi_image_free(pixels);
     }
 
+    return pack_texture_cook_rgba(base_rgba, iw, ih, img_path.c_str(), out_virt, out_phys, diag);
+}
+
+static bool pack_texture_cook_rgba(std::vector<uint8_t>& base_rgba, int iw, int ih,
+                                   const char* diag_path,
+                                   std::vector<uint8_t>& out_virt, std::vector<uint8_t>& out_phys,
+                                   const PackDiagSink& diag) {
     struct MipLevel {
         uint32_t w, h;
         std::vector<uint8_t> rgba;
@@ -618,7 +654,7 @@ static bool pack_texture_v2(const std::string& img_path,
 
     for (auto& lv : levels) {
         if (!encode_astc_4x4(lv.rgba.data(), lv.w, lv.h, lv.astc)) {
-            diag.emit(SAGE_PACK_LOG_ERROR, img_path.c_str(), 0u,
+            diag.emit(SAGE_PACK_LOG_ERROR, diag_path, 0u,
                       "astcenc failed on %ux%u mip", lv.w, lv.h);
             return false;
         }
@@ -678,6 +714,21 @@ static bool pack_texture_v2(const std::string& img_path,
 /* =========================================================================
  * 3. Mesh & Collider compilers (SAGEMSH2, SAGEPHY1)
  * =========================================================================*/
+struct RawSubmesh {
+    uint32_t first_index = 0u;
+    uint32_t index_count = 0u;
+    uint32_t material_id = 0u;
+};
+
+/* S7: shared meshopt cooking pipeline (remap/optimize/LOD/meshlets/encode) used
+ * by both the glTF path and the raw-data path from libsage_author. LOD
+ * generation and compression live here, never in the authoring library. */
+static bool pack_mesh_cook_raw(std::vector<SageMeshVertex>& raw_verts,
+                               std::vector<uint32_t>& raw_indices,
+                               const std::vector<RawSubmesh>& raw_submeshes,
+                               SageMesh2Header& hdr, uint32_t material_count_hint,
+                               std::vector<uint8_t>& out_virt, std::vector<uint8_t>& out_phys);
+
 static bool pack_mesh_v2(const std::string& gltf_path,
                          std::vector<uint8_t>& out_virt,
                          std::vector<uint8_t>& out_phys,
@@ -696,11 +747,6 @@ static bool pack_mesh_v2(const std::string& gltf_path,
 
     std::vector<SageMeshVertex> raw_verts;
     std::vector<uint32_t> raw_indices;
-    struct RawSubmesh {
-        uint32_t first_index = 0u;
-        uint32_t index_count = 0u;
-        uint32_t material_id = 0u;
-    };
     std::vector<RawSubmesh> raw_submeshes;
     uint32_t gltf_material_count = (uint32_t)data->materials_count;
     bool have_first_mat = false;
@@ -773,6 +819,15 @@ static bool pack_mesh_v2(const std::string& gltf_path,
         }
     }
     cgltf_free(data);
+    return pack_mesh_cook_raw(raw_verts, raw_indices, raw_submeshes, hdr,
+                              gltf_material_count, out_virt, out_phys);
+}
+
+static bool pack_mesh_cook_raw(std::vector<SageMeshVertex>& raw_verts,
+                               std::vector<uint32_t>& raw_indices,
+                               const std::vector<RawSubmesh>& raw_submeshes,
+                               SageMesh2Header& hdr, uint32_t material_count_hint,
+                               std::vector<uint8_t>& out_virt, std::vector<uint8_t>& out_phys) {
     if (raw_verts.empty() || raw_indices.empty()) return false;
 
     std::vector<uint32_t> remap(raw_verts.size());
@@ -875,7 +930,7 @@ static bool pack_mesh_v2(const std::string& gltf_path,
     }
 
     hdr.lod_count = lod_count;
-    bool emit_mat_ext = (!raw_submeshes.empty() && (gltf_material_count > 0u || raw_submeshes.size() > 1u));
+    bool emit_mat_ext = (!raw_submeshes.empty() && (material_count_hint > 0u || raw_submeshes.size() > 1u));
     SageMesh2MaterialExt mat_ext = {};
     std::vector<SageMesh2Submesh> sub_records;
     if (emit_mat_ext) {
@@ -900,7 +955,7 @@ static bool pack_mesh_v2(const std::string& gltf_path,
         mat_ext.submesh_count = (uint32_t)sub_records.size();
         mat_ext.tri_mat_id_offset = (uint32_t)out_phys.size();
         mat_ext.tri_mat_id_count = tri_count;
-        mat_ext.material_count = std::max<uint32_t>(gltf_material_count, max_mat_id + 1u);
+        mat_ext.material_count = std::max<uint32_t>(material_count_hint, max_mat_id + 1u);
         if (!tri_mat_ids.empty()) {
             append_bytes(out_phys, tri_mat_ids.data(), tri_mat_ids.size() * sizeof(uint16_t));
         }
@@ -1248,6 +1303,54 @@ static bool pack_audio_bank(const std::vector<std::pair<std::string, std::string
 /* =========================================================================
  * 5. Self-describing IFF Binary Schema (SAGEBIN1) & Pong Scene
  * =========================================================================*/
+/* S4 reflection annotations: @range @step @enum @flags @units @tooltip
+ * @category @display @color @readonly @hidden @slider @angle-deg @asset-type.
+ * Every compiled schema carries a META chunk with unhashed names + UI hints;
+ * --strip-meta removes it for shipping / KUMO packs. */
+struct SchemaFieldAnn {
+    std::string display, units, tooltip, category;
+    double min = -INFINITY, max = INFINITY, step = 0.0, def = 0.0;
+    uint32_t hints = 0u;
+    uint32_t asset_filter = 0u;
+    std::vector<std::pair<uint64_t, std::string>> choices;
+};
+
+static std::vector<std::string> schema_tokenize(const std::string& s) {
+    std::vector<std::string> out;
+    size_t i = 0u;
+    while (i < s.size()) {
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+        if (i >= s.size()) break;
+        if (s[i] == '"') {
+            size_t j = i + 1u;
+            while (j < s.size() && s[j] != '"') ++j;
+            out.push_back(s.substr(i + 1u, j - i - 1u));
+            i = (j < s.size()) ? j + 1u : j;
+        } else {
+            size_t j = i;
+            while (j < s.size() && s[j] != ' ' && s[j] != '\t') ++j;
+            out.push_back(s.substr(i, j - i));
+            i = j;
+        }
+    }
+    return out;
+}
+
+static uint32_t schema_asset_type_from_name(const std::string& name) {
+    if (name == "mesh") return SAGE_ASSET_MESH;
+    if (name == "material") return SAGE_ASSET_MATERIAL;
+    if (name == "texture") return SAGE_ASSET_TEXTURE;
+    if (name == "shader") return SAGE_ASSET_SHADER;
+    if (name == "audio") return SAGE_ASSET_AUDIO;
+    if (name == "audio-bank") return SAGE_ASSET_AUDIO_BANK;
+    if (name == "collider") return SAGE_ASSET_COLLIDER;
+    if (name == "scene") return SAGE_ASSET_SCENE;
+    if (name == "schema") return SAGE_ASSET_SCHEMA;
+    if (name == "ibl") return SAGE_ASSET_IBL;
+    if (name == "volume") return SAGE_ASSET_VOLUME;
+    return SAGE_ASSET_BLOB;
+}
+
 static bool pack_schema_ini(const std::string& ini_path, std::vector<uint8_t>& out_virt,
                             const PackDiagSink& diag) {
     std::vector<uint8_t> raw;
@@ -1259,16 +1362,20 @@ static bool pack_schema_ini(const std::string& ini_path, std::vector<uint8_t>& o
 
     std::vector<SageSchemaStructDesc> structs;
     std::vector<SageSchemaFieldDesc> fields;
+    std::vector<std::string> struct_names, field_names, field_values;
+    std::vector<SchemaFieldAnn> anns;
     std::vector<uint8_t> data_sec;
     std::vector<char> strs_sec;
     strs_sec.push_back('\0');
 
     int cur_struct = -1;
+    uint32_t line_no = 0u;
     size_t pos = 0u;
     while (pos < text.size()) {
         size_t nl = text.find('\n', pos);
         std::string line = trim_str(nl == std::string::npos ? text.substr(pos) : text.substr(pos, nl - pos));
         pos = (nl == std::string::npos) ? text.size() : (nl + 1u);
+        line_no++;
         if (line.empty() || line[0] == '#' || line[0] == ';') continue;
 
         if (line.front() == '[' && line.back() == ']') {
@@ -1279,7 +1386,79 @@ static bool pack_schema_ini(const std::string& ini_path, std::vector<uint8_t>& o
             sd.data_offset = (uint32_t)data_sec.size();
             sd.first_field = (uint32_t)fields.size();
             structs.push_back(sd);
+            struct_names.push_back(sname);
             cur_struct = (int)structs.size() - 1;
+            continue;
+        }
+
+        if (line[0] == '@') {
+            std::vector<std::string> tok = schema_tokenize(line);
+            if (tok.size() < 2u || cur_struct < 0) {
+                diag.emit(SAGE_PACK_LOG_WARN, ini_path.c_str(), line_no,
+                          "malformed schema annotation");
+                continue;
+            }
+            std::string dir = tok[0].substr(1u);
+            const std::string& target = tok[1];
+            SageSchemaStructDesc& sd = structs[(size_t)cur_struct];
+            int fi = -1;
+            for (uint32_t k = sd.first_field; k < (uint32_t)fields.size(); ++k) {
+                if (field_names[k] == target) { fi = (int)k; break; }
+            }
+            if (fi < 0) {
+                diag.emit(SAGE_PACK_LOG_WARN, ini_path.c_str(), line_no,
+                          "annotation targets unknown field");
+                continue;
+            }
+            SchemaFieldAnn& a = anns[(size_t)fi];
+            SageSchemaFieldDesc& fd = fields[(size_t)fi];
+            if (dir == "range" && tok.size() >= 4u) {
+                a.min = std::strtod(tok[2].c_str(), nullptr);
+                a.max = std::strtod(tok[3].c_str(), nullptr);
+            } else if (dir == "step" && tok.size() >= 3u) {
+                a.step = std::strtod(tok[2].c_str(), nullptr);
+                a.hints |= SAGE_SCHEMA_HINT_SLIDER;
+            } else if ((dir == "enum" || dir == "flags") && tok.size() >= 4u &&
+                       (tok.size() % 2u) == 0u) {
+                for (size_t t = 2u; t + 1u < tok.size(); t += 2u) {
+                    a.choices.emplace_back(
+                        (uint64_t)std::strtoull(tok[t].c_str(), nullptr, 0), tok[t + 1u]);
+                }
+                fd.field_type = (dir == "enum") ? SAGE_SCHEMA_FIELD_ENUM_U32
+                                                : SAGE_SCHEMA_FIELD_FLAGS_U32;
+                {
+                    uint32_t uval = (uint32_t)std::strtoul(field_values[(size_t)fi].c_str(),
+                                                           nullptr, 0);
+                    std::memcpy(data_sec.data() + sd.data_offset + fd.offset, &uval, 4u);
+                    a.def = (double)uval;
+                }
+            } else if (dir == "units" && tok.size() >= 3u) {
+                a.units = tok[2];
+            } else if (dir == "tooltip" && tok.size() >= 3u) {
+                a.tooltip = tok[2];
+            } else if (dir == "category" && tok.size() >= 3u) {
+                a.category = tok[2];
+            } else if (dir == "display" && tok.size() >= 3u) {
+                a.display = tok[2];
+            } else if (dir == "color" && tok.size() >= 3u) {
+                if (tok[2] == "srgb") a.hints |= SAGE_SCHEMA_HINT_COLOR_SRGB;
+                else if (tok[2] == "linear") a.hints |= SAGE_SCHEMA_HINT_COLOR_LINEAR;
+                else if (tok[2] == "hdr") a.hints |= SAGE_SCHEMA_HINT_COLOR_HDR;
+            } else if (dir == "readonly") {
+                a.hints |= SAGE_SCHEMA_HINT_READONLY;
+            } else if (dir == "hidden") {
+                a.hints |= SAGE_SCHEMA_HINT_HIDDEN;
+            } else if (dir == "slider") {
+                a.hints |= SAGE_SCHEMA_HINT_SLIDER;
+            } else if (dir == "angle-deg") {
+                a.hints |= SAGE_SCHEMA_HINT_ANGLE_RAD_AS_DEG;
+            } else if (dir == "asset-type" && tok.size() >= 3u) {
+                a.hints |= SAGE_SCHEMA_HINT_ASSET_TYPE_FILTER;
+                a.asset_filter = schema_asset_type_from_name(tok[2]);
+            } else {
+                diag.emit(SAGE_PACK_LOG_WARN, ini_path.c_str(), line_no,
+                          "unknown or malformed schema annotation");
+            }
             continue;
         }
 
@@ -1293,6 +1472,7 @@ static bool pack_schema_ini(const std::string& ini_path, std::vector<uint8_t>& o
         SageSchemaFieldDesc fd = {};
         fd.name_hash = pack_xxh64_str(k);
         fd.offset = sd.stride;
+        SchemaFieldAnn ann;
 
         if (v.size() >= 2u && v.front() == '"' && v.back() == '"') {
             std::string str_val = v.substr(1u, v.size() - 2u);
@@ -1305,20 +1485,66 @@ static bool pack_schema_ini(const std::string& ini_path, std::vector<uint8_t>& o
             uint32_t uval = (uint32_t)std::strtoul(v.c_str(), nullptr, 0);
             fd.field_type = SAGE_SCHEMA_FIELD_U32;
             append_bytes(data_sec, &uval, sizeof(uint32_t));
+            ann.def = (double)uval;
         } else {
             float fval = (float)std::strtod(v.c_str(), nullptr);
             fd.field_type = SAGE_SCHEMA_FIELD_F32;
             append_bytes(data_sec, &fval, sizeof(float));
+            ann.def = (double)fval;
         }
         sd.stride += 4u;
         sd.field_count++;
         fields.push_back(fd);
+        field_names.push_back(k);
+        field_values.push_back(v);
+        anns.push_back(std::move(ann));
     }
 
     if (structs.empty()) return false;
     for (auto& sd : structs) {
         sd.layout_sig = pack_xxh64(fields.data() + sd.first_field,
                                    (size_t)sd.field_count * sizeof(SageSchemaFieldDesc));
+    }
+
+    /* META: unhashed names + UI hints, parallel 1:1 with SCHM. */
+    auto str_off = [&](const std::string& s) -> uint32_t {
+        if (s.empty()) return SAGE_SCHEMA_NO_STRING;
+        uint32_t off = (uint32_t)strs_sec.size();
+        strs_sec.insert(strs_sec.end(), s.begin(), s.end());
+        strs_sec.push_back('\0');
+        return off;
+    };
+    std::vector<SageSchemaStructMeta> smetas(structs.size());
+    std::vector<SageSchemaFieldMeta> fmetas(fields.size());
+    std::vector<SageSchemaEnumChoice> choices;
+    for (size_t s = 0u; s < structs.size(); ++s) {
+        smetas[s].name_off = str_off(struct_names[s]);
+        smetas[s].display_name_off = smetas[s].name_off;
+    }
+    for (size_t f = 0u; f < fields.size(); ++f) {
+        const SchemaFieldAnn& a = anns[f];
+        SageSchemaFieldMeta& fm = fmetas[f];
+        fm.name_off = str_off(field_names[f]);
+        fm.display_name_off = a.display.empty() ? fm.name_off : str_off(a.display);
+        fm.units_off = str_off(a.units);
+        fm.tooltip_off = str_off(a.tooltip);
+        fm.category_off = str_off(a.category);
+        fm.flags = a.hints;
+        fm.min_value = a.min;
+        fm.max_value = a.max;
+        fm.step = a.step;
+        fm.default_value = a.def;
+        fm.asset_type_filter = a.asset_filter;
+        if (!a.choices.empty()) {
+            fm.first_enum_choice = (uint32_t)choices.size();
+            fm.enum_choice_count = (uint32_t)a.choices.size();
+            for (const auto& cv : a.choices) {
+                SageSchemaEnumChoice ec = {};
+                ec.label_off = str_off(cv.second);
+                ec.value = cv.first;
+                choices.push_back(ec);
+            }
+        }
     }
 
     auto emit_chunk = [&](const char tag[4], const void* payload, uint32_t len) {
@@ -1342,6 +1568,21 @@ static bool pack_schema_ini(const std::string& ini_path, std::vector<uint8_t>& o
     emit_chunk("SCHM", schm.data(), (uint32_t)schm.size());
     emit_chunk("DATA", data_sec.data(), (uint32_t)data_sec.size());
     emit_chunk("STRS", strs_sec.data(), (uint32_t)strs_sec.size());
+
+    {
+        std::vector<uint8_t> meta;
+        uint32_t ver = SAGE_SCHEMA_META_VERSION;
+        uint32_t ec = (uint32_t)choices.size();
+        append_bytes(meta, &ver, 4u);
+        append_bytes(meta, &sc, 4u);
+        append_bytes(meta, &fc, 4u);
+        append_bytes(meta, &ec, 4u);
+        append_bytes(meta, smetas.data(), smetas.size() * sizeof(SageSchemaStructMeta));
+        append_bytes(meta, fmetas.data(), fmetas.size() * sizeof(SageSchemaFieldMeta));
+        if (!choices.empty())
+            append_bytes(meta, choices.data(), choices.size() * sizeof(SageSchemaEnumChoice));
+        emit_chunk("META", meta.data(), (uint32_t)meta.size());
+    }
 
     uint64_t chks = pack_xxh64(out_virt.data(), out_virt.size());
     emit_chunk("CHKS", &chks, sizeof(chks));
@@ -2270,9 +2511,24 @@ static bool pack_ibl(const std::string& source_spec,
     return true;
 }
 
+/* S4: META stripping happens after caching so one cooked-blob cache serves
+ * both authoring (META kept) and shipping (META stripped) builds. */
+static void apply_schema_strip(CookedEntry& out, bool strip_meta) {
+    if (!strip_meta || out.type != SAGE_ASSET_SCHEMA || out.virt.empty()) return;
+    uint8_t* stripped = nullptr;
+    size_t stripped_sz = 0u;
+    if (sage_schema_strip_meta(out.virt.data(), out.virt.size(), nullptr,
+                               &stripped, &stripped_sz) == SAGE_OK) {
+        out.virt.assign(stripped, stripped + stripped_sz);
+        sage_free(nullptr, stripped);
+        out.content_xxh64 = compute_content_hash(out.virt, out.phys);
+    }
+}
+
 static bool cook_single_entry(const RegisteredEntry& reg,
                               const std::string& cache_dir,
                               const std::string& glslc_bin,
+                              bool strip_meta,
                               const PackDiagSink& diag,
                               CookedEntry& out) {
     out = {};
@@ -2286,6 +2542,7 @@ static bool cook_single_entry(const RegisteredEntry& reg,
     if (try_load_cache(cache_dir, out.path_hash, fp, out.virt, out.phys)) {
         out.from_cache = true;
         out.content_xxh64 = compute_content_hash(out.virt, out.phys);
+        apply_schema_strip(out, strip_meta);
         return true;
     }
 
@@ -2315,6 +2572,22 @@ static bool cook_single_entry(const RegisteredEntry& reg,
         case EntryKind::Schema:
             ok = pack_schema_ini(reg.src_a, out.virt, diag);
             break;
+        case EntryKind::Volume: {
+            ok=read_file_bytes(reg.src_a,out.phys);
+            if(ok){
+                SageVolumeSource source={&out.phys,(uint64_t)out.phys.size(),
+                    [](void* context,uint64_t offset,void* dst,size_t size)->SageResult{
+                        const auto& data=*static_cast<const std::vector<uint8_t>*>(context);
+                        if(offset>data.size()||size>data.size()-offset)return SAGE_ERR_ARGUMENT;
+                        std::memcpy(dst,data.data()+(size_t)offset,size);return SAGE_OK;
+                    }};
+                SageVolumeConfig config=sage_volume_config_default();config.memory_budget_bytes=256ull*1024ull*1024ull;
+                SageVolumePlayer* player=sage_volume_open(&config,&source,nullptr);ok=player!=nullptr;
+                if(player){SageVolumeInfo info;sage_volume_info(player,&info);for(uint32_t f=0;ok&&f<info.frame_count;++f)ok=sage_volume_seek(player,(f+.25)/info.frames_per_second,0)==SAGE_OK;sage_volume_close(player);}
+            }
+            if(!ok)diag.emit(SAGE_PACK_LOG_ERROR,reg.src_a.c_str(),0u,"invalid SAGEVDB1 volume cache");
+            break;
+        }
         case EntryKind::Blob:
             ok = read_file_bytes(reg.src_a, out.virt);
             if (!ok) diag.emit(SAGE_PACK_LOG_ERROR, reg.src_a.c_str(), 0u, "cannot read blob file");
@@ -2341,12 +2614,49 @@ static bool cook_single_entry(const RegisteredEntry& reg,
         case EntryKind::Ibl:
             ok = pack_ibl(reg.src_a, out.virt, out.phys, diag);
             break;
+        case EntryKind::MeshRaw: {
+            /* S7: cook raw authoring vertices through the shared meshopt path. */
+            SageMesh2Header hdr = {};
+            std::memcpy(hdr.magic, SAGE_MSH2_MAGIC, 8u);
+            hdr.vertex_stride = sizeof(SageMeshVertex);
+            hdr.base_color_rgba[0] = 1.0f; hdr.base_color_rgba[1] = 1.0f;
+            hdr.base_color_rgba[2] = 1.0f; hdr.base_color_rgba[3] = 1.0f;
+            hdr.roughness = 0.5f;
+            bool have_aabb = false;
+            for (const auto& v : reg.raw_verts) {
+                if (!have_aabb) {
+                    for (int k = 0; k < 3; ++k) hdr.aabb_min[k] = hdr.aabb_max[k] = v.position[k];
+                    have_aabb = true;
+                } else {
+                    for (int k = 0; k < 3; ++k) {
+                        if (v.position[k] < hdr.aabb_min[k]) hdr.aabb_min[k] = v.position[k];
+                        if (v.position[k] > hdr.aabb_max[k]) hdr.aabb_max[k] = v.position[k];
+                    }
+                }
+            }
+            std::vector<SageMeshVertex> verts = reg.raw_verts;
+            std::vector<uint32_t> indices = reg.raw_indices;
+            std::vector<RawSubmesh> submeshes;
+            if (indices.size() >= 3u) submeshes.push_back({ 0u, (uint32_t)indices.size(), 0u });
+            ok = pack_mesh_cook_raw(verts, indices, submeshes, hdr, 0u, out.virt, out.phys);
+            if (!ok) diag.emit(SAGE_PACK_LOG_ERROR, reg.vpath.c_str(), 0u, "raw mesh cook failed");
+            break;
+        }
+        case EntryKind::TextureRaw: {
+            /* S7: cook raw authoring RGBA8 pixels through the shared mip path. */
+            std::vector<uint8_t> rgba = reg.raw_rgba8;
+            ok = pack_texture_cook_rgba(rgba, (int)reg.raw_width, (int)reg.raw_height,
+                                        reg.vpath.c_str(), out.virt, out.phys, diag);
+            if (!ok) diag.emit(SAGE_PACK_LOG_ERROR, reg.vpath.c_str(), 0u, "raw texture cook failed");
+            break;
+        }
     }
     if (!ok) return false;
 
     out.from_cache = false;
     out.content_xxh64 = compute_content_hash(out.virt, out.phys);
     save_cache(cache_dir, out.path_hash, fp, out.virt, out.phys);
+    apply_schema_strip(out, strip_meta);
     return true;
 }
 
@@ -2486,6 +2796,12 @@ static SageResult write_sagepak2_file(const std::string& output_path,
 
     std::vector<uint8_t> trailer;
     if (write_trailer && !items.empty()) {
+        /* S3 cold trailer v2 ("TRG2"): string offsets + pool followed by a
+         * persistent per-entry GUID table. GUIDs are deterministic from the
+         * vpath (sage_guid_from_name(vpath, 0)) so rebuilds and source-file
+         * moves keep scene/material links stable; readers prefer the stored
+         * table over any derived fallback. Legacy offset-only trailers stay
+         * readable (their first u32 is always 0, never the magic). */
         std::vector<uint32_t> str_offs(items.size());
         std::vector<char> pool;
         for (size_t i = 0u; i < items.size(); ++i) {
@@ -2493,8 +2809,22 @@ static SageResult write_sagepak2_file(const std::string& output_path,
             pool.insert(pool.end(), items[i].vpath.begin(), items[i].vpath.end());
             pool.push_back('\0');
         }
+        const uint32_t magic = 0x32475254u; /* "TRG2" little-endian */
+        const uint32_t count = (uint32_t)items.size();
+        const uint32_t guid_table_offset =
+            (uint32_t)(8u + str_offs.size() * sizeof(uint32_t) + 4u + pool.size());
+        append_bytes(trailer, &magic, sizeof(magic));
+        append_bytes(trailer, &count, sizeof(count));
         append_bytes(trailer, str_offs.data(), str_offs.size() * sizeof(uint32_t));
+        append_bytes(trailer, &guid_table_offset, sizeof(guid_table_offset));
         append_bytes(trailer, pool.data(), pool.size());
+        for (size_t i = 0u; i < items.size(); ++i) {
+            const std::string& vp = items[i].vpath;
+            uint64_t lo = (uint64_t)XXH64(vp.data(), vp.size(), 0u);
+            uint64_t hi = (uint64_t)XXH64(vp.data(), vp.size(), 0x5A6E67756964ull);
+            append_bytes(trailer, &lo, sizeof(lo));
+            append_bytes(trailer, &hi, sizeof(hi));
+        }
     }
 
     std::vector<uint8_t> out;
@@ -2557,6 +2887,7 @@ struct SagePackContext {
     std::string glslc_path;
     uint32_t worker_threads = 0u;
     bool write_debug_trailer = true;
+    bool strip_meta = false;
     SagePackDiagFn diag_fn = nullptr;
     void* diag_ud = nullptr;
     SagePackProgressFn progress_fn = nullptr;
@@ -2581,6 +2912,7 @@ SagePackContext* sage_pack_context_create(const SagePackConfig* cfg) {
     if (c.glslc_path) ctx->glslc_path = c.glslc_path;
     ctx->worker_threads = c.worker_threads;
     ctx->write_debug_trailer = (c.write_debug_trailer != 0);
+    ctx->strip_meta = (c.strip_meta != 0);
     ctx->diag_fn = c.diag_fn;
     ctx->diag_ud = c.diag_user_data;
     ctx->progress_fn = c.progress_fn;
@@ -2642,6 +2974,42 @@ SageResult sage_pack_add_mesh(SagePackContext* ctx,
     e.type = SAGE_ASSET_MESH;
     e.preferred_codec = SAGE_PACK_COMP_LZ4;
     e.src_a = gltf_path;
+    if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
+    ctx->entries.push_back(std::move(e));
+    return SAGE_OK;
+}
+
+/* S7: raw authoring data seams. `vertices` is vertex_count SageMeshVertex
+ * records (position[3], normal[3], uv[2]); LOD + compression stay in sage_pack. */
+SageResult sage_pack_add_mesh_raw(SagePackContext* ctx, const char* vpath,
+                                  const float* vertices, uint32_t vertex_count,
+                                  const uint32_t* indices, uint32_t index_count) {
+    if (!ctx || !vpath || !vertices || !indices || vertex_count == 0u || index_count < 3u)
+        return SAGE_ERR_ARGUMENT;
+    RegisteredEntry e;
+    e.kind = EntryKind::MeshRaw;
+    e.vpath = normalize_vpath(vpath);
+    e.type = SAGE_ASSET_MESH;
+    e.preferred_codec = SAGE_PACK_COMP_LZ4;
+    e.raw_verts.resize(vertex_count);
+    std::memcpy(e.raw_verts.data(), vertices, (size_t)vertex_count * sizeof(SageMeshVertex));
+    e.raw_indices.assign(indices, indices + index_count);
+    if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
+    ctx->entries.push_back(std::move(e));
+    return SAGE_OK;
+}
+
+SageResult sage_pack_add_texture_raw(SagePackContext* ctx, const char* vpath,
+                                     const uint8_t* rgba8, uint32_t width, uint32_t height) {
+    if (!ctx || !vpath || !rgba8 || width == 0u || height == 0u) return SAGE_ERR_ARGUMENT;
+    RegisteredEntry e;
+    e.kind = EntryKind::TextureRaw;
+    e.vpath = normalize_vpath(vpath);
+    e.type = SAGE_ASSET_TEXTURE;
+    e.preferred_codec = SAGE_PACK_COMP_ZSTD;
+    e.raw_width = width;
+    e.raw_height = height;
+    e.raw_rgba8.assign(rgba8, rgba8 + (size_t)width * (size_t)height * 4u);
     if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
     ctx->entries.push_back(std::move(e));
     return SAGE_OK;
@@ -2741,6 +3109,27 @@ SageResult sage_pack_add_blob(SagePackContext* ctx,
     if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
     ctx->entries.push_back(std::move(e));
     return SAGE_OK;
+}
+
+/* S7: packs a pre-serialized SAGEBIN1 scene blob with the SCENE asset type so
+ * the player / runtime can load it via sage_asset_load(..., SAGE_ASSET_SCENE). */
+SageResult sage_pack_add_scene(SagePackContext* ctx, const char* vpath, const char* file_path) {
+    if (!ctx || !vpath || !file_path) return SAGE_ERR_ARGUMENT;
+    RegisteredEntry e;
+    e.kind = EntryKind::Blob;
+    e.vpath = normalize_vpath(vpath);
+    e.type = SAGE_ASSET_SCENE;
+    e.preferred_codec = SAGE_PACK_COMP_ZSTD;
+    e.src_a = file_path;
+    if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
+    ctx->entries.push_back(std::move(e));
+    return SAGE_OK;
+}
+
+SageResult sage_pack_add_volume(SagePackContext* ctx,const char* vpath,const char* file_path) {
+    if(!ctx||!vpath||!file_path)return SAGE_ERR_ARGUMENT;
+    RegisteredEntry e;e.kind=EntryKind::Volume;e.vpath=normalize_vpath(vpath);e.type=SAGE_ASSET_VOLUME;e.preferred_codec=SAGE_PACK_COMP_NONE;e.phys_raw_no_compress=true;e.src_a=file_path;
+    if(e.vpath.empty())return SAGE_ERR_ARGUMENT;ctx->entries.push_back(std::move(e));return SAGE_OK;
 }
 
 SageResult sage_pack_add_pong_scene(SagePackContext* ctx, const char* vpath) {
@@ -2899,7 +3288,7 @@ static SageResult run_cook_and_pack(SagePackContext* ctx,
             if (failed.load() || cancelled.load()) break;
             uint32_t idx = next_idx.fetch_add(1u);
             if (idx >= total) break;
-            if (!cook_single_entry(ctx->entries[idx], ctx->cache_dir, ctx->glslc_path, diag, cooked[idx])) {
+            if (!cook_single_entry(ctx->entries[idx], ctx->cache_dir, ctx->glslc_path, ctx->strip_meta, diag, cooked[idx])) {
                 failed.store(true);
                 break;
             }

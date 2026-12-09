@@ -1,4 +1,4 @@
-# SAGE Milestone Plan — Toward RAGE-Class Feature Parity
+# SAGE Milestone Plan — Toward Production-Grade Game Development
 
 > Source of truth for direction: [SEED.pdf](../resources/internal/SEED.pdf)
 > (v0.1, "Totally Not RAGE"). This document extends SEED's four phases into a
@@ -7,6 +7,15 @@
 > principles intact and preparing for an eventual port to **KUMO** (a
 > capability-based `#![no_std]` Rust microkernel OS using `relibc` + NIMBUS SDK
 > on **Rockchip RK3588 / Orange Pi 5 Plus** with **Arm Mali-G610**).
+
+> **Direction expanded 2026-12-08:** retain the open-world simulation goals above
+> and pursue Unreal-class game-development capability through original designs.
+> M31–M60 below cover the production, tooling and shipping gaps beyond rendering
+> and fluids. Milestone completion means its stated scope passed, not general
+> parity with another engine. Numbers are identifiers, not a serial schedule.
+> The reference game (*Meiro*), hardware profiles (`REF_HIGH` = Linux x86-64 /
+> NVIDIA design center) and the `V`/`G`/`I`/`D`/`C` enabling tracks are in
+> [Path to a AAA-Class Reference](#path-to-a-aaa-class-reference-meiro-hardware-profiles--enabling-tracks).
 
 ## Guiding constraints
 
@@ -120,7 +129,11 @@ pins down concrete requirements that shape M1–M4:
 | Audio Parity (`sage_audio`, `sage_radio`) | **M8 Done** — `SAGEAUD1` QOA + `miniaudio` demand-paged streaming, 3D spatialization/Doppler, priority voice stealing, physics occlusion + LPF, 4-line Hadamard FDN reverb zones, bar/beat-quantized stems & stingers, `SAGEBIN1` `SageRadio` scheduler |
 | Compute RHI & Hybrid RT Core (`sage_rt`, `sage_denoise`) | **M8.5 Done** — `sage_gpu` Ink/Vulkan compute + barriers, Mali-G610 8×8 Valhall SW-BVH + `SAGESDF1` compute RT, CPU BVH/SDF oracle, SVGF temporal + à-trous denoiser, RK3588 NPU INT8 tensor packing, M13 HW RT/NPU plug-in vtables |
 | Open-World Streaming & LOD (`sage_stream`) | **M9 Done** — async cell streaming (`SageJobPool` + nested `.sagepack` sub-packs), multi-tier LOD0..LOD2 + HLOD/imposter horizon, per-cell `SAGESDF1` RT proxies, MLO interior portal culling, 6-plane frustum + 64×36 Hi-Z occlusion culling, heightfield terrain + ASTC splat + Jolt/Bullet tiles |
-| AI, Navigation & Population (`sage_ai`) | **Next (M10)** |
+| AI, Navigation & Population (`sage_ai`) | **M10 scoped implementation complete** — navigation, utility behavior and ambient population; production-scale upgrades in M49 |
+| Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
+| Fluids & volumes | **M20 open-core path complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` rendering and the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
+| Cinematic rendering & numerical upgrades | **M21–M30 planned** |
+| Production capability & shipping qualification | **M31–M60 planned** — assessed below; no engine-wide parity claim |
 
 ## RAGE feature map
 
@@ -336,7 +349,7 @@ CPU Ink; `sage_render3d_test` + `sage_boundary_check` pass on macOS and KUMO
   halo, sun/moon discs, twilight sky shifts, twinkling procedural starfield, and
   exponential distance fog.
 - [x] **Bandwidth-conscious volumetric cloud & storm pass:**
-  - Startup-baked tileable 32³ Perlin-Worley 3D noise atlas (`256×256` RGBA8,
+  - Startup-baked tileable 32³ value–Worley 3D noise atlas (`256×256` RGBA8,
     256 KiB) + `CloudMapA`/`CloudMapB` coverage texture (`textures/cloud_map`,
     real `SAGETEX1` ASTC 4×4 + BC7 + RGBA8).
   - Quarter-resolution (`W/2 × H/2` `RGBA16F`) raymarched volumetric clouds with
@@ -678,7 +691,65 @@ Tracked in detail in [docs/MATERIALS_ROADMAP.md](MATERIALS_ROADMAP.md):
 - **M17 *(Complete)*:** Two-tier BSSRDF subsurface scattering in `sage_render3d` — Desktop Separable Jimenez (2015) Christensen-Burley H+V SSSS with additive `ONE+ONE` crisp specular recombine + Mali-G610 zero-writeback Mobile On-Tile Pre-Integrated Burley Curvature LUT (`luts/bssrdf_preintegrated`, 32×32 `RGBA16F`, 8 KiB) + exact metric shadow-map thickness backlit translucency + interactive `sage_material_demo` (thin-eared bust, shader-ball torus, 20-preset gallery, live `sage_ui` inspector, white-furnace mode; **0.223 ms GPU @ 1280×720**, **27/27 CTests**).
 - **M18 *(Complete)*:** Full-spectrum BSDF/BTDF/random-walk BSSRDF ray tracing across Tier 0 CPU reference, native Tier 1 Vulkan Compute SW-RT, native Tier 2 `VK_KHR_acceleration_structure` + `VK_KHR_ray_query`, native Tier 3 Apple Silicon Metal 3 HW RT, and Tier 4 CUDA (`SAGE_HAVE_CUDA` launcher + honest host fallback), plus lobe-separated **albedo/BSDF demodulation** in CPU SVGF, Vulkan SVGF, and RK3588 NPU INT8. Verified on Apple M4 Pro: **99.00 dB** coherent parity across all 6 lobes, **36.20 dB** (Metal 3 / CPU Ref), **44.31 dB** (Vulkan Compute / CPU Ref), and **36.88 dB** (Metal 3 / Vulkan Compute) at 128 SPP on the Cornell Box + 6 sculpted Suzanne exit scene, white-furnace / in-volume NEE / nested-volume / demodulation checks, **29/29 CTests**, and KUMO SDK cross-build. The C99 `sage_m18_cornell_test` (anisotropic gold, velvet, clearcoat, dispersive glass, closed jade/wax busts) additionally gates front-face/IOR-stack and dispersion regressions. See [implementation evidence](MATERIALS_ROADMAP.md#m18-implementation-evidence-2026-12-07).
 - **M19 *(Complete)*:** Unified single-source render-mesh collision (`sage_phys_mesh.c`, `sage_phys_jolt_m19.inl`, Bullet3 `btGImpactMeshShape` parity, `sage_pack --collider-dynamic`, `sage_mesh_phys_demo`): exact Mirtich (1996) closed-mesh volume/COM/inertia (`sage_phys_compute_mesh_mass_properties`), per-triangle physical materials (`friction`/`restitution`/`wetness`/`audio_material_tag` on contacts & raycasts), Tier B clean-room V-HACD compound hulls with zero-build `SAGEPHY1` v2 restore (**1.42 ms/step @ 250 bodies**, **84.5 KiB** shared RAM, **24.9 mm** avg concave fit error vs 196.1 mm single hull), Tier C1 shared `SAGESDF1` custom Jolt dynamic shape (`User1`, **1.70 ms/step @ 100 bodies**, marble-in-bowl & torus-on-Suzanne-ear verified), and Tier C2 direct 32-byte linear tri-BVH dynamic shape (`User2`, **0.0 mm** geometric error, **6.27 ms/step @ 100 bodies**). Verified with bit-identical 180-tick determinism hashes, **30/30 CTests**, `sage_boundary_check`, `sage_sdk_smoke_test`, and `aarch64-unknown-kumo` SDK cross-build. See [benchmark report](MATERIALS_ROADMAP.md#m19-implementation-evidence--comparative-benchmark-sage_mesh_phys_demo---bench-2026-12-07).
-- **M20:** Three-tier fluid & volumetric simulation (`sage_fluid`): Tier 1 SPlisHSPlasH (MIT) / spatial-hash PBF-SPH (inspired by The Fluid Toy, MIT), Tier 2 NVIDIA PhysX Flow (`NvFlow`, BSD-3-Clause) Vulkan gameplay fire/smoke, and Tier 3 cinematic VDB playback (`SAGEVDB1` open core + optional `ZibraVDB` plugin).
+- **M20 *(Open-core path complete; NvFlow vendor adapter deferred)*:** Three-tier fluid & volumetric simulation (`sage_fluid`, `sage_fluid_render`): Tier 1 GPU/CPU spatial-hash PBF liquid with screen-space depth/thickness shading and M16 BTDF/Beer-Lambert optics, Tier 2 portable sparse Eulerian fire/smoke (`SAGE_FLUID_CPU_GAS`) with thermal buoyancy, vorticity confinement and moving M19 SDF colliders, and Tier 3 cinematic `SAGEVDB1` playback with depth-aware GPU raymarch driven by `sage_seq`. The NVIDIA PhysX Flow (`NvFlow`, BSD-3-Clause) context adapter remains optional and host-gated; it requires an NVIDIA CUDA/Vulkan host and is not available on the verified Apple/KUMO targets.
+
+#### M20 implementation checkpoint (2026-12-08; open-core paths complete)
+
+- [x] CPU and Vulkan PBF implementations, explicit readback, budget diagnostics
+  and M19 SDF coupling tests; Vulkan execution verified on Apple M4 Pro, not Mali.
+- [x] Open `SAGEVDB1` compiler/playback, unsigned 8-bit and FP16 channels, sparse
+  brick mipmaps, independent LZ4 frames, ranged pack reads and async seek publication.
+  FP16 tests cover every nonnegative finite binary16 value and rounding edges.
+- [x] Optional host-only `sage_vdb_import` reads actual OpenVDB sequences,
+  resamples channel transforms and produces caches for `sage_pack --volume`.
+  OpenVDB 14.0.0 round-trip test passes; no OpenVDB dependency enters core archives.
+- [x] Sequencer volume tracks with scrub/loop/fades and checkpoint-time evaluation.
+- [x] Asynchronous sequencer volume evaluation with captured timeline state,
+  overlapping tracks, failure handling and safe clear/destroy of pending jobs.
+- [x] Streamed volume evaluation integrated with depth-aware rendering:
+  `sage_volume_copy_dense()` exports the published frame pair; the
+  `sage_fluid_render` composite ray marches it against stored scene depth,
+  with blackbody temperature emission and Beer-Lambert extinction.
+- [x] Screen-space liquid depth/thickness/normal reconstruction and M16 optical
+  rendering: Vulkan compute splat (or CPU upload for CPU PBF) produces atomic
+  min-depth/add-thickness layers; the composite bilaterally smooths depth,
+  reconstructs normals, refracts the scene color with the material IOR, applies
+  Beer-Lambert attenuation and a sun highlight.
+- [x] Sparse Eulerian gas backend with gas/collider integration and depth-aware
+  volume rendering: 8³ active-block masking, semi-Lagrangian transport, Jacobi
+  pressure projection, temperature buoyancy, curl-based vorticity confinement,
+  weather wind/rain, persistent emitters and moving M19 mesh-SDF colliders.
+  The reserved `SAGE_FLUID_NVFLOW` backend remains an optional vendor adapter;
+  the portable backend fulfills the Tier 2 gameplay fire/smoke requirements.
+- [ ] Optional SPlisHSPlasH adapter and dependency/portability qualification
+  (desktop reference oracle, not required by the portable core).
+- **Deferred by user (2026-12-08): ZibraVDB.** M20's cinematic completion path is
+  the open OpenVDB-to-`SAGEVDB1` pipeline. A licensed Zibra SDK is not a completion
+  requirement; its reserved backend remains unavailable until a future adapter
+  is implemented and tested. The user's Vibrant successor is not yet ready.
+- **Deferred: NVIDIA NvFlow vendor adapter.** The public BSD-3-Clause SDK requires
+  an NVIDIA CUDA/Vulkan host; it cannot execute on the verified Apple M4 Pro or
+  KUMO QEMU targets. The plugin boundary (`SageFluidOps` gas hooks) and portable
+  sparse gas backend are in place so an adapter can be added on NVIDIA hosts
+  without changing the engine API.
+- [x] Interactive three-tier demo (`sage_fluid_demo`) and integrated
+  performance/quality acceptance; SDK packaging and constrained-device checks.
+
+**M20 evidence (Apple M4 Pro, MoltenVK; 2026-12-08):** `sage_fluid_test`,
+`sage_fluid_gpu_test`, `sage_fluid_gas_test`, `sage_fluid_mesh_test`,
+`sage_fluid_render_test`, `sage_volume_test`, `sage_vdb_import_test` and
+`sage_fluid_demo --bench` pass within the **45/45 CTest** suite together with
+`sage_boundary_check` and `sage_sdk_smoke_test` (regenerated SDK zip,
+`has_vdb1: true`, `"SAGEVDB1": 1`). GPU PBF: 4096 particles 2.97 ms/step
+(2.49 MiB), 16384 3.90 ms/step (3.82 MiB), 32768 6.50 ms/step (5.59 MiB).
+The demo bench reports Tier 1 liquid 2.08 ms/frame (481 fps), Tier 2 gas
+4.45 ms/frame (225 fps, 2.91 ms CPU simulation), and Tier 3 cinematic volume
+1.71 ms/frame (585 fps) at 960×540, with 0.99/1.24/1.49 MiB fluid GPU residency.
+Depth occlusion is asserted for liquid, gas and volume pixels. The gas test also
+passes on **live KUMO QEMU** with identical buoyancy/wind numbers and exit 0.
+Cache layout, limits, dense export and importer usage are documented in
+[ASSET_PACK_V2.md](ASSET_PACK_V2.md). The interactive demo needs a Vulkan
+window; the gas solver and SDK archives remain portable.
 
 ---
 
@@ -701,8 +772,8 @@ plugs it into the M21 profile; nothing is mandatory on KUMO.
 | **M24** | Baked probe GI & local reflection probes (+ desktop dynamic tier) | Interiors stop looking flat under IBL-only lighting |
 | **M25** | Projected PBR decals | Authored surface detail without extra geometry or a G-buffer |
 
-Later candidates (not scheduled): hair and cloth shading models, volumetric
-local lights, and virtualized geometry beyond M9 LOD/HLOD.
+Further upgrades are scheduled below: virtualized geometry/textures in M45,
+volumetric local lighting in M46, hair/cloth shading in M47 and simulation in M48.
 
 #### M21 — Render Quality Profiles & Dynamic Resolution
 
@@ -811,6 +882,1319 @@ conform to surface curvature.
 
 ---
 
+### M26–M30 — Fluid Numerics, Hybrid Liquids & Surface-Water Upgrades
+
+**Status: planned, 2026-12-08.** These milestones upgrade M20's fluid systems and
+cover the numerical methods that its original scope did not specify. They do
+**not** defer M20's existing exits: the portable CPU/Vulkan liquid solver,
+material-aware liquid rendering, sparse Eulerian fire/smoke with thermal
+buoyancy and vorticity confinement, moving M19 colliders, streamed cinematic
+playback, and interactive three-tier demo remain M20 requirements.
+
+The NVIDIA NvFlow vendor adapter remains optional and host-gated; M20's gas tier
+is provided by the tested portable `SAGE_FLUID_CPU_GAS` backend through the same
+`SageFluidOps` gas hooks an NvFlow adapter would implement.
+
+The baseline audit distinguishes implementation from naming: current M20 PBF
+uses particle-density constraints and Jacobi-style position updates, not a grid
+pressure-Poisson solve. Its spatial hash is not an Eulerian velocity grid. M19
+has trilinear mesh SDF sampling; M20 volume playback has trilinear spatial and
+linear temporal interpolation. M12 has analytic waves and submerged-body
+buoyancy, not shallow-water transport or thermal buoyancy. M5's cloud baker
+combines value noise and Worley noise despite its earlier Perlin–Worley label.
+A backend enum, shader that merely compiles, or third-party feature list does
+not count as an implemented, integrated engine feature.
+
+#### Coverage and ownership
+
+| Requested method | Existing baseline | Upgrade owner and deliverable |
+| --- | --- | --- |
+| Incompressible Navier–Stokes equations | M20 PBF approximates liquid incompressibility; M20 sparse gas adds block-masked semi-Lagrangian transport with Jacobi projection | **M26:** independently testable Eulerian reference, explicit assumptions and convergence evidence |
+| Operator splitting / Chorin projection | Not established by the current SAGE implementation | **M26:** documented transport/forces/projection order and matching discrete operators |
+| Eulerian staggered / collocated grids | M20 specifies sparse Eulerian gases without fixing variable placement | **M26:** staggered MAC reference, explicit collocated-backend semantics and checkerboard tests |
+| Semi-Lagrangian advection | Required transport work in M20 gas integration | **M26:** bounded baseline with measured diffusion and boundary handling |
+| Trilinear interpolation | M19 SDF and M20 playback implemented | **M26/M30:** shared tested sampling contracts, sparse halos and CPU/GPU parity |
+| Tricubic interpolation | Not implemented | **M30:** selectable limited tricubic sampling and quantified quality/cost |
+| Thermal buoyancy | M12 Archimedes buoyancy is a different feature; M20 sparse gas implements temperature forcing | **M20 → M26:** integrated; validate temperature/density forcing quantitatively |
+| Vorticity confinement | M20 sparse gas implements curl-based confinement; calibration remains open | **M20 → M26/M30:** calibrated curl diagnostics and bounded detail controls |
+| Curl noise | Not explicitly covered previously | **M30:** seeded vector-potential curl fields, obstacle treatment and divergence tests |
+| Perlin noise | Current cloud implementation uses value/Worley noise | **M30:** actual gradient Perlin noise, versioned cloud recipes and derivative tests |
+| Pressure Poisson equation | Current PBF constraints do not solve it | **M26:** explicit pressure system and boundary conditions; **M27:** scalable solver family |
+| Iterative Jacobi solver | Current PBF Jacobi updates are not grid-pressure Jacobi | **M26:** pressure reference implementation; **M27:** measured baseline |
+| Red–Black Gauss–Seidel | Not implemented | **M27:** ordered two-color pressure sweeps with sparse-halo synchronization |
+| Successive Over-Relaxation (SOR) | Not implemented | **M27:** configurable relaxation, admissible parameters and convergence diagnostics |
+| FFT pressure solver | Not implemented | **M27:** restricted periodic, constant-coefficient rectangular-domain backend |
+| Hybrid PIC (Particle-In-Cell) | M20 PBF/SPH is a separate liquid formulation | **M28:** particle/grid transfer, grid projection and PIC reference mode |
+| FLIP (Fluid-Implicit-Particle) | Not implemented | **M28:** velocity-increment transfer, explicit PIC/FLIP blending and reseeding |
+| RK2 integration | Current PBF force/prediction step is first-order | **M26/M28:** midpoint trajectory tracing and particle advection, isolated order tests |
+| Signed distance fields (SDF) | M19 implemented; M20 CPU mesh coupling tested | **M26/M30:** pressure boundary integration, moving/deforming fields and error-controlled updates |
+| Jump-Flood Algorithm (JFA) | M19 uses mesh/BVH distance queries and separate sign classification | **M30:** approximate GPU distance construction with sign, refinement and fallback policies |
+| 2D shallow-water equations (SWE) | M12 analytic water is not a depth-integrated solver | **M29:** conservative depth and horizontal-momentum evolution over terrain |
+| Heightfield flux integration | M9 terrain heights do not transport water | **M29:** shared face fluxes, bed-source balance, wet/dry fronts and streamed tile exchange |
+
+Numbers identify deliverables, not a requirement to serialize every track.
+M26 builds on M19/M20; M27 builds on M26; M28 requires M26/M27; M29 can proceed
+from M9/M12/M20 plus the M26 validation infrastructure; M30 builds on M5/M19/M20
+and consumes M26's field contracts. M21 quality profiles select available
+runtime options. S4 reflection and S5 lifecycle/checkpoints expose the controls
+through the SDK, without introducing an engine dependency on SAGE-Lab.
+
+#### M26 — Incompressible Flow Reference & Numerical Contracts
+
+- [ ] Implement a pure-C99 CPU reference for incompressible Navier–Stokes flow,
+      initially constant-density and with explicit viscosity. Document units,
+      gravity, boundary conditions, and the low-Mach/Boussinesq assumptions used
+      for temperature-driven smoke. Combustion expansion, where enabled, must
+      expose its nonzero divergence target rather than claim strict zero divergence.
+- [ ] Use a staggered **MAC grid**: face-centered velocity, cell-centered
+      pressure and transported scalars. Document the actual placement of every
+      field in each production backend, including any collocated representation.
+      Validate compatible discrete divergence/gradient operators and suppression
+      of checkerboard pressure modes; a collocated backend must meet the same
+      physical tests, not be relabeled as staggered.
+- [ ] Implement **operator splitting / Chorin projection**: transport, external
+      forces and viscosity, pressure solution, then velocity correction. Specify
+      pressure gauges, solid normal velocity, free-surface/inflow/outflow
+      conditions, disconnected domains, and solvability for closed Neumann regions.
+- [ ] Provide **semi-Lagrangian advection** with trilinear interpolation and
+      **RK2 midpoint** backtracing. Define ghost-cell/extrapolation rules at
+      sparse-block and solid boundaries. Add a limited higher-order correction
+      only with overshoot and positivity tests. Report whole-step splitting
+      order separately from RK2 trajectory order.
+- [ ] Add grid **pressure Poisson** assembly/operator application and an
+      **iterative Jacobi** reference. Expose normalized pressure residual,
+      divergence error, iteration count, and explicit nonconvergence status.
+- [ ] Validate **thermal buoyancy**, cooling and **vorticity confinement** against
+      M20's integrated gas backend. Expose physical forcing separately from
+      artistic enhancement; confinement disabled must give a useful baseline.
+- [ ] Upgrade PBF diagnostics: density error distributions, displaced volume,
+      momentum exchange, viscosity/surface-tension calibration and timestep
+      sensitivity. Add bounded adaptive substepping so stable high-speed motion
+      does not depend solely on silently damping velocity; report every clamp
+      and dropped interval. Keep the fixed-step deterministic mode available.
+
+**Exit:** checked-in analytic/manufactured fields and obstacle fixtures exercise
+32²/64²/128² and 16³/32³/64³ resolutions. Projection reduces nonzero divergence
+by at least 100× and reaches a dimensionless L2 divergence target of 1e-3 in the
+baseline fixtures; CPU reference pressure relative residual reaches 1e-6.
+RK2 trajectory error decreases by at least 3.5× when its timestep halves in an
+isolated smooth-field test with interpolation error controlled. Record full
+solver convergence, Taylor–Green vortex decay, rotating-scalar diffusion,
+hydrostatic rest, moving-wall leakage and heated-plume behavior. No fabricated
+precision parity: CPU/GPU comparison tolerances and units are part of each test.
+These are acceptance targets, not measurements already achieved.
+
+#### M27 — Pressure Solver Portfolio & Scalable Projection
+
+- [ ] Add a versioned pressure-solver interface sharing M26's operator and
+      boundary description. Implement **Jacobi, Red–Black Gauss–Seidel and SOR**
+      as selectable, tested paths; document sweep ordering and synchronization.
+      Validate relaxation parameters against the operator class rather than
+      applying one global SOR constant to all scenes.
+- [ ] Implement an **FFT pressure solver** for uniform, constant-coefficient,
+      periodic rectangular domains. Match its Fourier eigenvalues to the chosen
+      discrete Laplacian, remove the compatible RHS mean, and fix the zero mode.
+      Reject unsupported solid masks, coefficients or boundary conditions
+      explicitly. Broader separable boundary support is a separately tested
+      extension, not an implied FFT capability.
+- [ ] Benchmark a preconditioned conjugate-gradient and/or multigrid production
+      path against these baselines for large sparse domains. Select defaults by
+      measured time to a common residual and divergence target, not by iterations
+      per second. A supported backend need not be the default on every GPU.
+- [ ] Add residual/stagnation monitoring, bounded iteration budgets, warm-start
+      invalidation when topology changes, and explicit failed-solve behavior.
+      No high-quality mode may disguise an unconverged pressure field as success.
+
+**Exit:** every applicable solver passes the same manufactured-pressure suite;
+FFT agrees with the reference to 1e-5 relative L2 error on nonzero periodic test
+modes. Solid-wall, variable-coefficient and disconnected-domain tests exercise
+eligible iterative solvers and verify FFT rejection. Publish time-to-tolerance,
+peak RAM/VRAM and p50/p95 timestep costs at increasing resolutions on named
+hardware. KUMO results require actual device execution; cross-compilation alone
+cannot satisfy its performance gate. Audit the chosen FFT implementation and
+all transitive dependencies before including them in permissive core archives.
+
+#### M28 — Hybrid PIC/FLIP Liquids
+
+- [ ] Add a **hybrid particle-in-cell (PIC)** backend with weighted particle-to-grid
+      velocity/mass transfer, staggered-grid pressure projection and grid-to-particle
+      sampling. Retain a pure PIC mode as the dissipative comparison baseline.
+- [ ] Implement **FLIP** using the change in projected grid velocity, with a
+      documented PIC/FLIP blend. Apply gravity and collision impulses exactly once
+      across transfer stages. Add RK2 particle advection and velocity extrapolation
+      near free surfaces and solids.
+- [ ] Handle particle reseeding, empty cells, moving M19 SDFs, free surfaces,
+      fluid/solid momentum exchange and mass accounting. Keep material units,
+      emitters, render interfaces, sequencer state and diagnostics compatible with
+      M20; solver choice must not require a separate gameplay API.
+- [ ] Compare against M20 PBF and the optional desktop reference solver using
+      identical tank, dam-break, pouring and rotating-fluid scenes. Quantify
+      dissipation, particle noise, volume drift, thin-sheet loss and total cost.
+
+**Exit:** source-free tank tests retain particle mass within 1e-5 relative error
+and reconstructed liquid volume within 1% over 10 simulated seconds. Transfer
+unit tests preserve constant velocity and momentum to declared floating-point
+tolerances. The selected PIC/FLIP blend must improve vortex retention over pure
+PIC without uncontrolled kinetic-energy growth. Publish errors and resource
+budgets at 4k/16k/32k particles and at a larger desktop tier. PBF remains available
+for low-memory gameplay; this milestone adds a distinct, verified solver family.
+
+#### M29 — Conservative Shallow Water & Terrain Fluxes
+
+- [ ] Implement the **2D shallow-water equations (SWE)** for depth and horizontal
+      momentum over M9 terrain bathymetry. Use a conservative finite-volume
+      **heightfield flux integration** scheme with equal/opposite shared-face
+      fluxes, hydrostatic reconstruction and balanced bed-slope source terms.
+- [ ] Add CFL-based substepping, nonnegative depth, wetting/drying, boundary
+      inflow/outflow, rainfall, drainage and friction with explicit mass budgets.
+      A single-valued heightfield cannot represent overturning waves; handoff to
+      M20/M28 particles must record transferred mass and momentum without counting
+      it twice.
+- [ ] Exchange halo data and water fluxes across streamed world tiles. Define
+      how unloaded neighbors retain water and how save/load restores depth,
+      momentum and pending transfers. Connect resulting water height/velocity to
+      M12 buoyancy, gameplay queries and material-aware rendering.
+
+**Exit:** a non-flat lake at rest preserves its free surface to 1e-4 of the
+reference depth over 1,000 steps. Closed-basin water mass error stays below 1e-4
+relative, including wet/dry transitions and tile unload/reload. Dry states stay
+finite and nonnegative without concealing mass loss through unconditional depth
+clipping. Dam-break propagation agrees with a 1D reference within 5% front-position
+error at a documented resolution; sloping-channel and rainfall tests close their
+source/sink budgets. Demonstrate a river-to-floodplain scene on tiled terrain.
+
+#### M30 — Higher-Quality Fields, Turbulence & GPU Distance Updates
+
+- [ ] Consolidate **trilinear** sampling, sparse halo construction and derivatives;
+      add selectable **tricubic interpolation** with limiting for transported
+      nonnegative fields. Preserve trilinear sampling as the portable baseline.
+      Test constant/linear reproduction, smooth-field accuracy, boundary seams,
+      density/temperature overshoot and interpolation-specific resource cost.
+- [ ] Implement actual seeded **gradient Perlin noise** with smooth derivatives.
+      Preserve existing value/Worley cloud recipes under their correct names;
+      version recipes so existing authored skies do not change unexpectedly.
+- [ ] Add **curl noise** from a vector potential with explicit amplitude, spatial
+      scale and temporal scale. Provide obstacle-aware treatment and projection
+      where required. Expose **vorticity confinement** separately; procedural
+      velocity injection is not evidence of an accurate Navier–Stokes solve.
+- [ ] Add **Jump-Flood Algorithm (JFA)** GPU distance construction for voxelized
+      seeds, followed by local refinement where needed. Determine sign separately;
+      do not infer it from unsigned JFA propagation. Compare with M19 mesh/BVH
+      distance queries, track errors near thin walls, and retain the reference
+      fallback when a requested collision-error budget cannot be met.
+- [ ] Support bounded updates for moving/deforming SDFs with explicit completion
+      fences and immutable published versions. Integrate interpolation and field
+      quality with M21 profiles, M20 emitters and streamed volume metadata.
+
+**Exit:** seeded fields repeat deterministically within each backend and satisfy
+recorded CPU/GPU tolerances. Periodic compatible-discrete curl tests reach a
+normalized divergence norm of 1e-5; solid-boundary tests verify projection removes
+leakage after field shaping. Limited tricubic sampling improves smooth-fixture
+L2 error over trilinear without new extrema. Refined JFA stays within one voxel
+of reference distance on the declared fixtures, with separately verified sign
+and an explicit fallback for failing thin-wall cases. Publish field-update and
+sampling costs, including halos, under the selected device memory budget.
+
+#### Evidence and integration rules for M26–M30
+
+All new runtime contracts remain C99; optional C++/vendor adapters stay behind
+versioned plugin boundaries and audited licenses. No solver is advertised as
+available before it passes its functional tests. SDK manifests report supported
+solver, grid, interpolation and boundary modes; checkpoints record solver choice,
+parameters, simulation time, seeds and state format version. Tests distinguish
+same-backend replay determinism from cross-device numerical tolerance.
+
+Each milestone publishes reproducible scenes, commands, compiler/backend versions,
+units, error norms, grid/particle counts, timestep, p50/p95 time and peak memory.
+Tests run without noise, confinement or artistic forcing first, then test those
+features independently. Pressure residual alone does not prove conservation,
+and a visually convincing demo alone does not prove any numerical method.
+
+The reference design is informed by [Bridson's fluid-simulation course](https://www.cs.ubc.ca/~rbridson/fluidsimulation/)
+and the projection/advection discussion in [GPU Gems, Chapter 38](https://developer.nvidia.com/gpugems/gpugems/part-vi-beyond-triangles/chapter-38-fast-fluid-dynamics-simulation-gpu).
+Procedural velocity fields follow the mathematical approach of
+[Bridson, Hourihan and Nordenstam's curl-noise work](https://www.cs.ubc.ca/~rbridson/docs/bridson-siggraph2007-curlnoise.pdf).
+Distance-transform validation must respect JFA's approximate nature, discussed
+in the [GPU distance-transform literature](https://www.comp.nus.edu.sg/~tants/pba_files/pba-old.pdf).
+These references inform original implementation; they do not authorize importing
+code without a separate license audit.
+
+---
+
+## M31–M60 — Production Capability & Unreal-Class Ambition
+
+**Assessment and plan: 2026-12-08. All milestones in this section are planned.**
+This is an engineering gap assessment from the present SAGE source, public
+headers, tests and roadmap, compared with public Epic documentation. It is not
+a head-to-head benchmark, a full implementation audit, or a claim that every
+Unreal feature is production-ready on every platform. Epic's documentation is
+live; comparisons must record the exact release, enabled plugins and hardware
+when measured. We target equivalent useful outcomes, not proprietary designs,
+asset compatibility, product branding or a clone of the Unreal Editor.
+
+### What the gap actually means
+
+SAGE currently has a substantial collection of engine foundations and focused
+demos. It has not yet demonstrated the integrated workflows, scale, reliability,
+platform qualification or external production use needed to call it an
+Unreal-class general-purpose engine. Completing M20–M30 would improve fluids and
+rendering significantly, but would not close those other gaps. A believable
+character game, for example, depends on asset iteration, animation authoring,
+input, UI, persistence, debugging and packaging as much as it depends on shading.
+
+Use three separate objectives:
+
+1. **Selected-game competitiveness:** ship a well-defined game with competitive
+   visuals, responsiveness, performance and iteration speed. This is achievable
+   before broad engine parity and is the first product goal.
+2. **Production capability:** another team can build, debug, localize, ship,
+   patch and maintain games using supported SDKs and tools without routine engine
+   surgery. Prove this through M57–M59, not through feature counts.
+3. **Breadth and ecosystem:** support substantially different game genres,
+   platforms, content pipelines and independent teams. Training, support,
+   plugins and years of maintenance are continuing work, not an algorithm milestone.
+
+There is no defensible percentage-complete or delivery date from the current
+evidence. Full general-purpose competitiveness is a multi-year, multidisciplinary
+program as an engineering planning judgment, not a schedule estimate. Estimate
+individual releases after selecting their games, staffing, hardware and scope.
+Strong automation can accelerate implementation and checks; it does not replace
+artist/designer trials, platform access, physical-device testing or shipped games.
+
+### Evidence-backed baseline and capability ownership
+
+**Existing** below means a scoped implementation is present, not production
+equivalence. **Gap** means absent from the reviewed public contracts or not
+demonstrated by the reviewed evidence; M31 will maintain the exhaustive inventory.
+The SAGE-Lab SEED was read for interface ownership; its implementation was not
+audited here. Editor requirements below are companion work for that repository,
+not claims that Lab already implements them.
+
+| Area | SAGE baseline / material gap | Existing and new owners |
+| --- | --- | --- |
+| Rendering | PBR/SSS/RT and individual reference tests exist. Temporal reconstruction, comprehensive GI, large-scene lighting and performance qualification remain | M21–M25; M33, M45–M47 |
+| Fluids | M20 portable PBF liquid, sparse gas, depth-aware liquid/volume rendering and the three-tier demo are complete; an NVIDIA NvFlow adapter remains optional | M20; M26–M30; M42 |
+| Runtime scheduling | ECS is single-thread owned; current jobs API permits one owning batch per pool. No general dependency scheduler is established | M32 |
+| Scene identity and authoring | S3 landed persistent GUIDs, hierarchy, labels/asset refs and self-describing SAGEBIN1 scenes; S4 landed reflective META schemas, validation and a mutable editor; S5 landed deterministic tick snapshots, replay scrubbing, PIE play/pause/step and hot-reload hooks. Full lifecycle polish continues in M35/M53 | M35, M53 |
+| Content pipeline | Typed packs, import and incremental packing exist; shared build caches, robust reimport and distributed cooking need production workflows | S2; M34 |
+| Scripting and nodes | M11 compact custom VM is not a Lua integration or a complete designer programming environment; header exposes nil/number/string values, 64 globals and 32 fibers | S4–S5; M36 |
+| Game framework | ECS, triggers and examples exist; reusable game/session/player, abilities and persistent-game conventions need explicit contracts | M35–M37 |
+| Multiplayer | No production replication/prediction stack established; previously explicitly out of scope | M38–M39, M58 |
+| Animation | Blends, root motion, IK and ragdolls exist; current skeleton cap is 64 joints and state-machine cap is 8 states. Retargeting, motion matching and full authoring are distinct upgrades | M40–M41 |
+| VFX | Preset particles, decals and destruction exist; an extensible artist-authored CPU/GPU effect system is a larger capability | M42, M48 |
+| Large worlds | Cell streaming, terrain, HLOD and portals exist; current public limits include 16 props/cell and 49 resident cells, with float transforms | M32, M35, M43–M45 |
+| Procedural environments | Runtime procedural examples are not a complete terrain/foliage/road/biome authoring pipeline | S7; M44 |
+| AI | Navmesh/A*, local avoidance, utility behavior and traffic exist; current population caps include 64 pedestrians and 32 vehicles | M49 |
+| Audio | Streaming, spatial panning, occlusion, reverb and musical timing exist; authorable DSP, spatial output options and dialogue workflow need upgrades | M50 |
+| Runtime UI | Current HUD uses an ASCII atlas and a 128-widget cap; Unicode shaping, IME, localization, accessibility and large menus are separate requirements | M51 |
+| Cinematics | Timeline/checkpoints exist; camera/post work is planned, but editing, capture, interchange and robust export need production workflows | M23; M52 |
+| Team authoring | Lab E0–E6 and S0–S6 establish the editor/SDK path; version-control workflows, resilient transactions and domain-specific debuggers are additional work | M53 |
+| Diagnostics and QA | CTests, CPU traces, reference images, SDK smoke and boundary checks exist; broad device labs, integrated traces, stress and fault testing are not established | M31 |
+| Platforms | HAL and multiple backends exist; a build or reference stub is not qualification of a shipped platform | S6; M54, M59 |
+| Shipping and services | Packs/checkpoints are foundations, not a complete install/update/save/account/support product | M35, M39, M55–M59 |
+| XR, browser and virtual production | No qualified product support established; distinct optional expansion tracks | M60 |
+
+These limits are evidence of current scope, not an argument to remove every
+bound. Keep small fixed-budget profiles where useful; introduce validated,
+configurable capacities and scalable storage for production profiles. Never
+advertise a capacity solely because a handle format can represent that many items.
+
+Epic's documented comparison points include [Nanite's cluster-based geometry
+streaming](https://dev.epicgames.com/documentation/en-us/unreal-engine/nanite-virtualized-geometry-in-unreal-engine),
+[Lumen's dynamic lighting and reflections](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-global-illumination-and-reflections-in-unreal-engine),
+and [World Partition's coordinated streaming and authoring systems](https://dev.epicgames.com/documentation/en-us/unreal-engine/world-partition-in-unreal-engine).
+None is equivalent simply to having LOD, ray tracing or a cell loader.
+Likewise, [Blueprints](https://dev.epicgames.com/documentation/en-us/unreal-engine/blueprints-visual-scripting-in-unreal-engine),
+[motion matching](https://dev.epicgames.com/documentation/en-us/unreal-engine/motion-matching-in-unreal-engine)
+and [Niagara](https://dev.epicgames.com/documentation/en-us/unreal-engine/overview-of-niagara-effects-for-unreal-engine)
+include authoring and debugging workflows beyond their runtime algorithms.
+
+### Ordering, ownership and release rules
+
+Milestone IDs do not imply waiting for M30 before starting M31. Preserve M20's
+commitments; prioritize the following dependency paths alongside scoped feature work:
+
+- **Foundation:** M31 starts immediately; S3 → S4 → S5/S6 establish identity,
+  schemas and lifecycle. M32–M34 establish resource/scheduling/build contracts.
+- **Make games:** S3–S5 → M35/M36 → M37, M40/M41, M51 and M53. Start the M57
+  reference game early and use it to expose missing capabilities. That game is
+  *Meiro*; its V-phases decide which feature milestones start (see the sequencing
+  rule under "Path to a AAA-Class Reference").
+- **Connected games:** define ownership/serialization contracts in M38 while
+  M35/M37 are designed, then implement M38 → M39 → M58. Do not retrofit authority
+  only after large single-player gameplay systems have shipped.
+- **Visual and simulation scale:** M21–M25 with M33/M43 precede the relevant
+  M45–M48 integrations. M26–M30 remain valuable specialized upgrades, not a
+  prerequisite for every game or editor workflow.
+- **Ship:** S6/M31/M34/M35 → M54/M55 → M57–M59, with M56 support throughout.
+  Console work requires an authorized platform partner and device access.
+- **Expand:** M60 is optional and separately funded/scoped. It does not block a
+  desktop or console game release.
+
+SAGE owns runtimes, schemas, compilers, headless tests and versioned SDK services.
+SAGE-Lab owns NodoUI interaction, editors and user workflows through those SDK
+services. The companion Lab scope needs its own backlog and acceptance tests;
+this plan does not silently assign new E-numbers or change that repository.
+Each track needs an accountable maintainer, representative content and someone
+who uses the feature as a game developer. Multiple roles can share one person,
+but adding milestone names does not add delivery capacity.
+
+Every milestone below inherits these gates:
+
+- A versioned contract, failure behavior, migration path, reference content and
+  usable authoring/debugging path, or an explicit documented headless-only scope.
+- A checked-in test/benchmark recipe identifying build, content revision,
+  hardware, driver, resolution, quality profile, cold/warm cache state, and run
+  duration. Report p50/p95/p99 timings, hitches, peak memory and relevant error
+  metrics. An unavailable device is **unverified**, never a passing fallback.
+- Stated capacity and resource targets set **before** acceptance runs. Use a
+  fixed 60 Hz desktop gameplay profile (16.67 ms frame budget) as an initial
+  reference target and a separate 30 Hz constrained profile (33.33 ms), subject
+  to named content/hardware qualification. These are targets, not current results
+  or blanket promises. Do not apply a desktop cinematic target to 128 MiB KUMO.
+- Runtime integration, editor/CLI integration, packaged-build execution and
+  supported-platform qualification are separately recorded. A demo or API stub
+  does not pass the latter stages. Same-backend replay and cross-device numerical
+  agreement are separate contracts; GPU simulation is not assumed bit-identical.
+- Permissive core dependencies with exact-version/transitive license review;
+  proprietary SDKs only in optional out-of-tree adapters. Public documentation
+  informs requirements, not permission to import proprietary implementation.
+
+### M31 — Capability Ledger, Observability & Continuous Qualification
+
+**Dependencies:** existing test/profile infrastructure; begins now.
+
+- [ ] **M31a:** maintain a machine-readable feature/backend/platform ledger with
+  planned, implemented, integrated, validated and production-qualified states;
+  record native execution versus fallback, limits, test artifact and revision.
+  Audit historical completion claims without deleting their scoped evidence.
+- [ ] **M31b:** correlate CPU/GPU/job/I/O/asset/network traces, allocation ownership,
+  memory peaks and shader stalls; capture symbolized crash reports and reproducible
+  sessions. Surface dropped trace events and profiler overhead.
+- [ ] **M31c:** CI across supported compilers/backends; sanitizers where supported,
+  parser fuzzing, allocation/I/O/device-loss fault injection, image/behavior
+  regression tests, packaged-game tests and a physical-device performance lab.
+- [ ] **M31d:** repeatable comparison projects with legally reusable source art,
+  pinned engine/tool versions, matched cameras/output quality and disclosed
+  feature differences. Measure visual/temporal quality, frame pacing, memory,
+  cold/warm loading and creator task completion, including normal optimization
+  effort in both engines. Publish failures and uncertainty alongside successes.
+
+**Exit:** clean-checkout CI reproduces a published capability ledger and artifacts;
+seeded crash, race, leak, corrupt asset and performance regressions are detected
+by appropriate checks. Publish coverage gaps, rather than one global green badge.
+Epic's [Insights](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-insights-in-unreal-engine)
+and [automation framework](https://dev.epicgames.com/documentation/en-us/unreal-engine/automation-test-framework-in-unreal-engine)
+illustrate the breadth of this diagnostic and test workflow.
+
+### M32 — Task Scheduling, ECS Scale & Resource Lifetimes
+
+**Dependencies:** M31; coordinate ownership rules with S3–S5.
+
+- [ ] Dependency-aware task submission, priorities, cancellation and bounded
+  queues; asynchronous I/O/decompression/uploads without single-batch pool
+  ownership serializing unrelated work. Keep inline and deterministic modes.
+- [ ] Explicit ECS read/write access, deferred structural commands, safe snapshot
+  iteration and extension components; retain generational lifetime checks and
+  test generation wrap policy. Measure locality and scheduler overhead.
+- [ ] Per-world/subsystem resource ownership, memory arenas where justified,
+  backpressure, streaming priorities and main-thread work budgets. Remove fixed
+  demo ceilings through versioned APIs, not unsafe array-size substitutions.
+
+**Exit:** combined animation/physics/streaming/volume workloads run concurrently
+without races, deadlocks or unbounded queues; cancellation/shutdown and exhausted
+budgets preserve a valid world. Publish scaling versus the current baseline on
+small and large core counts, including the constrained target.
+
+### M33 — Render Graph & Production GPU Resource Management
+
+**Dependencies:** M31/M32; supports M20 and M21–M25 integration incrementally.
+
+- [ ] Declare pass reads/writes, resource lifetimes and queue ownership; derive
+  barriers and transient reuse with a readable graph/debug trace. Preserve
+  explicit escape hatches for external SDKs with validated synchronization.
+- [ ] Capability-gated 3D/array textures, indirect work, timestamp queries,
+  asynchronous transfer, descriptor strategies and multi-queue execution where
+  available. Do not require bindless/mesh shaders on portable profiles.
+- [ ] Device-local allocation/suballocation, staging rings, deferred destruction,
+  pipeline compilation/cache compatibility and device-loss handling. Preserve
+  tile-local/subpass opportunities and account for real driver allocations.
+
+**Exit:** mixed render/compute/upload fixtures pass validation and resource-hazard
+tests; resizing and profile changes do not leak or access retired resources.
+Publish high-water memory and CPU submission cost; asynchronous compute is enabled
+only when measured to improve the relevant workload.
+
+### M34 — Reproducible Content Builds, Reimport & Shared Caches
+
+**Dependencies:** S2/S4; M31/M32 for instrumentation and scheduling.
+
+- [ ] Import manifests, dependency graph and content-addressed derived data keyed
+  by source, importer/compiler version, settings and target. Local/shared caches,
+  concurrent builders, cache corruption recovery and offline operation.
+- [ ] Stable asset identity across reimport; explicit skeleton/material/unit/color
+  conversion; missing-reference diagnostics and cancellation. Keep glTF baseline;
+  evaluate USD/Alembic/other DCC bridges as host-only, license-reviewed adapters.
+- [ ] Headless and distributed cook/shader builds with reproducible manifests,
+  dependency explanations, bounded concurrency and content validators. Specify
+  reproducibility limits for third-party codecs/toolchains rather than promising
+  universal byte identity across unrelated versions.
+
+**Exit:** two clean machines using the pinned toolchain produce matching required
+artifacts; changing one source invalidates its dependency closure only. Interrupted
+builds and corrupt caches recover. Benchmark a declared large project, including
+cold import, warm import and single-asset iteration. Compare workflow scope with
+Epic's [derived-data cache](https://dev.epicgames.com/documentation/unreal-engine/using-derived-data-cache-in-unreal-engine?lang=en-US).
+
+### M35 — Production Scenes, Prefabs & Persistent Game State
+
+**Dependencies:** S3/S4/S5/S6, M34; coordinate with M38 before schema freeze.
+
+- [ ] Prefabs, nested instances, variants and stable override/merge rules;
+  cross-scene references, soft references, world instances and component
+  registration. Separate authoring data, cooked assets, replay and saved games.
+- [ ] Versioned save schemas with explicit subsystem participation; atomic
+  commit, backups, quotas, migration and recovery from partial/corrupt writes.
+  Save unloaded-world changes and stable references without serializing pointers.
+- [ ] Multi-world lifecycle and persistent/session state ownership; test play/stop,
+  level transition, hot reload, undo and plugin unload against borrowed handles.
+
+**Exit:** nested prefab edits survive reimport and undo; an old release's save
+upgrades through a documented migration chain. Simulated power loss leaves a
+recoverable previous or new save, and unloaded-cell changes survive return.
+
+### M36 — Production Scripting & Typed Graph Infrastructure
+
+**Dependencies:** S4/S5, M34/M35.
+
+> **Proposed answer: Waka** (和歌, compiler *fude* 筆), tracked in its own
+> Apache-2.0 repository (`waka/`, sibling to this one; see its `SEED.md`).
+> Waka is a Luau dialect adding structured concurrency (`sync`/`race`/`rush`/
+> `branch`) and effect-checked transactions. Its components compile to S4
+> `SCHM`/`META` schemas, and its engine bindings are generated from
+> `.wakabind` declarations against the C99 headers. SAGE would vendor it like
+> `eshi`/`libsumi` as `sage_waka` (runtime) and `libsage_waka_shared`
+> (host-only fude, shipped in the SDK zip). Its W0 spike is this milestone's
+> evaluation gate: Luau under `-fno-exceptions -fno-rtti`, `SageAllocator`,
+> KUMO `relibc`, and a benchmark against M11 `sage_script`. The proposal is
+> not adopted until that spike's decision record lands here.
+
+- [ ] Decide and document the supported scripting language. Evaluate Lua or
+  Luau against the existing VM for portability, allocator control, debugging,
+  ecosystem and license fit; no assumption that Lua is already implemented.
+  Provide modules, typed host bindings, diagnostics, debugger/source maps,
+  instruction/memory limits and deliberate hot-reload state migration.
+- [ ] Typed graph assets, stable node/pin identity, subgraphs/functions,
+  validation, versioning and compiler diagnostics. Share editing/schema services
+  across domains, but keep gameplay, materials, animation, audio and VFX execution
+  semantics separate. A node canvas alone does not complete this milestone.
+- [ ] Engine debug protocol for breakpoints, stepping, watches and profiling;
+  Lab companion work provides searchable nodes, navigation, undo, previews and
+  readable error locations. Support text authors and headless graph compilation.
+
+**Exit:** designers implement, debug, package and migrate a branching gameplay
+feature without editing engine code; equivalent text/graph cases obey the same
+host contract. Invalid/cyclic graphs and runaway scripts fail with actionable
+diagnostics. Untrusted mods require M55 isolation, not merely a language VM.
+
+### M37 — Gameplay Framework, Input & Reusable Game Systems
+
+**Dependencies:** M35/M36; authority contracts designed with M38.
+
+- [ ] Game/session/player/controller ownership, spawn/travel/pause, possession,
+  cameras and local multiplayer; data-driven events/tags and explicit lifetimes.
+- [ ] Rebindable action/context input, device switching, chords, remapping UI,
+  haptics and saved per-user settings; handle disconnects and multiple users.
+- [ ] Production character movement and cameras: stairs/slopes, moving platforms,
+  crouch/jump/traversal modes, collision recovery and camera obstruction, integrated
+  with root motion and network correction rather than separate demo controllers.
+- [ ] Optional attributes/abilities/effects/cooldowns and interaction components,
+  with cancellation and animation/audio/VFX hooks. Inventory, quests and combat
+  examples remain replaceable game modules, not mandatory engine policy.
+
+**Exit:** the M57 game uses reusable systems for its complete gameplay loop;
+interruption, death, travel and reload do not leave effects or input ownership
+stuck. The same authoritative actions work in M58. Epic's [ability framework](https://dev.epicgames.com/documentation/en-us/unreal-engine/understanding-the-unreal-engine-gameplay-ability-system)
+is a comparison of workflow scope, not an implementation specification.
+
+### M38 — Authoritative Multiplayer, Prediction & Replay
+
+**Dependencies:** M31/M32, S3–S5; co-design with M35/M37, not after them.
+
+- [ ] **M38a:** transport abstraction, stable network IDs, protocol/schema
+  negotiation, serialization, bounded packets, disconnect/reconnect and headless
+  dedicated servers. Never implement unaudited cryptography as an engine feature.
+- [ ] **M38b:** server authority, ownership, interest management, dormancy,
+  prioritized delta snapshots and validated RPCs; client interpolation, clock
+  synchronization, prediction/reconciliation and lag compensation for a declared
+  gameplay model. Separate authoritative physics from cosmetic fluids/VFX.
+- [ ] **M38c:** replay recording/spectating and network simulation tools; optional
+  rollback for explicitly deterministic subsystems, without assuming Jolt,
+  Bullet and GPU results are interchangeable. Cross-version policy is explicit.
+
+**Exit:** a headless server and multiple real client processes complete a shared
+scenario under latency/jitter/loss/reordering, including late join and reconnect.
+Start qualification with 4 players, then 16 and 64 only as separate load gates;
+record tick cost, bandwidth, correction errors and memory. Do not infer MMO support.
+Epic's [networking overview](https://dev.epicgames.com/documentation/en-us/unreal-engine/networking-overview-for-unreal-engine)
+also emphasizes designing network ownership early.
+
+### M39 — Online Services & Operable Multiplayer
+
+**Dependencies:** M38, S6, M35; service-provider choice remains open.
+
+- [ ] Optional provider interfaces for identity, sessions/lobbies, invites,
+  matchmaking, relay/NAT traversal, presence, achievements and cloud saves;
+  timeout, retry, offline and entitlement behavior. No mandatory hosted service.
+- [ ] Server allocation, health/metrics, reconnect/draining, compatible rolling
+  updates and load testing; cost/resource reports rather than just player counts.
+- [ ] Voice/text communication adapters, mute/block/report hooks, privacy controls
+  and retention policy. Anti-cheat integration and abuse response are explicit
+  operational responsibilities, not claims of cheat-proof networking.
+
+**Exit:** staging deployment handles login outage, lost connection, expired tokens,
+server replacement and service recovery without lost persistent progress or
+exposing credentials. Test-provider and offline modes remain usable in CI.
+
+### M40 — Scalable Animation, Retargeting & Locomotion
+
+**Dependencies:** M32/M34/M35/M36; preserves M7 functionality.
+
+- [ ] Configurable skeleton/clip capacities with format migration; additive and
+  layered blending, sync markers, animation events, inertial transitions,
+  compression error budgets, animation LOD and parallel evaluation.
+- [ ] Retargeting between proportions/skeletons; root/stride/orientation warping,
+  full-body IK where needed, motion matching with authored search databases,
+  trajectory queries and selection-cost debugging. Keep state-machine workflows.
+- [ ] Capture/import and preview tools, per-bone diagnostics, reproducible runtime
+  pose traces and animation/physics/network interaction tests.
+
+**Exit:** the same locomotion set drives multiple proportions across slopes,
+steps, turns and interruptions within declared foot-slip/pose error budgets.
+Publish character-count scaling and compare motion matching with a tuned state
+machine on responsiveness, memory and authoring effort.
+
+### M41 — Rigging, Facial Animation & Character Production
+
+**Dependencies:** M40/M36, S7 host kernels where relevant.
+
+- [ ] Runtime/host rig evaluation contracts, constraint graphs, attachments,
+  procedural controls, pose libraries, rig debugging and baking back to clips.
+- [ ] Morph targets, facial curves, corrective deformation and lip-sync/capture
+  import; skeletal LOD and deformation quality metrics. Asset/performer consent
+  and distribution rights belong in the content provenance workflow.
+- [ ] Lab companion rig/pose editors and DCC interchange; retain external DCC
+  authoring. A proprietary character-creation service is not a dependency.
+
+**Exit:** an independently authored character imports with body/face animation,
+can be retargeted and debugged, and survives LOD transitions and packaged playback.
+This does not claim a MetaHuman-equivalent asset library or capture service.
+
+### M42 — Artist-Authored VFX Systems
+
+**Dependencies:** M33/M34/M36, M20; M30 supplies optional field upgrades.
+
+- [ ] Modular emitter/system graphs with typed parameters, events and reusable
+  functions; deterministic seeds where supported, CPU/GPU compilation and explicit
+  simulation-space semantics. Build original authoring/runtime designs.
+- [ ] Sprite/mesh/ribbon renderers, collision/data interfaces, lights, SDF and
+  volume integration; bounds, sorting, LOD, significance culling and budget limits.
+- [ ] Live preview, per-stage profiling, particle inspection and bake/playback
+  workflow in Lab; shader errors map to nodes and authored parameters.
+
+**Exit:** an artist authors weather, a ribbon effect and a multi-stage explosion
+without engine changes; gameplay events trigger them in a packaged scene. CPU/GPU
+comparisons use stated tolerances, and overload degrades under a declared policy.
+
+### M43 — Large-World Precision, Streaming & Persistent Simulation
+
+**Dependencies:** M32/M34/M35; build on M9 rather than replacing it wholesale.
+
+- [ ] Choose a world-coordinate strategy (e.g. integer cells plus local floats
+  or double world positions) with camera-relative GPU coordinates. Apply origin
+  shifts consistently to physics, animation, audio, particles, navigation,
+  temporal histories and networking; not just render matrices.
+- [ ] Multi-source streaming for players/cameras/teleports, dependencies, data
+  layers, instancing and HLOD builders; I/O prioritization, memory reclamation and
+  persistence of unloaded actors/simulation. Profile storage latency explicitly.
+- [ ] Scalable spatial queries, world debugging, visibility and traversal tools;
+  intentional capacity/memory budgets per profile, with graceful missing content.
+
+**Exit:** a declared large-world route crosses cell/origin boundaries, teleports,
+returns to modified cells and supports multiple streaming sources without broken
+references, unacceptable precision drift or hidden unbounded residency.
+
+### M44 — Terrain, Foliage, Roads & Procedural World Authoring
+
+**Dependencies:** M34/M36/M43, S7; integrates M29 water when available.
+
+- [ ] Layered terrain sculpt/paint with collision/nav rebuild regions, erosion
+  as a host tool, spline roads/rivers and biome/foliage placement with stable IDs.
+- [ ] Seeded procedural graphs with dependency-local regeneration, authored
+  overrides, bake/runtime modes and streaming-aware evaluation. Support vegetation
+  wind, LOD/impostors, interaction and shadow/overdraw budgets.
+- [ ] Lab editing, preview, undo and region-build diagnostics; procedural output
+  retains source provenance and must not overwrite intentional artist edits.
+
+**Exit:** designers author a terrain/settlement/river biome scene; one edit rebuilds
+only dependent regions, preserves overrides, and updates render/collision/nav
+consistently. Epic's [PCG framework](https://dev.epicgames.com/documentation/unreal-engine/procedural-content-generation-framework-in-unreal-engine)
+is a useful comparison for iteration and extensibility.
+
+### M45 — Virtualized Geometry & Texture Residency
+
+**Dependencies:** M33/M34/M43; independently gated geometry and texture work.
+
+- [ ] **M45a:** GPU-driven visibility/indirect drawing and clustered mesh LOD,
+  fine-grained streaming, error metrics and crack-free transitions. Start with
+  static opaque meshes; deformation, masking, displacement and RT proxies each
+  require separate compatibility tests before support claims.
+- [ ] **M45b:** virtual texture page tables, feedback, cache management, offline
+  tiling, residency fallback and border/mip filtering. Runtime terrain compositing
+  is a separately measured extension, not implied by mip streaming.
+- [ ] Conventional mesh/texture paths remain first-class for constrained devices;
+  evaluate complexity against measured content wins before making either default.
+
+**Exit:** geometry/detail exceeds resident budgets while bounded caches maintain
+declared image/transition errors. Test rapid motion, cold cache and storage stalls;
+report pop-in, missing detail, bandwidth and costs against ordinary LOD/mip paths.
+
+### M46 — Scalable Lighting, Shadows & Volumetrics
+
+**Dependencies:** M21–M25, M33/M43; M45 integration when available.
+
+- [ ] Production local-light shadows, area-light approximations/light functions,
+  cached or virtual shadow allocation and temporal stability; preserve a low-cost
+  cascaded/mobile tier. Many-light scheduling is justified by measured scenes.
+- [ ] Extend M24 GI/reflections for moving geometry, emissives, glossy surfaces,
+  interiors, world streaming and disocclusion; track leaks, bias and convergence.
+  Integrate volumetric local lights/fog and transparent/water lighting deliberately.
+- [ ] Light-baking/import workflow, lighting debug views and renderer feature
+  interaction tests. Path tracing remains an offline/reference option, not a
+  promise of real-time parity on every device.
+
+**Exit:** day/night interiors/exteriors, moving lights and objects pass reference
+image and temporal tests under each advertised profile; publish frame cost,
+memory, noise/leakage limits and fallback quality on actual target hardware.
+
+### M47 — Material Authoring, Hair/Fabric Shading & Color Management
+
+**Dependencies:** M14–M18, M33/M34/M36, M46.
+
+- [ ] Typed material graphs/functions/instances with shader permutation limits,
+  parameter collections, compile/cache diagnostics, live preview and safe reload;
+  schema and CPU/GPU evaluation support are explicit per node.
+- [ ] Hair/strand and card shading, fabric and two-sided foliage, layered surfaces,
+  displacement and transparency choices; retain lower-cost tiers. Test energy,
+  tangent conventions, alpha coverage, RT compatibility and mixed-lobe behavior.
+- [ ] End-to-end texture color-space metadata, scene/display transforms, HDR
+  output and reference capture. Manage interchange and optional color tools through
+  audited dependencies; distinguish display matching from physical light units.
+
+**Exit:** authored character/environment materials survive reimport, renderer
+switches and packaged builds; documented reference and HDR tests show supported
+behavior, with unsupported combinations rejected or visibly downgraded.
+
+### M48 — Cloth, Hair, Deformables & Destruction Production
+
+**Dependencies:** M19/M32/M40/M41/M42; M20–M30 coupling only where required.
+
+- [ ] Cloth constraints, attachments, self/character collision and LOD; hair guide
+  simulation with card/strand bindings; optional soft-body/deformer backends with
+  explicit numerical, memory and licensing constraints.
+- [ ] Fracture authoring, hierarchical breakage, damage propagation, debris
+  lifetime/caching and physical-material integration beyond pre-fractured demos.
+- [ ] Editor previews, bake/cache options and authoritative-versus-cosmetic
+  policies for networking. High-cost simulation is optional, never universally on.
+
+**Exit:** garments, hair and destructible props survive fast motion, teleports,
+streaming and LOD changes without unstable energy or invalid geometry; quantify
+penetration, drift and cost. A server can run without cosmetic simulations.
+
+### M49 — Production AI, Navigation & Crowd Simulation
+
+**Dependencies:** M32/M35/M36/M43; extend M10.
+
+- [ ] Tiled/incremental nav construction, multiple agent sizes, off-mesh links,
+  dynamic obstacles and asynchronous path queries; optional volumetric navigation
+  for flying/swimming agents as a separate mode.
+- [ ] Authorable behavior/state/utility workflows, query scoring, perception and
+  interaction reservations; live decision/path debugger and reproducible traces.
+- [ ] Crowd/traffic LOD and background simulation, animation/navigation/physics
+  coordination, budget scheduling and persistent behaviors across streamed cells.
+
+**Exit:** scalable population scenarios handle blocked routes, doors, vehicles
+and cell unload/reload without stale paths or deadlocks; publish agents simulated
+at each fidelity, decision latency and p99 frame cost, not merely spawn count.
+
+### M50 — Production Audio, DSP & Dialogue
+
+**Dependencies:** M32/M34/M36, S6; extends M8.
+
+- [ ] Authorable audio/DSP graphs, buses, modulation, effects, snapshots and
+  sample-clock scheduling without allocations/blocking in the real-time callback.
+- [ ] Optional HRTF/binaural, surround/ambisonic output and acoustic propagation
+  tiers; voice concurrency/virtualization, streaming budgets and platform output
+  changes. Audio graphs have their own real-time execution rules.
+- [ ] Dialogue/localized banks, subtitle/cinematic hooks, loudness metering,
+  waveform preview and live mixing/profiling; content rights recorded at import.
+
+**Exit:** dialogue/music/effects remain synchronized during streaming and device
+changes; underruns, voice steals, callback time and latency are reported under
+stress. No callback stall is concealed by a successful offline render.
+
+### M51 — Game UI, Internationalization & Accessibility
+
+**Dependencies:** M34–M37; Lab may share services but owns its own UI.
+
+- [ ] Unicode text shaping, bidirectional layout, font fallback, grapheme-aware
+  editing, line breaking and IME; localization keys, plurals, locale formatting,
+  extraction/import and localized content cooking. Audit fonts and libraries.
+- [ ] Scalable layout/styling, list virtualization, animation, input focus,
+  gamepad/touch navigation, split-screen and safe areas with responsive scaling.
+- [ ] Accessibility hooks for assistive technology where supported, text scaling,
+  contrast, remapping, subtitle/speaker options and non-color-only signaling;
+  usability testing with relevant users and devices, not checklist completion alone.
+
+**Exit:** Latin, Japanese and Arabic fixtures render/edit correctly; localized
+menus remain usable at enlarged text sizes and with keyboard/controller only.
+Persist user settings and test IME/focus loss in packaged games. Epic's
+[localization documentation](https://dev.epicgames.com/documentation/en-us/unreal-engine/localization-overview-for-unreal-engine)
+demonstrates why glyph rendering alone is insufficient.
+
+### M52 — Cinematics, Capture & Media Production
+
+**Dependencies:** M23/M35/M40/M41/M47/M50, S5.
+
+- [ ] Nested sequences, shot/take management, animation/audio/event tracks,
+  constraints, curve editing, blending and deterministic evaluation policy for
+  seek, preroll, cached simulation and variable rendering rates.
+- [ ] Batch/headless shot export, resumable render jobs, image sequences/AOVs,
+  color metadata, audio sync and reviewed media interchange/codec adapters.
+- [ ] Live capture/timecode interfaces and Lab timeline tools; multicamera
+  preview and isolated viewport state. Virtual-production stages remain M60.
+
+**Exit:** a multi-shot sequence exports with repeatable supported state, correct
+audio/timecode and frame numbering; failed jobs resume without dropped/duplicated
+frames. An exported frame is traceable to content and engine revisions.
+
+### M53 — Authoring Transactions, Collaboration & Domain Debuggers
+
+**Dependencies:** S3–S6, M34–M36; companion Lab E2–E6 and later domain editors.
+
+- [ ] Engine command/transaction services, stable selection, schema-aware diffs,
+  dependency inspection and reversible changes; separate runtime worlds from
+  authoring worlds. Crash recovery journals and autosave preserve user work.
+- [ ] Source-control adapters, asset locks where needed, mergeable scene/prefab
+  data and conflict reporting. Concurrent multi-user editing is a distinct later
+  subgate after source-controlled collaboration works; define conflict semantics.
+- [ ] Lab companion scope: robust NodoUI node navigation, keyboard workflows,
+  animation/rig/VFX/audio/terrain editors and integrated scene/script/asset debug
+  views. Shared polish does not eliminate each domain's specific UX requirements.
+
+**Exit:** two users edit a real project, resolve conflicting changes, recover a
+crash and reproduce a bug from a saved session. Independent creators complete
+representative tasks; record completion time, errors and lost-work incidents.
+No engine milestone is marked editor-integrated before those workflows work.
+
+### M54 — Qualified Desktop, Mobile & Console Platform Adapters
+
+**Dependencies:** S6, M31/M33/M35/M37/M51; per-platform subgates.
+
+- [ ] Native Windows/Linux/macOS qualification, packaging, input/audio/HDR,
+  lifecycle and crash-symbol delivery; backend choice follows measured support,
+  not an assumption that Vulkan alone covers all shipping targets.
+- [ ] Android/iOS and KUMO device profiles with thermal/memory/lifecycle tests,
+  touch/controllers, storage constraints and explicit feature fallback. Web is M60.
+- [ ] Out-of-tree licensed console adapters for platform APIs/RHI, users, save
+  storage, suspend/resume, entitlements, services and submission tooling; private
+  tests and partner ownership. A public stub cannot satisfy this gate.
+
+**Exit:** each claimed platform runs the packaged reference game on actual target
+hardware and passes its published SAGE qualification matrix. Console certification
+is separately gated in M59; exact confidential requirements stay with authorized
+partners. Epic likewise [gates console resources on approved developer status](https://dev.epicgames.com/community/learning/knowledge-base/B9xk/getting-started-with-console-development-for-unreal-engine-and-epic-online-services).
+
+### M55 — Secure Packaging, Patching & Release Maintenance
+
+**Dependencies:** M31/M34/M35/M54; coordinates with M39.
+
+- [ ] Signed release manifests and validated content, resumable/atomic installs,
+  dependency-aware patching/DLC, rollback, disk-space failures and compatible save
+  migration. Existing XXH/CRC checks detect corruption; they are not authentication.
+- [ ] Threat-model asset/network/script ingestion, sandbox risky host importers,
+  fuzz parsers and bound decompression/allocations. Optional mod support has
+  explicit capabilities and isolation; in-process native plugins are trusted code.
+- [ ] Reproducible release inputs, SBOM/notices, dependency vulnerability response,
+  crash triage, privacy-conscious telemetry and supported-release/deprecation policy.
+
+**Exit:** interrupted installation/update, tampering, malformed assets and rollback
+tests preserve a bootable supported version and recoverable saves. Release artifacts
+include symbols, provenance and a tested patch/migration path from the prior release.
+
+### M56 — SDK Stability, Documentation & Ecosystem
+
+**Dependencies:** S0–S6, M31/M34; starts alongside product development.
+
+- [ ] Versioned module/plugin contracts, capability discovery, compatibility
+  negotiation, extension templates and migration tools; avoid both accidental ABI
+  breakage and indefinite support for unmaintainable internal layouts.
+- [ ] Tested tutorials, task-oriented docs, sample projects with redistributable
+  assets, API documentation, debugging guides and contributor onboarding.
+- [ ] Maintainer/review/support ownership, issue triage, security contact and
+  release cadence. Optional plugin discovery/distribution follows provenance and
+  compatibility policy; a marketplace storefront alone does not create an ecosystem.
+
+**Exit:** an independent developer builds an extension and completes a small game
+from a released SDK using documented workflows, then migrates it to the next
+supported release without editing engine internals. Track unresolved support debt.
+
+### M57 — Integrated Single-Player Production Qualification
+
+**Dependencies:** applicable preceding tracks, not every optional feature.
+**Start the game early; this milestone gates its release, not its first prototype.**
+
+- [ ] Build a representative complete game containing authored characters,
+  interior/exterior traversal, interaction, saves, UI, localized dialogue, effects,
+  a cinematic and packaged distribution. Content quality and game design receive
+  explicit ownership; algorithms do not supply production assets automatically.
+- [ ] Instrument cold start, load/travel/save, memory, frame pacing, input latency,
+  build iteration and crash recovery. Run repeated long-session and content-churn
+  tests, including release builds with editor/developer dependencies absent.
+- [ ] Publish a scoped product support matrix and known limitations, then ship
+  a patch. Start a second, materially different game with an independent user/team
+  before claiming broad production suitability.
+
+**Exit:** creators complete the game through public SDK/editor workflows; the
+qualified release meets its predeclared budgets and has no unresolved release-
+blocking crashes, data loss or progression failures in its acceptance suite.
+Publish test duration and sample sizes; finite testing is not proof of no bugs.
+
+### M58 — Multiplayer Production Qualification
+
+**Dependencies:** M38/M39/M55/M56 and a representative networked game.
+
+- [ ] Deliver a complete cooperative/competitive loop, dedicated-server build,
+  join/reconnect, persistence and operations dashboard through the supported API.
+- [ ] Test adversarial inputs, latency/loss profiles, long sessions, capacity,
+  service failures and staged client/server updates using real processes/devices.
+- [ ] Rehearse incident response and rollback; record bandwidth, server cost,
+  simulation accuracy and capacity at the selected tick rate and content load.
+
+**Exit:** a release candidate and subsequent compatible update pass the declared
+multiplayer acceptance matrix. Do not promote the tested player count to a
+different genre, tick rate or world complexity without new evidence.
+
+### M59 — Console Shipping Qualification
+
+**Dependencies:** S6, M54/M55/M57 (and M58 for online titles), licensed partner.
+
+- [ ] Port the representative game using private adapters, target-device profiling
+  and current platform-holder requirements. Test accounts, controllers, storage,
+  lifecycle, networking, accessibility and system UI under the actual SDK.
+- [ ] Establish responsibility for certification defects, patch submissions,
+  SDK updates and support; preserve the permissive public SDK boundary.
+
+**Exit:** the relevant platform holder accepts the title/submission under its
+applicable process. Distinguish an engine adapter being ready from a title being
+certified. Until then advertise only the specific measured porting readiness.
+
+### M60 — Optional Product Profiles: XR, Web, 2D & Virtual Production
+
+**Dependencies:** selected M33/M39/M47/M52/M54 services; separate decision gates.
+
+- [ ] **M60a XR:** audited OpenXR integration, stereo/multiview, frame timing,
+  late pose updates, interaction, comfort/accessibility and device qualification.
+- [ ] **M60b browser delivery:** evaluate native WebAssembly/WebGPU portability
+  separately from remote video streaming; each has different memory, latency,
+  input, codec, hosting and compatibility requirements.
+- [ ] **M60c virtual production:** synchronized multi-display rendering, camera
+  tracking/lens calibration, compositing, genlock/timecode and stage operations.
+- [ ] **M60d 2D games:** sprite/atlas and flipbook import, tilemap/layer authoring,
+  pixel-art sampling/cameras and a deliberately selected 2D physics path. Reuse
+  gameplay/UI/save systems while separately validating 2D rendering and editing.
+
+**Exit:** each selected product has its own reference application, hardware matrix
+and measured latency/reliability targets before being advertised. These tracks
+are recorded to expose breadth gaps; they are not necessary to ship ordinary
+desktop/console games and are not implicit commitments to replace all DCC tools.
+
+### Keeping this roadmap accurate
+
+Before starting each milestone, split its subgates into owned implementation
+issues, freeze the initial acceptance fixture and publish an estimate based on
+the current team. Record dependencies and uncertainty explicitly. Reassess after
+each product release against real user blockers and contemporary alternatives.
+Maintain a new-gap register; this assessment is broad, not an exhaustive inventory
+of every Unreal subsystem or future capability. Retire unsupported claims when
+evidence fails. A narrow, qualified capability is more useful than broad implied
+support with no way to reproduce it.
+
+---
+
+## Path to a AAA-Class Reference: *Meiro*, Hardware Profiles & Enabling Tracks
+
+**Added 2026-12-08.** The M31–M60 assessment above lists capabilities but leaves
+six decisions open:
+
+- which game to prove the engine on;
+- which hardware counts as the AAA reference;
+- how `sage_gpu` grows into a modern explicit RHI;
+- how I/O is architected;
+- how content gets in from DCC tools and capture;
+- who owns what.
+
+This section makes those decisions. It adds lettered tracks (`V`, `G`, `I`,
+`D`, `C`) that sit beside the M/S/E milestones. It does not renumber anything,
+and the gates in "Ordering, ownership and release rules" apply to every new
+item. Numbers below are **targets to verify**, never results.
+
+### 1. Reference game: *Meiro* (迷路, working title)
+
+**Pitch.** A cinematic mystery-driver maze runner. A night driver follows
+broadcasts on the car radio to unravel a disappearance in a city district whose
+streets rearrange themselves every night. Each night is a drive through a
+partly authored, partly seeded maze. Pursuers hunt the player, and clues are
+found by driving, not by walking. The story advances through in-car dialogue
+and short cinematic scenes.
+
+**Why this game.** It exercises most of SAGE while keeping content risk within
+reach of a small team:
+
+- **Few characters.** The game is vehicle-centric, so on-foot animation is
+  limited to cinematics. That keeps motion capture minimal.
+- **Bounded art.** One district at final quality, not a RAGE-scale city.
+- **Showcase conditions.** Night and rain show off the sky, weather and
+  wet-surface reflections, and are forgiving of lighting that isn't finished
+  yet.
+- **A reason for procedural tools.** A maze that rearranges justifies streaming
+  and procedural authoring with authored overrides.
+- **A customer for the sculptor.** SAGE-Lab's sculptor (S7, E7–E9) gets a real
+  job: hero landmarks, statues and set dressing that identify each maze layout.
+
+| Meiro element | Existing SAGE base | Milestones it pulls |
+| --- | --- | --- |
+| Driving, handling, crashes | `sage_vehicle`, `sage_phys` (Jolt), wet-grip `SageWeatherState` (M6) | M37 input/cameras |
+| Shifting maze district | `sage_stream` cells/HLOD (M9), `sage_ai` lane graph + navmesh (M10) | M43 multi-source streaming, M44 seeded graphs with overrides |
+| Pursuers and traffic | `sage_ai` perception, RVO, signalled traffic (M10) | M49 subgates as needed |
+| Night, rain, wet streets | `sage_sky` timecycle/weather (M5), `sage_vfx` rain/splashes (M12), `sage_rt` + denoise (M8.5/M13) | M22 TAA/upscaling, M24 probes/reflections, M25 decals, M46 local-light shadows |
+| Radio-driven mystery | `sage_radio`, `sage_audio` stems/stingers (M8) | M50 dialogue/VO, M51 subtitles |
+| Cinematics | `sage_seq` timeline/checkpoints (M11) | M23 physical camera, M52 trailer capture |
+| Pedestrians diving aside | Active ragdoll `STUMBLE`/`GET_UP` (M7) | M40 subgates only if needed |
+| Puddles and flooding (optional) | M20 PBF complete | M29 **only** if the design keeps flooding |
+| Clues, chases, story logic | `sage_script` (M11) for graybox | Waka W3–W6 / M36 |
+| Map, clue board, menus | `sage_ui` (M11) | M51 |
+| Nightly checkpoints | `SAGEBIN1` checkpoints (M11) | M35 save schemas |
+| Authoring | Lab E0 | S3–S5 + Lab E1–E4; E7–E9 for sculpted hero props |
+| Portability proof | KUMO sandbox (M12) | `KUMO_128M` scaled build (§2) |
+
+**Explicit non-goals for Meiro:** open-world scale, multiplayer, on-foot
+gameplay outside cinematics, and character customization. Sources of content:
+
+- CC0 libraries (for example Poly Haven textures, HDRIs and models);
+- procedural buildings and roads via M44;
+- sculpted hero assets made in Lab.
+
+Every source license is recorded in pack metadata (M34/M55).
+
+#### V-track: Meiro slice phases
+
+- [ ] **V0 — Graybox (start now; uses only shipped subsystems).** One
+      blocked-out district, driving, one pursuer, rain, one radio clue and one
+      scripted `sage_seq` cutscene. Logic is in C plus M11 `sage_script`. It is
+      a packaged build launched outside any IDE. It records the frame, memory,
+      GPU and I/O traces that feed G0 and I0.
+      **Exit:** a 10-minute loop is playable from the packaged build on
+      `REF_HIGH`, and its traces are checked in with recipe metadata.
+- [ ] **V1 — First playable.** Requires S3–S5, Lab E1–E4 and Waka W3. The
+      district is authored and saved in Lab. Two maze layouts swap between
+      nights. Story logic is in Waka, with nightly saves.
+      **Exit:** a developer who did not write the gameplay code changes a clue,
+      a layout and a cutscene in Lab, then plays the result without rebuilding
+      the engine.
+- [ ] **V2 — Vertical slice.** One complete night (about 20 minutes) at final
+      art quality in one district, on `REF_HIGH` within the declared §2
+      budgets. A `KUMO_128M` scaled build plays the same night with documented
+      fallbacks.
+      **Exit:** budgets met on recorded runs, with p50/p95/p99 published. It
+      passes playtests with people outside the team. A trailer is captured
+      through M23/M52.
+- [ ] **V3 — Production decision.** Review V2 against cost per night of
+      content. Either commit to the full game (3–5 nights), which becomes the
+      M57 reference game, or re-scope it. The review is written down, including
+      what V2 revealed the engine still lacks.
+
+### 2. Platform & hardware profiles
+
+The **design center is a capable Linux x86-64 / NVIDIA PC**. Portability is
+kept by requiring every feature to declare its behavior on each profile
+(native, reduced, or unsupported), not by designing for the smallest device.
+
+| Profile | Reference hardware (record exact SKUs/drivers per run) | Role | Initial targets (unverified) |
+| --- | --- | --- | --- |
+| **`REF_HIGH`** (AAA reference) | Linux x86-64 (current LTS-class distro), 8-core/16-thread Zen 4 / Raptor Lake-class CPU, 32 GB RAM, NVIDIA RTX 4070-class 12 GB with hardware RT, PCIe 4.0 NVMe ≥ 5 GB/s, NVIDIA proprietary Vulkan 1.3 driver | Design center; Meiro V2 acceptance | 1440p output at 60 Hz with temporal upscaling (M22). p99 frame ≤ 20 ms during traversal, no frame > 33 ms. Cold boot to drivable ≤ 15 s. Night/maze transition ≤ 5 s. |
+| **`REF_MID`** ("decently capable PC") | 6-core CPU, 16 GB RAM, RTX 2060/3060-class 6–12 GB, SATA SSD | Minimum spec | 1080p output at 60 Hz with upscaling. RT reduced or off. |
+| **`WIN_DESKTOP`** | `REF_HIGH`/`REF_MID` hardware on Windows 10/11, Vulkan | Second desktop OS | Packaged-build parity from V2 |
+| **`DEV_MAC`** | Apple Silicon, MoltenVK + native Metal 3 RT (`sage_rt_metal`) | Development host | Correctness and golden-image parity; performance not qualified |
+| **`KUMO_128M`** | RK3588 / Mali-G610, `relibc`, 128 MiB GPU session | Portability proof | 30 Hz constrained profile, reduced draw distance, no RT, ASTC only |
+| Consoles | Out-of-tree, licensed partners (M54/M59) | Later | Their RHI shape is checked on paper in G0 and in code in G6 |
+
+- AMD and Intel GPUs (Mesa RADV/ANV, Windows drivers) are tested for
+  correctness from V1. Testing only on NVIDIA hides vendor-specific bugs.
+- Vendor-proprietary features (DLSS, Reflex, Aftermath) arrive only through
+  optional out-of-tree adapters, under the existing dependency rule. FSR-class
+  permissive upscalers stay in-tree under M22.
+- The existing reference profiles in "Ordering, ownership and release rules"
+  (60 Hz desktop, 30 Hz constrained) become `REF_HIGH`/`REF_MID` and
+  `KUMO_128M` respectively.
+
+### 3. G-track: `sage_gpu` v2, a modern explicit RHI
+
+**Why.** Today's `sage_gpu` (M2/S1) has these properties:
+
+- commands are recorded on the device itself (`sage_gpu_cmd_*(SageGpuDevice*)`);
+- there is one implicit frame (`sage_gpu_frame_begin`);
+- resources bind to slots;
+- the only barrier is the coarse `sage_gpu_cmd_memory_barrier`;
+- uploads (`sage_gpu_buffer_upload`, `sage_gpu_texture_upload`) and pipeline
+  creation are synchronous;
+- render passes and subpasses are objects in the Vulkan 1.0 style.
+
+That design is right for portable demos and KUMO. On the AAA path it causes
+four problems:
+
+- no parallel command recording;
+- no async compute or transfer queues;
+- frame hitches from pipeline compiles and uploads;
+- over-synchronization, plus a shape that maps poorly onto D3D12 and console
+  APIs.
+
+**Principle:** one API with two tiers. The v1 ABI stays as the **portable
+tier** (GLES 3.1, Ink, and Vulkan 1.2 on Mali). v2 adds an **explicit tier**
+for `REF_HIGH`/`REF_MID`, and v1 calls become wrappers over v2 wherever v2
+exists.
+
+- [ ] **G0 — Measure and specify (alongside V0).** Use V0 traces to quantify
+      pipeline-creation hitches, upload stalls and barrier cost on `REF_HIGH`.
+      Write the v2 design document. It must map every v2 concept onto Vulkan
+      1.3, D3D12 and Metal 3, and name the console-API risks without NDA
+      content. Have it reviewed by outside graphics experts before any v2 code.
+      **Exit:** a reviewed design with a three-API mapping table and measured
+      v1 baselines.
+- [ ] **G1 — Command lists and queues.** `SageGpuCmdList` objects can be
+      recorded on any `sage_jobs` worker and submitted to graphics, compute or
+      transfer queues. Synchronization uses timeline semaphores or fences, and
+      frames in flight are explicit.
+      **Exit:** `sage_render3d` records its main passes in parallel, v1 golden
+      images are bit-identical, and the S1 multi-viewport tests still pass.
+- [ ] **G2 — Resource and binding model.** Descriptor-indexed (bindless)
+      heaps, mapping to Vulkan descriptor indexing, D3D12 descriptor heaps and
+      Metal argument buffers. Buffer device addresses where available.
+      Sub-allocation (evaluate Vulkan Memory Allocator, MIT). Deferred
+      destruction, and explicit resource states with synchronization2-style
+      barriers emitted by the M33 render graph. Slots remain in the portable
+      tier.
+      **Exit:** validation-clean `REF_HIGH` runs of V1 content. Memory
+      high-water and allocation counts are published against v1.
+- [ ] **G3 — Pipeline lifecycle (no frame-thread compiles).** `sage_pack`
+      writes cooked pipeline manifests that cover every material × pass ×
+      vertex-layout permutation known at cook time (this coordinates with
+      M47's permutation limits). Pipelines compile asynchronously on workers,
+      persistent driver caches are keyed by device and driver version, and
+      precompilation runs behind loading screens. Hitch telemetry flags any
+      compile on the frame thread.
+      **Exit:** a cold-cache traversal of the Meiro district shows zero
+      frame-thread pipeline compiles, and first-launch precompile time is
+      recorded on `REF_HIGH` and `REF_MID`.
+- [ ] **G4 — Streaming uploads.** Staging ring buffers, transfer-queue
+      uploads with completion fences, and a per-frame upload budget shared with
+      the I-track. Decompression writes straight into staging memory.
+      **Exit:** driving the district at top speed shows no frame-thread upload
+      stall above 1 ms on `REF_HIGH`.
+- [ ] **G5 — GPU diagnostics.** GPU timestamps and pipeline statistics
+      flowing into `sage_profile` (and Tubular Pulse where adopted). Validation
+      layers in CI on `REF_HIGH`. Device-lost recovery with breadcrumbs
+      (`VK_EXT_device_fault`; vendor crash tools only through out-of-tree
+      adapters). Debug names on every resource and shader.
+- [ ] **G6 — Second explicit backend proof.** **G6a:** native Metal 3 for
+      the main `sage_render3d` passes (the dev host, which builds on
+      `sage_rt_metal`). **G6b:** a D3D12 backend before any Xbox-class adapter
+      discussion under M54.
+      **Exit:** the same golden images on Vulkan and on each second backend,
+      proving v2 is not Vulkan-shaped.
+
+M33 (render graph) builds on G1–G2. Its barrier derivation targets v2's
+explicit states, and the portable tier keeps M33's tile-local and subpass
+paths.
+
+### 4. I-track: I/O architecture
+
+**Today.** `SageVfs` is synchronous and opens by path on every call
+(`read_range(path, offset, …)`). Asynchrony exists only because `sage_stream`
+blocks worker jobs. `SAGEPAK2` stores 64 KiB LZ4/Zstd chunks.
+
+**Approach: measure first, then build a small request-based layer inside SAGE.
+This is not a new project.** CPU LZ4 decompresses at several GB/s per core,
+which is likely enough at Meiro's scale. Exotic paths are added only if
+measurements demand them.
+
+- [ ] **I0 — Trace and budget (alongside V0).** Record every read (file,
+      offset, size, requester, deadline, latency, decompress time) during V0
+      runs on `REF_HIGH` NVMe, a `REF_MID` SATA SSD and KUMO. From that,
+      derive the bandwidth needed at top vehicle speed and during maze
+      reconfiguration.
+      **Exit:** a published trace and per-profile I/O budget, plus a written
+      decision on whether CPU decompression suffices.
+- [ ] **I1 — `sage_io` request API.** Open file handles once rather than by
+      path per read. Batched asynchronous requests with priority, deadline
+      and cancellation, completion signalled on `SageJobPool`, and a bound on
+      in-flight bytes. Backends:
+      - Linux `io_uring` through raw syscalls (no new dependency), with a
+        `pread` thread fallback;
+      - Windows `IoRing` or overlapped I/O;
+      - macOS `pread` threads;
+      - KUMO VMO grants;
+      - an in-memory backend for tests.
+
+      `SageVfs` becomes a synchronous shim over `sage_io`, so no caller breaks.
+      **Exit:** identical results on I0 trace replays, with p99 latency
+      reported against the baseline.
+- [ ] **I2 — Pack layout for streaming.** `sage_pack` orders chunks by
+      streaming locality (cell, LOD and first use, taken from I0 traces),
+      aligns them for direct I/O, stores each cell's data contiguously, and
+      decompresses into G4 staging memory without extra copies.
+      **Exit:** cold traversal reads are predominantly sequential, and the
+      ratio of bytes read to bytes used is published.
+- [ ] **I3 — One scheduler for all streaming.** A single deadline-based
+      priority scheduler across stream cells, textures (M45 later), audio
+      streams and scripts, with backpressure. It integrates with M32 and M43.
+      **Exit:** Meiro's night transition and maze reconfiguration finish
+      within the §2 budgets while the player keeps driving.
+- [ ] **I4 — Optional, evidence-gated: GPU decompression and better
+      compression.** Considered only if I0/I3 show `REF_HIGH` is bound by CPU
+      decompression. Candidates are permissively licensed GDeflate-style GPU
+      formats, and Tubular Crunch (OpenZL) for cook-time ratio. The CPU path
+      remains the reference.
+
+### 5. D-track: DCC interchange & bridges
+
+**Policy:** one runtime path (source asset → `sage_pack` → `SAGEPAK2`), any
+number of importers, and **no DCC SDK in-tree**. Heavy or proprietary
+dependencies live in separate host processes or separate repositories.
+
+- [ ] **D0 — Source-asset conventions (start now; cheap).** glTF 2.0 stays the
+      baseline, using the existing `cgltf`. Units are meters, +Y up and
+      right-handed, matching `sage_ecs`. Naming conventions cover LODs and
+      colliders (extending the existing `colliders/` convention) and material
+      mapping to `SAGEMTL1`. A validation report is shown in Lab E1. Export
+      presets are tested for Blender and Maya glTF exporters.
+      **Exit:** Meiro V0/V1 assets import with zero manual fix-ups, and
+      violations produce actionable diagnostics.
+- [ ] **D1 — OpenUSD layout import (host-only, on demand).** Scene layouts,
+      cameras, lights and instancing come from USD into `SAGEBIN1` scenes. It
+      runs as a separate host tool (`sage_usd_import`) so OpenUSD and its
+      dependencies never link into `libsage_pack` or the SDK's core libraries.
+      OpenUSD uses a modified Apache-2.0 license, which needs review before
+      vendoring.
+      **Trigger:** Meiro layout work moves into a DCC, or an outside team
+      needs it.
+- [ ] **D2 — Alembic caches (BSD-style license, on demand).** Baked
+      simulation and hero cloth for cinematics, played through `sage_seq`.
+- [ ] **D3 — `sage-bridge` live-link protocol.** A versioned, documented
+      local-socket protocol carrying transform, camera, material and mesh
+      deltas, with SAGE-Lab as the receiver. DCC plugins live in **separate
+      repositories** under whatever license their host requires: Blender
+      add-ons are GPL, and Maya/Houdini plugins use proprietary SDKs. That
+      keeps the SAGE and Lab boundaries intact. The first plugin is Blender,
+      written only after D0 proves the static path.
+- [ ] **D4 — Sculptor round-trip.** S7 authoring meshes import and export
+      high-poly interchange (OBJ/PLY first) so Lab-sculpted assets and
+      external DCC sculpts move both ways. S7 bake kernels produce game-ready
+      assets. Assimp (BSD-3, already a host dependency of
+      `sage_bistro_bake`) covers legacy FBX/OBJ import. The Autodesk FBX SDK
+      is out-of-tree only.
+
+### 6. C-track: capture pipelines
+
+"Capture" means three different things here. Meiro is chosen partly to keep
+all three small.
+
+- [ ] **C0 — Motion library path (V1).** Permissively licensed motion data
+      (for example the CMU Graphics Lab Motion Capture Database; verify each
+      source's terms) imported as BVH, retargeted under M40, and cooked to
+      `SAGEANM1`, with each clip's license stored in pack metadata.
+      **Exit:** the Meiro driver's car entry and exit and cutscene idles play
+      on the game rig.
+- [ ] **C1 — Performance capture (decision at V2).** Body capture from an
+      inertial or optical suit exported as BVH, FBX or USD. Facial capture as
+      ARKit-style 52-blendshape curves feeding M41. Adopted only if Meiro's
+      cinematics need performed scenes beyond keyframing.
+- [ ] **C2 — Reality capture (outside the engine).** Photogrammetry with
+      external host tools (for example COLMAP, BSD-3) → high-poly → S7
+      retopology and bake → D0 glTF. SAGE owns only the import path and its
+      budgets.
+- [ ] **C3 — Media capture.** M23 offline shot export plus M52. The
+      acceptance test is the Meiro V2 trailer.
+
+### 7. Sequencing rule: foundations first, features pulled by Meiro
+
+1. M20's open-core path is complete and evidenced; keep the NvFlow vendor adapter
+   as an optional, host-gated follow-on and do not abandon the integrated demo.
+2. **Until V1 exits, start only:** M31, S3–S5, M32, G0–G3, I0–I1, D0,
+   Waka W0–W6 (M36), Lab E1–E4, and V0/V1 work.
+3. Feature milestones (M21–M30, M40–M52) start only when a V-phase names the
+   specific subgate it needs. V2 is expected to pull M22, M23, M24 and M25
+   and parts of M46, M50 and M51. M29 is pulled only if flooding survives
+   design review.
+4. M33–M35, I2–I3, G4–G6 and Lab E5–E9 proceed as V2 requires them.
+
+### 8. Ownership, repositories and outside expertise
+
+A handful of developers means **six tracks with one accountable owner each**.
+One person may hold two tracks, but the **Meiro owner should not also own a
+foundation track**: the game is the engine's first customer and must be free to
+report what is missing.
+
+| Track | Scope | Owner |
+| --- | --- | --- |
+| Runtime foundations | S3–S5, M32, M35, Waka host integration | TBD |
+| GPU and rendering | G-track, M33, rendering pulled by Meiro (M21–M25, M46) | TBD |
+| Content pipeline and I/O | I-track, D-track, M34 | TBD |
+| Gameplay and scripting | Waka W0–W8 / M36, M37, pursuer AI (M49 subgates) | TBD |
+| Editor | Lab E1–E9 including the sculptor | TBD |
+| Meiro | Design, narrative, art direction, content sourcing, C-track, playtesting | TBD |
+
+- **Repositories.** The only new repository is `meiro/`: a game project that
+  consumes the published `sage-sdk-*.zip` and a `.sagelab` manifest, exactly
+  as an outside studio would. The I/O, USD and capture tooling live in SAGE
+  as host-only tools. Bridge plugins and Tubular modules get repositories only
+  when a track's exit report asks for one.
+- **Outside expertise.** Use advisors where review is cheap and mistakes are
+  expensive:
+  - the G0 RHI design and its three-API mapping;
+  - the I0 budgets;
+  - D1/D3 interchange decisions;
+  - Waka's W0 decision record;
+  - the V2 playtests.
+
+  Record their reviews as decision records next to the milestones.
+
+### 9. What "on the AAA path" will mean
+
+SAGE may describe itself as "on a AAA-class path" only when all of the
+following hold:
+
+- Meiro V2 runs on `REF_HIGH` within its declared budgets, with published
+  traces;
+- it was built through SAGE-Lab and a released SDK by people who did not
+  write the subsystems involved;
+- the same night plays on `KUMO_128M` with documented fallbacks.
+
+Until then, describe the work as a scoped engine with a published plan. That
+is honest, and it is still an ambitious claim.
+
+---
+
 ## SAGE-Lab / Mochibu (餅部) Engine Prerequisites (`S0`–`S7`)
 
 > **Parallel track — land ahead of / alongside M15–M20** (retrofitting GUIDs,
@@ -833,11 +2217,11 @@ conform to surface curvature.
 | **S0** | Permissive `LICENSE`, license/boundary gate, versioned `sage-sdk/` install & `.zip` pack + `dlopen` dylibs | **E0** (SDK zip ingest + skeleton) | Before E0 | **Complete** |
 | **S1** | `sage_gpu` Vulkan interop, multi-target/swapchain viewports & authoring VRAM budget | **E0**, **E5** (previews) | Before E0 | **Complete** |
 | **S2** | `libsage_pack` incremental build library, symbol dedup & `SAGEPAK2` enumeration | **E1** (project + asset browser) | Alongside **M15** | **Complete** |
-| **S3** | Persistent `SageGuid`, entity hierarchy, `SageAllocator` ECS & `SAGEBIN1` scenes | **E2** (viewport, gizmos, undo) | Before large scenes / **M16** | Required for E2 |
-| **S4** | Editor-reflective `SAGEBIN1` schemas (`SCHM` + strippable `META` chunk + writer) | **E3** (reflective inspector) | Before **M17** | Required for E3 |
-| **S5** | PIE sim/render split, unified tick snapshots/replay scrubbing & live asset reload | **E4** (PIE + timeline) | Alongside **M17–M18** | Required for E4 |
-| **S6** | `SageConsoleOps` platform vtable & permissive standalone `sage_player` template | **E6** (export + console plugins) | Before E6 (M20 adds `SAGEVDB1`) | Required for E6 |
-| **S7** | Host-only authoring kernel library (`libsage_author`): sculpt, paint, vector & bake kernels, authoring source formats, editor pick pass | **E7–E9** (sculpt, paint, vector) | After **S3**; before E7 | Required for E7–E9 |
+| **S3** | Persistent `SageGuid`, entity hierarchy, `SageAllocator` ECS & `SAGEBIN1` scenes | **E2** (viewport, gizmos, undo) | Before large scenes / **M16** | **Complete** |
+| **S4** | Editor-reflective `SAGEBIN1` schemas (`SCHM` + strippable `META` chunk + writer) | **E3** (reflective inspector) | Before **M17** | **Complete** |
+| **S5** | PIE sim/render split, unified tick snapshots/replay scrubbing & live asset reload | **E4** (PIE + timeline) | Alongside **M17–M18** | **Complete** |
+| **S6** | `SageConsoleOps` platform vtable & permissive standalone `sage_player` template | **E6** (export + console plugins) | Before E6 (M20 adds `SAGEVDB1`) | **Complete** (SAGEVDB1 registered) |
+| **S7** | Host-only authoring kernel library (`libsage_author`): sculpt, paint, vector & bake kernels, authoring source formats, editor pick pass | **E7–E9** (sculpt, paint, vector) | After **S3**; before E7 | **Complete** |
 
 ### S0 — Permissive Licensing, Boundary Gate & Versioned `sage-sdk` Install Pack  *(Complete — Unblocks E0)*
 
@@ -966,142 +2350,210 @@ library that safely links alongside runtime `libsage_asset.a` (and loads via
 entries with cold-trailer paths, verifies 3/4 incremental cache hits on a
 single `.ini` edit, and live-reloads a delta `.sagepack` patch overlay.
 
-### S3 — Persistent `SageGuid`, Scene Hierarchy & `SAGEBIN1` Scenes  *(Unblocks E2; land before large scenes)*
+### S3 — Persistent `SageGuid`, Scene Hierarchy & `SAGEBIN1` Scenes  *(Complete — Unblocks E2)*
 
 Replace ephemeral handle-only identity with persistent GUIDs and deterministic,
 self-describing scene serialization before M16–M20 accumulate large authored
 scenes.
 
-- [ ] **Introduce 128-bit `SageGuid` (`include/sage/sage_guid.h`, pure C99 POD):**
-      - `SageEntity` (`uint32_t`, 20-bit index + 12-bit generation) and
-        `SageAssetHandle` (`uint64_t`) are runtime-scoped. Add `SageGuid`
-        (`uint64_t lo, hi;`, `SAGE_GUID_NULL`, random & deterministic
-        name+seed constructors, canonical UUID string parse/format, compare/hash).
-      - Add dense `SageGuid ↔ SageEntity` lookup in `sage_ecs`
+- [x] **Introduce 128-bit `SageGuid` ([sage_guid.h](../include/sage/sage_guid.h),
+      pure C99 POD in the core `sage_ecs` archive):**
+      - Added `SageGuid` (`uint64_t lo, hi;`, `SAGE_GUID_NULL`, explicitly
+        seeded splitmix64 random stream, deterministic XXH64 name+seed
+        constructor, canonical UUID parse/format, compare/hash). Seeded RNGs
+        keep GUID generation deterministic and capability-safe (no ambient
+        entropy on KUMO).
+      - Added dense `SageGuid ↔ SageEntity` lookup in `sage_ecs`
         (`sage_ecs_entity_create_with_guid`, `sage_ecs_entity_guid`,
-        `sage_ecs_entity_find_by_guid`) so undo/redo, prefab overrides, and
-        cross-entity links survive entity deletion/recreation and reload.
-      - Store persistent asset `SageGuid` in `SAGEPAK2` metadata / cold trailer
-        so moving or renaming an asset file preserves scene/material links.
-- [ ] **Parent-child hierarchy & entity labels (`sage_ecs.h`):**
-      - `sage_ecs` currently stores flat pools (`Transform`, `RenderBinding`,
-        `PhysicsBody`, `AudioTrigger`) with no parent link or display name. Add
-        a compact `SageHierarchy` component (`parent`, `first_child`,
-        `next_sibling`, cycle-checked reparenting, local → world `SageTransform`
-        propagation) and an optional cold entity-label/tag table for outliners.
-- [ ] **Wire `SageAllocator` into `sage_ecs` ([src/sage_ecs.c](../src/sage_ecs.c)):**
-      - `sage_ecs_world_create()` currently calls raw `malloc`/`calloc`/`free`.
-        Add `sage_ecs_world_create_ex(const SageWorldConfig*, const SageAllocator*)`
-        (keeping `sage_ecs_world_create` as a default-allocator wrapper) so
-        in-process play-in-editor worlds are arena-isolated and leak-checked.
-- [ ] **Upgrade scene serialization from `SAGESCN1` to `SAGEBIN1`
+        `sage_ecs_entity_find_by_guid`); every entity auto-assigns a persistent
+        GUID at creation, and destroy/recreate cycles resolve the same GUID to
+        the new runtime handle (undo/redo, prefab overrides, reload).
+      - Persistent asset GUIDs now live in a versioned `SAGEPAK2` cold trailer
+        (`TRG2` magic + per-entry GUID table) written by `libsage_pack`;
+        readers prefer stored GUIDs over the deterministic vpath fallback
+        (legacy offset-only trailers still read), and
+        `sage_asset_find_path_by_guid()` resolves scene/material links after
+        asset moves or renames.
+- [x] **Parent-child hierarchy & entity labels ([sage_ecs.h](../include/sage/sage_ecs.h)):**
+      - Added a compact `SageHierarchy` component pool (`parent`, `first_child`,
+        `next_sibling`) with cycle-checked `sage_ecs_set_parent()`, child-list
+        repair on destroy (children reparent to the grandparent, sibling order
+        preserved), and `sage_transform_mul()` /
+        `sage_ecs_transform_world_get()` local → world propagation.
+      - Added cold entity label/tag tables for outliners plus per-entity
+        persistent asset GUID references (`SageAssetRef`, `SageSceneAssetKind`
+        covering meshes, materials, textures, shaders, audio cues, colliders,
+        scenes, scripts, sequences, lights, cameras).
+- [x] **Wire `SageAllocator` into `sage_ecs` ([src/sage_ecs.c](../src/sage_ecs.c)):**
+      - Added `sage_ecs_world_create_ex(const SageWorldConfig*, const SageAllocator*)`
+        (keeping `sage_ecs_world_create` as a default-allocator wrapper); every
+        world allocation — pools, GUID map, hierarchy, labels, systems — honors
+        the allocator so play-in-editor worlds are arena-isolated and
+        leak-checked. Allocator helpers moved to
+        [src/sage_alloc.c](../src/sage_alloc.c) inside the core archive so
+        `sage_ecs` stays link-self-contained below the platform HAL.
+- [x] **Upgrade scene serialization from `SAGESCN1` to `SAGEBIN1`
       ([src/sage_scene_io.c](../src/sage_scene_io.c)):**
-      - Current `sage_scene_serialize()` dumps 4 raw component structs sorted by
-        ephemeral `SageEntity` (including runtime `SagePhysicsBody::backend_handle`).
-      - Emit self-describing, little-endian **`SAGEBIN1`** scenes sorted
-        canonically by **`SageGuid`**, stripping runtime-only fields, covering
-        hierarchy, labels, asset GUID references (meshes, `SAGEMTL1` materials,
-        lights, cameras, audio cues, scripts, sequences, colliders), and
-        guaranteeing byte-identical save → load → save round-trips (retaining
-        legacy `SAGESCN1` read compatibility where needed).
-- [ ] **Entity picking helper (`sage_render3d` / `sage_phys`):**
-      - Provide ray-vs-entity picking (render AABB/mesh bounds + optional
-        physics colliders) returning `SageGuid`/`SageEntity` + hit distance, or
-        an optional offscreen `R32_UINT` ID pass for gizmo/viewport selection.
+      - Scenes are now self-describing little-endian **`SAGEBIN1`** IFF
+        containers (`SCNH` header, `SCHM` component layout descriptors, `DATA`
+        fixed-stride rows, `STRS` label/tag pool, `CHKS` XXH64) sorted
+        canonically by **`SageGuid`**, stripping runtime-only fields
+        (`backend_handle`, child/sibling caches), covering hierarchy, labels,
+        tags and asset GUID references, with byte-identical save → load → save
+        round-trips (clock state included) and legacy `SAGESCN1` read
+        compatibility. `SAGE_SCHEMA_FIELD_U64` describes GUID lo/hi pairs;
+        S4's `META` chunk attaches to the same `SCHM` descriptors.
+- [x] **Entity picking helper (ray option, implemented in `sage_ecs`):**
+      - Added `sage_ecs_pick_ray()`: analytic ray-vs-entity picking against
+        `SagePhysicsBody` colliders (box / sphere / capsule, dimensions-AABB
+        fallback for other shapes), hierarchy-aware world pose, trigger
+        filtering, returning `SageGuid`/`SageEntity` + hit distance, point and
+        normal. The optional offscreen `R32_UINT` ID pass (the milestone's
+        alternative) remains future authoring-budget work.
 
-**Exit:** Headless `sage_scene_test` creates, reparents, deletes, and recreates
-entities by `SageGuid`, verifies byte-identical `SAGEBIN1` round-trips, and
-confirms 0 leaked bytes via a tracking `SageAllocator` across repeated world
-create/destroy cycles.
+**Exit:** Met — headless `sage_scene_test` creates, reparents, deletes, and
+recreates entities by `SageGuid`, verifies byte-identical `SAGEBIN1`
+round-trips (hierarchy, labels, tags, asset refs, clock state), reads legacy
+`SAGESCN1` snapshots, picks entities by ray, resolves stored `SAGEPAK2` asset
+GUIDs, and confirms 0 leaked bytes via a tracking `SageAllocator` across 40
+world create/destroy cycles. Full suite: 35/35 CTests pass, including
+`sage_boundary_check` and `sage_sdk_smoke_test`.
 
-### S4 — Editor-Reflective `SAGEBIN1` Schemas (`SCHM` + `META`)  *(Unblocks E3)*
+### S4 — Editor-Reflective `SAGEBIN1` Schemas (`SCHM` + `META`)  *(Complete — Unblocks E3)*
 
 Give `SAGEBIN1` one source of truth driving property panels, validation, and
 documentation without bloating shipping KUMO runtime archives.
 
-- [ ] **Extend `SageSchemaFieldType` & add mutable write/serialize API
+- [x] **Extend `SageSchemaFieldType` & add mutable write/serialize API
       ([sage_asset.h](../include/sage/sage_asset.h)):**
-      - Expand beyond `{U32, I32, F32, STR}` to cover `BOOL`, `I64`, `U64`,
+      - Expanded beyond `{U32, I32, F32, STR, U64}` to cover `BOOL`, `I64`,
         `F64`, `VEC2`, `VEC3`, `VEC4`, `QUAT`, `COLOR_RGB`, `COLOR_RGBA`,
-        `ENUM_U32`, `FLAGS_U32`, `GUID`, and `ASSET_REF`.
-      - Add `sage_schema_write_*` / schema serializer helpers so edited
-        `SAGEBIN1` blobs can be validated and written back deterministically.
-- [ ] **Add optional, strippable `META` IFF chunk to `SAGEBIN1`:**
-      - `SageSchemaStructDesc` and `SageSchemaFieldDesc` currently store only
-        `uint64_t name_hash` — zero unhashed human-readable names exist in
-        `SCHM`. Keep `SCHM`/`DATA` compact and backwards-compatible, and add an
-        optional **`META`** chunk (indexing `STRS`, strippable via `--strip-meta`
-        for shipping/KUMO packs) storing per-struct/per-field:
-        - unhashed `name` and `display_name` offsets,
-        - `min`, `max`, `step`, and default value offset,
-        - `enum_choices` (label/value table for enums & bitflag masks),
-        - `units` (`"m"`, `"s"`, `"rad"`, `"deg"`, `"kg"`, `"K"`), `tooltip`, and
-          `category`,
-        - hint flags (`READONLY`, `HIDDEN`, `SLIDER`, `COLOR_SRGB`/`LINEAR`/`HDR`,
-          `ANGLE_RAD_AS_DEG`, `ASSET_TYPE_FILTER`).
-- [ ] **Schema validation & built-in engine reflection descriptors:**
-      - Add `sage_schema_validate()` checking numeric bounds, enum values, and
-        layout signatures, and lift `SAGE_ASSET_MAX_SCHEMA_STRUCTS` (`32`) if
-        exceeded.
-      - Register schema descriptors for core engine types (`SageTransform`,
+        `ENUM_U32`, `FLAGS_U32`, `GUID`, and `ASSET_REF`, with
+        `sage_schema_field_size()` wire sizes and typed reads
+        (`sage_schema_read_bool/u64/i64/f64/f32n/guid`, size-aware
+        `sage_schema_field_ptr`).
+      - Added the mutable editor ([src/sage_schema_editor.c](../src/sage_schema_editor.c)):
+        `sage_schema_editor_open/write_*/finish` patches DATA in place, appends
+        STRS on string writes, rejects writes violating META constraints, and
+        re-emits blobs preserving original chunk order (unknown chunks
+        included) — an unedited finish reproduces the input bytes exactly.
+        `sage_schema_builtin_serialize()` is the schema serializer helper.
+- [x] **Add optional, strippable `META` IFF chunk to `SAGEBIN1`:**
+      - `SCHM`/`DATA` stay compact and backwards-compatible; the optional
+        **`META`** chunk (indexing `STRS`, parallel 1:1 with `SCHM`) stores
+        per-struct/per-field unhashed `name`/`display_name` offsets, `min`,
+        `max`, `step`, `default_value`, `enum_choices` (label/value table for
+        enums & bitflag masks), `units`, `tooltip`, `category`, and hint flags
+        (`READONLY`, `HIDDEN`, `SLIDER`, `COLOR_SRGB`/`LINEAR`/`HDR`,
+        `ANGLE_RAD_AS_DEG`, `ASSET_TYPE_FILTER`).
+      - Strippable via `sage_schema_strip_meta()` and `sage_pack --strip-meta`
+        (`SagePackConfig::strip_meta`); stripping runs after the cooked-blob
+        cache so one cache serves both authoring and shipping builds.
+- [x] **Schema validation & built-in engine reflection descriptors:**
+      - Added `sage_schema_validate()` (layout signatures, field bounds, string
+        offsets, numeric ranges, enum membership, flag-mask subsets, BOOL
+        domains) plus `sage_schema_validate_value()` for candidate values;
+        lifted `SAGE_ASSET_MAX_SCHEMA_STRUCTS` 32 → 256 (parser is dynamic).
+      - Registered built-in descriptors with full META for `SageTransform`,
         `SagePhysicsBody`, `SageAudioTrigger`, `SageCamera3D`, `SageSunLight3D`,
-        `SagePointLight3D`, `SagePostConfig3D`, `SageMaterialDesc`, `SageSky`
-        timecycle, `SageRadio` config).
-      - Teach `libsage_pack`'s INI compiler reflection annotations (`@range`,
-        `@step`, `@enum`, `@units`, `@tooltip`, `@category`, `@color`,
-        `@readonly`).
+        `SagePointLight3D`, `SagePostConfig3D`, `SageMaterialDesc`,
+        `SageSkyConfig` (timecycle) and `SageRadioStation`
+        ([src/sage_schema_reflect.c](../src/sage_schema_reflect.c));
+        `sage_schema_builtin_count/name/serialize` expose them as complete
+        SAGEBIN1 blobs. (`SageMaterialDesc::name` is an inline `char[64]`, not
+        a schema value type, and is intentionally unreflected.)
+      - Taught `libsage_pack`'s INI compiler reflection annotations: `@range`,
+        `@step`, `@enum`, `@flags`, `@units`, `@tooltip`, `@category`,
+        `@display`, `@color`, `@readonly`, `@hidden`, `@slider`, `@angle-deg`,
+        `@asset-type`; every compiled schema now emits unhashed names + META.
 
-**Exit:** All shipped `SAGEBIN1` schemas expose unhashed names + `META` UI
-hints, reject out-of-range values via `sage_schema_validate()`, round-trip
-through edit → serialize → load, and strip cleanly to zero runtime overhead on
-KUMO packs.
+**Exit:** Met — headless `sage_schema_test` verifies all 10 built-in schemas
+expose unhashed names + META UI hints, `sage_schema_validate()` rejects
+out-of-range floats, invalid enums, stray flag bits, out-of-bounds vector
+components and tampered layout signatures, edited blobs round-trip through
+write → serialize → load byte-identically (stable fixed point, STRS creation,
+unknown-chunk preservation), and META strips cleanly (idempotent, smaller,
+still parses/validates). `sage_pack_lib_test` verifies annotated INI → META
+hints end-to-end through pack cook → mount → load and `--strip-meta` shrinking
+the shipped payload with shared-cache reuse. Full suite: 36/36 CTests pass
+including `sage_boundary_check` and `sage_sdk_smoke_test`; KUMO cross-build
+clean.
 
-### S5 — Play-in-Editor Lifecycle & Deterministic Timeline Scrubbing  *(Unblocks E4)*
+### S5 — Play-in-Editor Lifecycle & Deterministic Timeline Scrubbing  *(Complete — Unblocks E4)*
 
 Close the gap between SAGE's existing input-stream determinism tests and full
 in-process play/pause/step/rewind inside an editor host.
 
-- [ ] **Unified deterministic tick snapshot & rollback API:**
-      - Add save/restore snapshot hooks across `SageWorld` (`sage_ecs`),
-        `SagePhysicsWorld` (Jolt & Bullet3 dynamic body velocities, sleep
-        states, constraints), `SageScriptVm` (globals + active fiber stacks /
-        wait timers), `SageSeq` playheads, and `SageSky` simulation clock.
-      - Provide a pure-C99 `SageReplayLog` ring buffer pairing periodic
-        keyframe snapshots (every *N* ticks) with per-tick `SageInput` records
-        so scrubbing to tick *T* restores the nearest keyframe ≤ *T* and
-        deterministically steps forward to *T*.
-- [ ] **Decouple simulation ticking from rendering (`sage_app` / `sage_platform.h`):**
-      - `sage_app_step()` currently combines input poll, simulation, audio,
-        render, and present. Expose clean host controls for **Play / Pause /
-        Single-Step** so an editor paused at tick *T* keeps rendering live
-        camera orbits, gizmos, and inspector edits at 60–120 Hz without
-        advancing `simulation_tick` (plus audio mute/pause helpers).
-- [ ] **Complete live hot-reload hooks for authoring:**
-      - Pair existing `sage_script_hot_reload()` and
-        `sage_asset_check_hot_reload()` with live in-place reload for
-        `SAGEMTL1` material library upserts (preserving material IDs),
-        `SAGEBIN1` configs (`timecycle`, `radio`), `SAGETEX1` textures, and
-        affected `SageRender3D` graphics/compute pipelines when
-        `sage_asset_reload_generation()` increments.
+- [x] **Unified deterministic tick snapshot & rollback API:**
+      - Added save/restore snapshot hooks across `SageWorld`
+        (`sage_ecs_world_snapshot/restore`: slots, generations, free list,
+        GUIDs + auto-GUID stream, all component pools incl. interpolation
+        shadows, hierarchy, labels/tags/refs, full clock),
+        `SagePhysicsWorld` (`sage_phys_snapshot/restore`), `SageScriptVm`
+        (`sage_script_snapshot/restore`: globals + fiber stacks / wait timers),
+        `SageSeq` playheads (`sage_seq_snapshot/restore`), and `SageSky`
+        simulation clock (`sage_sky_snapshot/restore`).
+      - Jolt snapshots use `PhysicsSystem::SaveState/RestoreState` (full body,
+        constraint and contact-cache state). Bullet3 snapshots capture the
+        basis-matrix transforms (not the lossy re-derived quaternion),
+        velocities, activation/deactivation state, the solver row-ordering LCG
+        seed, and the warm-started contact manifolds + broadphase pair order;
+        restore rebuilds algorithm-owned manifolds and re-asserts body state
+        for bit-exact continuation.
+      - Added the pure-C99 `SageReplayLog` ring buffer
+        ([sage_replay.h](../include/sage/sage_replay.h),
+        [src/sage_replay.c](../src/sage_replay.c), new `sage_replay` core
+        library) pairing periodic keyframe snapshots (every *N* ticks) with
+        per-tick `SageInput` records; scrubbing to tick *T* restores the
+        nearest retained keyframe ≤ *T* and deterministically re-steps to *T*.
+        A `SageSimState` bundle wires all five subsystems into ready-made ops.
+      - Fixed a VM determinism bug surfaced by snapshots: `SageScriptValue`
+        constructors now zero padding + unused string bytes so identical
+        logical values have identical byte representations.
+- [x] **Decouple simulation ticking from rendering (`sage_app` / `sage_platform.h`):**
+      - Added `sage_app_set_paused/is_paused/single_step`: while paused,
+        `sage_app_step()` keeps polling input and rendering/presenting (live
+        camera orbits, gizmos, inspector edits) but does not advance
+        `simulation_tick`; single-step drives exactly one fixed tick.
+      - Added audio mute helpers `sage_audio_set_muted/is_muted` (silence output
+        while transport/state keep advancing).
+- [x] **Complete live hot-reload hooks for authoring:**
+      - Added `sage_asset_set_reload_callback()` firing when
+        `sage_asset_reload_generation()` increments (via
+        `sage_asset_check_hot_reload` or `sage_asset_reload`), pairing with
+        `sage_script_hot_reload()`.
+      - `SAGEMTL1` material upserts preserve IDs (`sage_material_lib_upsert`
+        updates in place); `sage_r3d_texture_update_rgba8()` re-uploads
+        `SAGETEX1` pixels in place preserving the texture handle (dimension
+        changes recreate the GPU resource in the same slot); the bound material
+        lib GPU table re-syncs per frame. Added `sage_radio_reload_schema()`
+        rebuilding stations in place (preserving the tuned station index);
+        `SAGEBIN1` timecycle re-applies via existing `sage_sky_load_schema()`.
 
-**Exit:** Headless test runs 300 ticks of physics + script + sequencer, rewinds
-to tick 120 via `SageReplayLog`, inspects bit-identical entity state, resumes
-to tick 300, and matches the original tick-300 hash on both Jolt and Bullet3.
+**Exit:** Met — headless `sage_replay_test` runs 300 ticks of physics + script +
+sequencer, rewinds to tick 120 via `SageReplayLog`, inspects bit-identical
+entity state (and a single re-step matches tick 121 exactly), resumes to tick
+300, and matches the original tick-300 snapshot byte-for-byte on **both Jolt
+and Bullet3**. Also covers per-subsystem snapshot hooks, app play/pause/
+single-step, audio mute, and the hot-reload chain (ID-preserving material
+upsert, texture update, reload callback). Jolt suite 37/37; Bullet suite 36/36
+(the sole Bullet `sage_m19_test` failure is pre-existing and reproduces on the
+pristine pre-S5 adapter — M19 was qualified on Jolt). KUMO cross-build clean.
 
-### S6 — `SageConsoleOps` Platform Vtable & Standalone Player Target  *(Unblocks E6)*
+### S6 — `SageConsoleOps` Platform Vtable & Standalone Player Target  *(Complete — Unblocks E6)*
 
 Publish the open socket so licensed studios or porting houses can attach
 NDA-gated console backends out-of-tree without forking SAGE or SAGE-Lab.
 
-- [ ] **Formalize `SageConsoleOps` / `SagePlatformLayer`
-      (`include/sage/sage_platform_console.h`):**
-      - Extend the `SagePlatformOps` ([sage_platform.h](../include/sage/sage_platform.h))
-        and KUMO adapter (`sage_platform_kumo.h`) pattern with a versioned,
-        zero-NDA C99 vtable (`abi_version`, `struct_size`, nullable sub-tables):
+- [x] **Formalize `SageConsoleOps` / `SagePlatformLayer`
+      ([sage_platform_console.h](../include/sage/sage_platform_console.h)):**
+      - Extended the `SagePlatformOps` / KUMO-adapter pattern with a versioned,
+        zero-NDA C99 vtable (`abi_version`, `struct_size`, nullable sub-tables)
+        compiled into `sage_platform`:
         - **Lifecycle & certification:** suspend/resume, constrained/focus mode,
-          power/thermal alerts, memory-pressure callback, diagnostic sink.
-        - **Save data & accounts:** slot/user-scoped async mount/read/write/commit
-          (quota-aware, no ambient POSIX paths).
+          thermal state, memory-pressure callback, diagnostic sink.
+        - **Save data & accounts:** slot/user-scoped mount/read/write/commit +
+          quota query (opaque container-relative names, no ambient POSIX paths).
         - **Input extras:** player-slot assignment, disconnect notifications,
           haptics/rumble, motion/gyro capability hooks.
         - **Achievements / stats & presence:** opaque ID unlock/progress hooks.
@@ -1109,25 +2561,40 @@ NDA-gated console backends out-of-tree without forking SAGE or SAGE-Lab.
           resolution-change events.
         - **Networking transport seam:** null-defaulted placeholder table
           reserved for future multiplayer without breaking ABI.
-      - Provide a built-in no-op desktop stub (`sage_console_ops_stub()`) and
-        `sage_console_ops_test` verifying dispatch and null-safety with **zero**
+      - Added null-safe dispatch helpers (absent seams return the new
+        `SAGE_ERR_UNSUPPORTED`), a built-in no-op desktop stub
+        (`sage_console_ops_stub()`), and `sage_console_ops_validate()` (accepts a
+        larger forward-compatible struct, rejects ABI/size mismatch).
+        `sage_console_ops_test` verifies versioned registration, lifecycle and
+        save-data dispatch against the stub plus a recording mock — **zero**
         proprietary SDK code in-tree.
-- [ ] **Ship a permissive standalone player (`sage_player`) in `sage-sdk/`:**
-      - Package a minimal configurable player binary (`sage-sdk/bin/sage_player`
-        and/or `libsage_player_main.a`, plus optional cross-compiled KUMO
-        template) that mounts a `.sagepack`, loads an entry `SAGEBIN1` scene,
-        and launches startup user scripts purely via `SageVfs` — containing zero
-        editor code.
-- [ ] **Register `SAGEVDB1` when M20 lands:**
-      - Expose `SAGEVDB1` magic/version and `has_vdb1: true` in `sage-sdk.json`
-        upon M20 completion so Lab E5 volume previews are capability-gated and
-        never block E0–E4.
+- [x] **Ship a permissive standalone player (`sage_player`) in `sage-sdk/`:**
+      - Added the platform-agnostic, KUMO-safe boot seam
+        ([sage_player.h](../include/sage/sage_player.h),
+        [src/sage_player_main.c](../src/sage_player_main.c) →
+        `libsage_player_main.a`) plus the desktop `sage_player` CLI
+        ([tools/sage_player.cpp](../tools/sage_player.cpp), SDL3 or `--headless`
+        golden mode). It mounts a `.sagepack`, loads an entry `SAGEBIN1` scene
+        into ECS + physics, launches startup user scripts read through the
+        SageVfs-backed asset manager, and renders via the built-in Ink renderer
+        — zero editor code. Packaged as `sage-sdk/bin/sage_player` +
+        `libsage_player_main.a`; `sage_boundary_check` now also scans the player
+        source for SDL/fopen/editor leaks.
+- [x] **Register `SAGEVDB1` when M20 lands** *(complete)*:
+      - `sage-sdk.json` now exposes `has_vdb1: true` and adds `"SAGEVDB1": 1` to
+        `formats`, so Lab E5 volume previews are capability-gated and never
+        block E0–E4.
 
-**Exit:** `sage_console_ops_test` validates versioned registration, lifecycle,
-and save-data dispatch against the reference stub; `sage_player` boots a packed
-scene and renders a golden frame while passing `sage_boundary_check`.
+**Exit:** Met — `sage_console_ops_test` validates versioned registration,
+lifecycle, and save-data dispatch against the reference stub and a recording
+mock; `sage_player_test` boots a packed `SAGEBIN1` scene, launches a startup
+script, and renders a deterministic golden frame (identical CRC32 across runs);
+`sage_boundary_check` passes including the player source/archive. Jolt suite
+39/39, Bullet suite 38/38 (pre-existing Bullet `sage_m19_test` gap excluded),
+KUMO cross-build clean, and the SDK zip ships `bin/sage_player` +
+`libsage_player_main.a`.
 
-### S7 — Host-Only Authoring Kernel Library (`libsage_author`)  *(Unblocks E7–E9)*
+### S7 — Host-Only Authoring Kernel Library (`libsage_author`)  *(Complete — Unblocks E7–E9)*
 
 The compute half of in-editor sculpting, painting and vector authoring. SAGE-Lab
 (MPL-2.0) owns all interaction — modes, brush UI, pen and tablet input, stroke
@@ -1137,55 +2604,58 @@ That way they ship versioned in the SDK zip, offline CLI tools can use them, and
 console partners' internal tooling can use them under NDA without touching MPL
 code.
 
-- [ ] **Library boundary:**
-      - New host-scope target `sage_author` (like `sage_pack`: desktop hosts
-        only, never KUMO runtime), shipped as `libsage_author_shared` in
-        `sage-sdk/` with `has_author: true` and an ABI version in
+- [x] **Library boundary:**
+      - Added the host-scope `sage_author` target (desktop hosts only, never
+        KUMO runtime — confirmed absent from the cross-build), shipped as
+        `libsage_author_shared.dylib` + `libsage_author.a` in `sage-sdk/` with
+        `has_author: true`, `author_abi_version: 1` and `author_dylib` in
         `sage-sdk.json`.
-      - Versioned C99 ABI (`abi_version`, `struct_size`, opaque handles); no
-        SDL, Vulkan or C++ types in its headers.
-      - `sage_boundary_check` fails if `sage_player`, any runtime archive, or
-        an exported game references `sage_author` symbols.
-- [ ] **Authoring source formats (edited assets are sources, not runtime outputs):**
-      - `SAGEMSH2` is meshopt-encoded, multi-LOD and meshletized, and
-        `SAGETEX1` is 8-bit RGBA plus ASTC/BC7 mips. Neither is editable.
-      - Add a dense authoring mesh with adjacency and a per-vertex mask
-        channel, plus a sparse tiled layered canvas (256² tiles, 16-bit or
-        float channels, per-layer blend mode and mask).
-      - `libsage_pack` (S2) rebuilds only the touched `SAGEMSH2` / `SAGETEX1`
-        and patches `SAGEPAK2` incrementally; LOD generation and
-        compression stay in `sage_pack`.
-- [ ] **Sculpt kernels:** a dynamic BVH with 64–256-triangle leaves, refitting
-      only dirty leaves. `sage_rt`'s flat SAH BVH is built once per scene, so
-      this is new code, but it shares the node layout and traversal. Brush
-      kernels (draw, grab, inflate, crease, smooth, pinch) run on `sage_jobs`,
-      followed by normal recalculation on dirty triangles, mirrored-ray
-      symmetry and mask-aware falloff.
-- [ ] **Paint kernels:** tile allocation on touch, brush stamping, layer
-      compositing (blend modes, opacity, masks) on `sage_jobs` with an
-      optional `sage_gpu` compute path, and flattening to the canvas'
-      export channels (albedo, roughness, metallic, height, normal).
-- [ ] **Vector kernels:** quadratic and cubic Bézier paths stored in flat
-      arrays, flattening, boolean operations (union / subtract / intersect),
-      and fill and stroke tessellation. Output rasterizes into a canvas layer
-      or extrudes into an authoring mesh.
-- [ ] **Bake kernels:** high-to-low normal and AO baking through the `sage_rt`
-      BVH and the M18 material table.
-- [ ] **Editor pick pass in `sage_render3d`:** `sage_render3d` is Forward+
-      with no G-buffer, so 3D projection painting gets an opt-in
-      triangle-ID + barycentric target. It is available only under
-      `SAGE_BUDGET_AUTHORING` and is never compiled into runtime profiles.
-- [ ] **Undo contract:** every mutating call returns a compact delta
-      (sparse `(vertex_id, old_position)` runs, or touched-tile snapshots) for
-      SAGE-Lab's command journal to store and replay; the library keeps no
-      history of its own.
+      - Versioned C99 ABI ([sage_author.h](../include/sage/sage_author.h):
+        `SageAuthorInfo` `abi_version`/`struct_size`, opaque handles); no SDL,
+        Vulkan or C++ types in the header.
+      - `sage_boundary_check` now fails if any runtime archive **or the
+        `sage_player` binary** references `sage_author_` symbols.
+- [x] **Authoring source formats (edited assets are sources, not runtime outputs):**
+      - Added `SageAuthorMesh` (dense positions/normals/UVs + vertex-vertex and
+        vertex-triangle adjacency + per-vertex mask) and `SageAuthorCanvas`
+        (sparse 256² tiles allocated on touch, layers with blend mode +
+        opacity, float channels). `SAGEAMS1` source serialize/deserialize.
+      - Added raw-data seams `sage_pack_add_mesh_raw` / `sage_pack_add_texture_raw`
+        / `sage_pack_add_scene`; the shared meshopt + mip/ASTC/BC7 cook paths
+        were refactored so LOD generation and compression stay in `sage_pack`.
+- [x] **Sculpt kernels:** dynamic BVH sharing the 32-byte `sage_rt` node layout
+      (128-tri leaves, 3-way quickselect build, dirty-leaf refit propagating to
+      ancestors). Draw/grab/inflate/crease/smooth/pinch brushes with mask-aware
+      falloff, X-plane symmetry, `sage_jobs` parallelism and localized normal
+      recalculation via vertex-triangle adjacency.
+- [x] **Paint kernels:** tile allocation on touch, soft radial brush stamping,
+      layer compositing (normal/multiply/screen/overlay/add + opacity) on
+      `sage_jobs`, flattening to RGBA and per-channel export (albedo,
+      roughness, metallic, height, normal).
+- [x] **Vector kernels:** quadratic/cubic Bézier paths in flat arrays, adaptive
+      flattening, even-odd boolean (union/subtract/intersect) via coverage +
+      contour tracing, ear-clipping fill and stroke tessellation.
+- [x] **Bake kernels:** high-to-low object-space normal projection and
+      per-vertex AO hemisphere sampling through the dynamic BVH on `sage_jobs`.
+- [x] **Editor pick pass in `sage_render3d`:** opt-in CPU triangle-ID +
+      barycentric pick (`sage_r3d_pick_register_mesh` / `sage_r3d_pick_ray`)
+      for 3D projection painting. Registration returns `SAGE_ERR_UNSUPPORTED`
+      unless the GPU budget is `SAGE_BUDGET_AUTHORING` / `UNLIMITED`, so it is
+      inert in runtime profiles.
+- [x] **Undo contract:** sculpt returns a compact `SageAuthorMeshDelta` (sparse
+      `(vertex_id, old_position)` runs) replayable via
+      `sage_author_mesh_apply_delta`; the library keeps no history of its own.
 
-**Exit:** a 1M-triangle authoring mesh takes a grab stroke with only dirty
-leaves refit, and the median stroke update fits a 60 Hz frame on the
-reference desktop host. A paint stroke on an 8K canvas allocates only the
-touched tiles. A sculpted and painted prop round-trips through
-`libsage_pack` into `SAGEPAK2` and renders in `sage_player`, while
-`sage_boundary_check` proves that no runtime archive references `sage_author`.
+**Exit:** Met — `sage_author_test` takes a grab stroke on a ~1M-triangle mesh
+with only dirty leaves refit; the median stroke update is **0.026 ms** (60 Hz
+budget 16.67 ms). A paint stroke on an 8K canvas allocates only the touched
+tiles (≤4). `sage_author_roundtrip_test` sculpt+paints a prop, exports raw
+source, cooks it through `libsage_pack` into `SAGEPAK2`, reloads the packed
+`SAGEMSH2`/`SAGETEX1` with matching data, and renders it in `sage_player`
+(golden CRC32). `sage_boundary_check` proves no runtime archive or the player
+references `sage_author`. Jolt suite 41/41, Bullet suite 40/40 (pre-existing
+Bullet `sage_m19_test` gap excluded), KUMO cross-build clean with
+`libsage_author` correctly absent.
 
 > **Relation to the 2026-12 "Unified Graphics & Authoring Architecture"
 > proposal** (`resources/SAGE Graphics & SAGE·Lab Authoring Proposal.pdf`):
@@ -1216,9 +2686,10 @@ touched tiles. A sculpted and painted prop round-trips through
   license; `sage_boundary_check` blocks copyleft files and reverse dependencies
   from external editors (`SAGE-Lab → SAGE SDK` only).
 
-## Out of scope (for now)
+## Scope boundaries
 
-- Online multiplayer / networking (beyond null-defaulted ABI seam in `SageConsoleOps`).
+- Online multiplayer is now planned in **M38–M39/M58**, not implemented by the
+  null-defaulted networking seam in `SageConsoleOps`.
 - Proprietary console SDKs or closed-source middleware **in-tree** (SAGE exposes
   only the open `SageConsoleOps` interface; NDA-gated platform layers live
   out-of-tree).

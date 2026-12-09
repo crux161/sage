@@ -394,6 +394,10 @@ typedef struct SageGpuGraphicsPipelineDesc {
     SageGpuVertexAttribute vertex_attributes[SAGE_GPU_MAX_VERTEX_ATTRIBUTES];
     uint32_t uniform_buffer_count;
     uint32_t sampled_texture_count;
+    /* Optional shader storage Buffers, bound after UBOs and sampled textures
+     * (binding = uniform_buffer_count + sampled_texture_count + i). Vulkan
+     * compute-path backends only; GL 3.3 pipelines reject nonzero counts. */
+    uint32_t storage_buffer_count;
 } SageGpuGraphicsPipelineDesc;
 
 typedef struct SageGpuComputePipelineDesc {

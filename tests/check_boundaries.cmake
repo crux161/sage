@@ -138,6 +138,23 @@ if(DEFINED DEMO_SOURCE AND EXISTS "${DEMO_SOURCE}")
     endif()
 endif()
 
+# S6: the standalone player must honor the same portability / asset gates.
+if(DEFINED PLAYER_SOURCE AND EXISTS "${PLAYER_SOURCE}")
+    file(READ "${PLAYER_SOURCE}" PLAYER_TEXT)
+    if(PLAYER_TEXT MATCHES "#include[ \t]*[<\"][^>\"]*SDL")
+        message(FATAL_ERROR "Portability gate failed: ${PLAYER_SOURCE} directly includes an SDL header")
+    endif()
+    if(PLAYER_TEXT MATCHES "#include[ \t]*<fstream>")
+        message(FATAL_ERROR "Asset gate failed: ${PLAYER_SOURCE} includes <fstream>")
+    endif()
+    if(PLAYER_TEXT MATCHES "[^A-Za-z0-9_]fopen[ \t]*\\(")
+        message(FATAL_ERROR "Asset gate failed: ${PLAYER_SOURCE} calls fopen() directly instead of SageVfs")
+    endif()
+    if(PLAYER_TEXT MATCHES "(sagelab_|mochibu_|ImGui)")
+        message(FATAL_ERROR "Boundary gate failed: ${PLAYER_SOURCE} references editor symbols")
+    endif()
+endif()
+
 find_program(NM_EXECUTABLE nm)
 if(NOT NM_EXECUTABLE)
     message(STATUS "nm not found; skipping archive symbol inspection")
@@ -166,6 +183,10 @@ foreach(ARCHIVE IN LISTS ARCHIVE_LIST)
     if(SYMBOLS MATCHES "(sagelab_|mochibu_|ImGui)")
         message(FATAL_ERROR "Boundary leak in ${ARCHIVE}: references editor symbol")
     endif()
+    # S7: libsage_author is host-only; no runtime archive may reference it.
+    if(SYMBOLS MATCHES "sage_author_")
+        message(FATAL_ERROR "Boundary leak in ${ARCHIVE}: references host-only sage_author symbol")
+    endif()
     if(SYMBOLS MATCHES "__cxa_throw|__cxa_begin_catch|__gxx_personality")
         message(FATAL_ERROR "Portability leak in ${ARCHIVE}: references C++ exception runtime")
     endif()
@@ -179,5 +200,18 @@ foreach(ARCHIVE IN LISTS ARCHIVE_LIST)
         message(FATAL_ERROR "Asset gate failed in ${ARCHIVE}: directly references fopen()")
     endif()
 endforeach()
+
+# S7: the standalone player must not link host-only authoring kernels either.
+if(DEFINED PLAYER_BINARY AND EXISTS "${PLAYER_BINARY}")
+    execute_process(
+        COMMAND "${NM_EXECUTABLE}" -g "${PLAYER_BINARY}"
+        OUTPUT_VARIABLE PLAYER_SYMBOLS
+        ERROR_QUIET
+        RESULT_VARIABLE PNM_RES
+    )
+    if(PNM_RES EQUAL 0 AND PLAYER_SYMBOLS MATCHES "sage_author_")
+        message(FATAL_ERROR "Boundary leak in ${PLAYER_BINARY}: references host-only sage_author symbol")
+    endif()
+endif()
 
 message(STATUS "Boundary & license manifest check passed across all core archives and vendor/ tree")

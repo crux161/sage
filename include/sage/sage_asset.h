@@ -45,10 +45,15 @@ extern "C" {
 #define SAGE_IBL1_MAX_MIPS 8u
 #define SAGE_SCENE_MAGIC "SAGESCN1"
 #define SAGE_SCENE_VERSION 1u
+/* S3: scenes now emit self-describing SAGEBIN1 IFF containers; SAGESCN1 stays
+ * readable for legacy snapshots. */
+#define SAGE_SCENE_BIN1_VERSION 1u
 
 #define SAGE_ASSET_MAX_MIPS 16u
 #define SAGE_ASSET_MAX_MESH_LODS 4u
-#define SAGE_ASSET_MAX_SCHEMA_STRUCTS 32u
+/* S4: documentation cap only — the SAGEBIN1 parser/editor handle arbitrary
+ * struct counts (lifted from 32 when reflective schemas arrived). */
+#define SAGE_ASSET_MAX_SCHEMA_STRUCTS 256u
 
 typedef uint64_t SageAssetHandle;
 
@@ -65,7 +70,8 @@ typedef enum SageAssetType {
     SAGE_ASSET_TEXSTORE = 9,
     SAGE_ASSET_COLLIDER = 10,
     SAGE_ASSET_MATERIAL = 11,
-    SAGE_ASSET_IBL = 12
+    SAGE_ASSET_IBL = 12,
+    SAGE_ASSET_VOLUME = 13
 } SageAssetType;
 
 const char* sage_asset_type_name(SageAssetType type);
@@ -107,8 +113,26 @@ typedef enum SageSchemaFieldType {
     SAGE_SCHEMA_FIELD_U32 = 1,
     SAGE_SCHEMA_FIELD_I32 = 2,
     SAGE_SCHEMA_FIELD_F32 = 3,
-    SAGE_SCHEMA_FIELD_STR = 4 /* uint32_t offset into STRS section */
+    SAGE_SCHEMA_FIELD_STR = 4, /* uint32_t offset into STRS section */
+    SAGE_SCHEMA_FIELD_U64 = 5, /* S3: 128-bit GUIDs serialize as lo/hi U64 pairs */
+    /* S4 editor-reflective value types (wire sizes: sage_schema_field_size). */
+    SAGE_SCHEMA_FIELD_BOOL = 6,       /* uint32_t 0/1 */
+    SAGE_SCHEMA_FIELD_I64 = 7,
+    SAGE_SCHEMA_FIELD_F64 = 8,
+    SAGE_SCHEMA_FIELD_VEC2 = 9,       /* float[2] */
+    SAGE_SCHEMA_FIELD_VEC3 = 10,      /* float[3] */
+    SAGE_SCHEMA_FIELD_VEC4 = 11,      /* float[4] */
+    SAGE_SCHEMA_FIELD_QUAT = 12,      /* float[4] x,y,z,w */
+    SAGE_SCHEMA_FIELD_COLOR_RGB = 13, /* float[3] (color space via META hints) */
+    SAGE_SCHEMA_FIELD_COLOR_RGBA = 14,/* float[4] */
+    SAGE_SCHEMA_FIELD_ENUM_U32 = 15,  /* uint32_t restricted to META enum_choices */
+    SAGE_SCHEMA_FIELD_FLAGS_U32 = 16, /* uint32_t bitmask of META enum_choices */
+    SAGE_SCHEMA_FIELD_GUID = 17,      /* SageGuid (lo, hi) */
+    SAGE_SCHEMA_FIELD_ASSET_REF = 18  /* SageGuid of a referenced asset */
 } SageSchemaFieldType;
+
+/* Wire byte size of a field type (0 for unknown types). */
+uint32_t sage_schema_field_size(SageSchemaFieldType type);
 
 /* =========================================================================
  * Pure-C99 Integrity, xxHash & Runtime Decompression (relibc / KUMO safe)
@@ -403,6 +427,61 @@ typedef struct SageSchemaFieldDesc {
 } SageSchemaFieldDesc;
 
 /* =========================================================================
+ * S4 strippable META chunk: unhashed names + editor UI hints for SAGEBIN1.
+ * SCHM/DATA stay compact & backwards-compatible; META is optional, indexes
+ * STRS, parallels SCHM 1:1 (same struct/field order), and is stripped for
+ * shipping / KUMO packs via sage_schema_strip_meta() / sage_pack --strip-meta.
+ * String offsets are STRS offsets; SAGE_SCHEMA_NO_STRING marks "unset".
+ * Numeric bounds are inactive when min/max are non-finite; step <= 0 means
+ * "no step". Little-endian, matching SCHM.
+ * =========================================================================*/
+#define SAGE_SCHEMA_META_VERSION 1u
+#define SAGE_SCHEMA_NO_STRING UINT32_MAX
+
+typedef enum SageSchemaHintFlags {
+    SAGE_SCHEMA_HINT_READONLY = 1u << 0,
+    SAGE_SCHEMA_HINT_HIDDEN = 1u << 1,
+    SAGE_SCHEMA_HINT_SLIDER = 1u << 2,
+    SAGE_SCHEMA_HINT_COLOR_SRGB = 1u << 3,
+    SAGE_SCHEMA_HINT_COLOR_LINEAR = 1u << 4,
+    SAGE_SCHEMA_HINT_COLOR_HDR = 1u << 5,
+    SAGE_SCHEMA_HINT_ANGLE_RAD_AS_DEG = 1u << 6,
+    SAGE_SCHEMA_HINT_ASSET_TYPE_FILTER = 1u << 7
+} SageSchemaHintFlags;
+
+typedef struct SageSchemaStructMeta {
+    uint32_t name_off;
+    uint32_t display_name_off;
+    uint32_t tooltip_off;
+    uint32_t category_off;
+    uint32_t flags; /* SageSchemaHintFlags */
+    uint32_t reserved[3];
+} SageSchemaStructMeta;
+
+typedef struct SageSchemaFieldMeta {
+    uint32_t name_off;
+    uint32_t display_name_off;
+    uint32_t units_off;    /* "m", "s", "rad", "deg", "kg", "K", ... */
+    uint32_t tooltip_off;
+    uint32_t category_off;
+    uint32_t flags;        /* SageSchemaHintFlags */
+    double min_value;
+    double max_value;
+    double step;
+    double default_value;
+    uint32_t first_enum_choice;
+    uint32_t enum_choice_count;
+    uint32_t asset_type_filter; /* SageAssetType when ASSET_TYPE_FILTER set */
+    uint32_t reserved;
+} SageSchemaFieldMeta;
+
+typedef struct SageSchemaEnumChoice {
+    uint32_t label_off; /* STRS offset of the human-readable label */
+    uint32_t reserved;
+    uint64_t value;     /* enum value or single-bit flag mask */
+} SageSchemaEnumChoice;
+
+/* =========================================================================
  * Borrowed Runtime Views (valid while asset handle is retained)
  * =========================================================================*/
 typedef struct SageShaderAssetView {
@@ -532,6 +611,12 @@ typedef struct SageSchemaView {
     size_t data_size;
     const char* string_table;
     size_t string_table_size;
+    /* S4 optional META chunk (NULL when absent or stripped). Parallel 1:1
+     * with structs/fields; enum_choices is a shared table. */
+    const SageSchemaStructMeta* struct_meta;
+    const SageSchemaFieldMeta* field_meta;
+    const SageSchemaEnumChoice* enum_choices;
+    uint32_t enum_choice_count;
 } SageSchemaView;
 
 SageResult sage_schema_find_struct(const SageSchemaView* schema,
@@ -552,6 +637,148 @@ SageResult sage_schema_read_str(const SageSchemaView* schema,
                                 uint32_t instance_index,
                                 const char* field_name,
                                 const char** out_str);
+
+/* =========================================================================
+ * S4 schema parsing, validation, stripping & mutable editing
+ * =========================================================================*/
+/*
+ * Parses a SAGEBIN1 blob (SCHM + DATA required; STRS / META optional) into a
+ * borrowed view. Verifies the CHKS integrity hash when present. The view
+ * borrows `bytes`; keep them alive for the view's lifetime.
+ */
+SageResult sage_schema_parse(const uint8_t* bytes, size_t size, SageSchemaView* out_view);
+
+/*
+ * Validates layout signatures, field bounds, string offsets and (when META is
+ * present) numeric ranges, enum membership, flag masks and BOOL domains for
+ * every instance. Returns SAGE_ERR_ARGUMENT on the first violation.
+ */
+SageResult sage_schema_validate(const SageSchemaView* schema);
+
+/*
+ * Validates one candidate value against a field's META constraints (bounds,
+ * enum choices, flag masks, BOOL domain). `meta` may be NULL (no constraints);
+ * `choices` is the shared enum choice table (NULL when unused). `value` points
+ * to sage_schema_field_size(type) wire bytes.
+ */
+SageResult sage_schema_validate_value(const SageSchemaFieldMeta* meta,
+                                      const SageSchemaEnumChoice* choices,
+                                      uint32_t choice_count,
+                                      SageSchemaFieldType type,
+                                      const void* value);
+
+/*
+ * Returns a copy of a SAGEBIN1 blob with the optional META chunk removed and
+ * CHKS recomputed (zero runtime overhead for shipping / KUMO packs).
+ * Idempotent: blobs without META are copied unchanged. Caller frees with
+ * sage_free(allocator, ...).
+ */
+SageResult sage_schema_strip_meta(const uint8_t* bytes, size_t size,
+                                  const SageAllocator* allocator,
+                                  uint8_t** out_bytes, size_t* out_size);
+
+/* Size-aware borrowed field access (any field type). */
+SageResult sage_schema_field_ptr(const SageSchemaView* schema,
+                                 uint32_t struct_index,
+                                 uint32_t instance_index,
+                                 const char* field_name,
+                                 const uint8_t** out_ptr,
+                                 uint32_t* out_size);
+
+/* Typed reads for the S4 value types (memcpy semantics, host byte order). */
+SageResult sage_schema_read_bool(const SageSchemaView* schema, uint32_t struct_index,
+                                 uint32_t instance_index, const char* field_name,
+                                 int32_t* out_value);
+SageResult sage_schema_read_u64(const SageSchemaView* schema, uint32_t struct_index,
+                                uint32_t instance_index, const char* field_name,
+                                uint64_t* out_value);
+SageResult sage_schema_read_i64(const SageSchemaView* schema, uint32_t struct_index,
+                                uint32_t instance_index, const char* field_name,
+                                int64_t* out_value);
+SageResult sage_schema_read_f64(const SageSchemaView* schema, uint32_t struct_index,
+                                uint32_t instance_index, const char* field_name,
+                                double* out_value);
+/* VEC2/VEC3/VEC4/QUAT/COLOR_RGB/COLOR_RGBA: out floats must hold the component
+ * count of the field's type. */
+SageResult sage_schema_read_f32n(const SageSchemaView* schema, uint32_t struct_index,
+                                 uint32_t instance_index, const char* field_name,
+                                 float* out_values, uint32_t max_components);
+SageResult sage_schema_read_guid(const SageSchemaView* schema, uint32_t struct_index,
+                                 uint32_t instance_index, const char* field_name,
+                                 SageGuid* out_guid);
+
+/* =========================================================================
+ * S4 mutable schema editor: edit -> validate -> deterministic write-back.
+ * Writes are rejected when they violate META constraints. finish() re-emits
+ * the blob preserving original chunk order; an unedited editor reproduces the
+ * input bytes exactly. STRS edits append (old strings remain valid).
+ * =========================================================================*/
+typedef struct SageSchemaEditor SageSchemaEditor;
+
+SageResult sage_schema_editor_open(const uint8_t* bytes, size_t size,
+                                   const SageAllocator* allocator,
+                                   SageSchemaEditor** out_editor);
+void sage_schema_editor_close(SageSchemaEditor* editor);
+const SageSchemaView* sage_schema_editor_view(const SageSchemaEditor* editor);
+
+SageResult sage_schema_editor_write_u32(SageSchemaEditor* editor, uint32_t struct_index,
+                                        uint32_t instance_index, const char* field_name,
+                                        uint32_t value);
+SageResult sage_schema_editor_write_i32(SageSchemaEditor* editor, uint32_t struct_index,
+                                        uint32_t instance_index, const char* field_name,
+                                        int32_t value);
+SageResult sage_schema_editor_write_f32(SageSchemaEditor* editor, uint32_t struct_index,
+                                        uint32_t instance_index, const char* field_name,
+                                        float value);
+SageResult sage_schema_editor_write_bool(SageSchemaEditor* editor, uint32_t struct_index,
+                                         uint32_t instance_index, const char* field_name,
+                                         int32_t value);
+SageResult sage_schema_editor_write_u64(SageSchemaEditor* editor, uint32_t struct_index,
+                                        uint32_t instance_index, const char* field_name,
+                                        uint64_t value);
+SageResult sage_schema_editor_write_i64(SageSchemaEditor* editor, uint32_t struct_index,
+                                        uint32_t instance_index, const char* field_name,
+                                        int64_t value);
+SageResult sage_schema_editor_write_f64(SageSchemaEditor* editor, uint32_t struct_index,
+                                        uint32_t instance_index, const char* field_name,
+                                        double value);
+SageResult sage_schema_editor_write_enum_u32(SageSchemaEditor* editor, uint32_t struct_index,
+                                             uint32_t instance_index, const char* field_name,
+                                             uint32_t value);
+SageResult sage_schema_editor_write_flags_u32(SageSchemaEditor* editor, uint32_t struct_index,
+                                              uint32_t instance_index, const char* field_name,
+                                              uint32_t value);
+/* VEC2/VEC3/VEC4/QUAT/COLOR_RGB/COLOR_RGBA: component_count must match type. */
+SageResult sage_schema_editor_write_f32n(SageSchemaEditor* editor, uint32_t struct_index,
+                                         uint32_t instance_index, const char* field_name,
+                                         const float* values, uint32_t component_count);
+/* GUID and ASSET_REF fields. */
+SageResult sage_schema_editor_write_guid(SageSchemaEditor* editor, uint32_t struct_index,
+                                         uint32_t instance_index, const char* field_name,
+                                         SageGuid guid);
+/* STR fields: appends the new string to STRS and rebinds the field offset. */
+SageResult sage_schema_editor_write_str(SageSchemaEditor* editor, uint32_t struct_index,
+                                        uint32_t instance_index, const char* field_name,
+                                        const char* value);
+
+/*
+ * Re-emits the edited blob (SCHM/DATA/STRS/META/... + recomputed CHKS) and
+ * returns borrowed bytes valid until the next finish() or close().
+ */
+SageResult sage_schema_editor_finish(SageSchemaEditor* editor,
+                                     const uint8_t** out_bytes, size_t* out_size);
+
+/* =========================================================================
+ * S4 built-in engine reflection descriptors (one source of truth for
+ * property panels, validation and documentation). Each built-in serializes
+ * to a complete SAGEBIN1 schema blob: SCHM + empty DATA (instance_count 0)
+ * + STRS + META + CHKS.
+ * =========================================================================*/
+uint32_t sage_schema_builtin_count(void);
+SageResult sage_schema_builtin_name(uint32_t index, const char** out_name);
+SageResult sage_schema_builtin_serialize(const char* type_name,
+                                         const SageAllocator* allocator,
+                                         uint8_t** out_bytes, size_t* out_size);
 
 /* =========================================================================
  * Asset Manager (Generational Handles, Refcounting, Async, Hot Reload,
@@ -618,8 +845,8 @@ typedef struct SageAssetPackEntryInfo {
     char path[SAGE_ASSET_PATH_CAPACITY]; /* Unhashed path from cold trailer (or "" if stripped) */
     uint64_t path_hash;                  /* XXH64 (v2) or FNV1a-64 (v1) */
     uint64_t content_xxh64;              /* Content XXH64 (v2) or CRC32 (v1) */
-    uint64_t asset_guid_lo;              /* Deterministic 128-bit persistent asset GUID */
-    uint64_t asset_guid_hi;
+    uint64_t asset_guid_lo;              /* Persistent asset GUID: SAGEPAK2 cold trailer, */
+    uint64_t asset_guid_hi;              /* deterministic vpath-derived fallback otherwise */
     SageAssetType asset_type;
     uint32_t flags;                      /* SAGE_PACK2_ENTRY_* */
     uint32_t virt_size;
@@ -643,11 +870,49 @@ SageResult sage_asset_entry_info(const SageAssetManager* manager,
                                  const char* path,
                                  SageAssetPackEntryInfo* out_info);
 
+/*
+ * Resolves a persistent asset GUID back to its current unhashed vpath (S3:
+ * scene/material links survive asset moves and renames). Returns
+ * SAGE_ERR_NOT_FOUND when no mounted entry carries the GUID or its cold
+ * trailer path was stripped.
+ */
+SageResult sage_asset_find_path_by_guid(const SageAssetManager* manager,
+                                        SageGuid guid,
+                                        char out_path[SAGE_ASSET_PATH_CAPACITY]);
+
+/* Self-checking SAGEVDB1 streams are stored in a single uncompressed physical
+ * pack extent; the frames within it remain independently LZ4 compressed.
+ * Resolving this extent reads no payload and allocates no storage. The VFS is
+ * borrowed; keep it and the pack file alive for the entire playback lifetime. */
+typedef struct SageAssetVolumeLocation {
+    const SageVfs* vfs;
+    char path[128];
+    uint64_t offset, size;
+} SageAssetVolumeLocation;
+SageResult sage_asset_volume_location(const SageAssetManager* manager,
+                                      const char* path, SageAssetVolumeLocation* out);
+
 void sage_asset_set_texture_mip_bias(SageAssetManager* manager, uint32_t mip_bias);
 uint32_t sage_asset_get_texture_mip_bias(const SageAssetManager* manager);
 
 void sage_asset_set_hot_reload_vfs(SageAssetManager* manager, const SageVfs* hot_vfs);
 uint32_t sage_asset_check_hot_reload(SageAssetManager* manager);
+
+/*
+ * S5 authoring hot-reload observer: invoked whenever an asset's
+ * reload_generation increments (via sage_asset_check_hot_reload or
+ * sage_asset_reload). Hosts pair it with sage_script_hot_reload(),
+ * sage_asset_load_materials_into_lib() (ID-preserving upserts),
+ * sage_r3d_texture_update_rgba8(), sage_sky_load_schema() and
+ * sage_radio_reload_schema() to refresh live consumers in place.
+ */
+typedef void (*SageAssetReloadFn)(SageAssetManager* manager,
+                                  SageAssetHandle handle,
+                                  SageAssetType type,
+                                  void* user_data);
+void sage_asset_set_reload_callback(SageAssetManager* manager,
+                                    SageAssetReloadFn fn,
+                                    void* user_data);
 /* Forces an immediate reload of one live asset handle from mounted packs / hot VFS. */
 SageResult sage_asset_reload(SageAssetManager* manager, SageAssetHandle handle);
 

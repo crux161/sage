@@ -492,6 +492,26 @@ void sage_char_update(SageCharacterController* cc,
                       float dt_seconds);
 const SageCharacterState* sage_char_state(const SageCharacterController* cc);
 
+/* =========================================================================
+ * S5 deterministic tick snapshots (play-in-editor rollback / replay).
+ * Runtime-only opaque blobs (same build & backend); NOT a disk format.
+ * Restore requires the identical live body set (same entities, same creation
+ * order); pair with sage_ecs_world_restore() for full simulation rollback.
+ * =========================================================================*/
+struct SageAllocator;
+
+/*
+ * Captures dynamic body transforms, linear/angular velocities, sleep states,
+ * friction/restitution and constraint state (Jolt: full PhysicsSystem state
+ * incl. contact cache; Bullet3: per-body state + constraint enable flags).
+ * Caller frees *out_bytes with sage_free(allocator, ...).
+ */
+SageResult sage_phys_snapshot(const SagePhysicsWorld* physics,
+                              const struct SageAllocator* allocator,
+                              uint8_t** out_bytes, size_t* out_size);
+SageResult sage_phys_restore(SagePhysicsWorld* physics,
+                             const uint8_t* bytes, size_t size);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

@@ -12,6 +12,7 @@
  */
 #include "sage/sage_asset.h"
 
+#include <math.h>
 #include <string.h>
 
 #define XXH_INLINE_ALL
@@ -42,6 +43,7 @@ const char* sage_asset_type_name(SageAssetType type) {
         case SAGE_ASSET_COLLIDER:   return "collider";
         case SAGE_ASSET_MATERIAL:   return "material";
         case SAGE_ASSET_IBL:        return "ibl";
+        case SAGE_ASSET_VOLUME:     return "volume";
         default:                    return "blob";
     }
 }
@@ -200,6 +202,10 @@ struct SageAssetManager {
     uint32_t max_assets;
 
     AsyncJob async_jobs[SAGE_MAX_PENDING_ASYNC];
+
+    /* S5 authoring hot-reload observer (fires when reload_gen increments). */
+    SageAssetReloadFn reload_cb;
+    void* reload_cb_user;
 };
 
 static uint64_t asset_make_handle(uint32_t idx, uint32_t gen) {
@@ -466,6 +472,20 @@ static SageResult find_entry_in_packs(const SageAssetManager* mgr,
         }
     }
     return SAGE_ERR_NOT_FOUND;
+}
+
+SageResult sage_asset_volume_location(const SageAssetManager* mgr,const char* path,SageAssetVolumeLocation* out) {
+    if(!mgr||!path||!out)return SAGE_ERR_ARGUMENT;
+    const char* normalized=normalize_asset_path(path);
+    if(!normalized||!normalized[0])return SAGE_ERR_ARGUMENT;
+    const MountedPack* mp=NULL;int index=-1;
+    SageResult r=find_entry_in_packs(mgr,normalized,sage_fnv1a64(normalized),sage_xxh64_str(normalized),&mp,&index);
+    if(r!=SAGE_OK)return r;if(mp->version!=2)return SAGE_ERR_ARGUMENT;
+    const SagePack2Entry* e=mp->v2_entries+index;
+    if(e->asset_type!=SAGE_ASSET_VOLUME||e->phys_chunk_count!=1||e->first_phys_chunk>=mp->v2_header.chunk_count)return SAGE_ERR_ARGUMENT;
+    const SagePack2Chunk* ch=mp->v2_chunks+e->first_phys_chunk;
+    if(ch->codec!=SAGE_PACK_COMP_NONE||ch->compressed_size!=ch->uncompressed_size||ch->uncompressed_size!=e->phys_size||ch->file_offset>mp->v2_header.total_size||ch->compressed_size>mp->v2_header.total_size-ch->file_offset||mp->slice_offset>UINT64_MAX-ch->file_offset||(mp->slice_size&&(ch->file_offset>mp->slice_size||ch->compressed_size>mp->slice_size-ch->file_offset)))return SAGE_ERR_ARGUMENT;
+    memset(out,0,sizeof(*out));out->vfs=mp->vfs;memcpy(out->path,mp->pack_path,sizeof(out->path));out->offset=mp->slice_offset+ch->file_offset;out->size=ch->uncompressed_size;return SAGE_OK;
 }
 
 static SageResult read_from_vfs_or_packs(SageAssetManager* mgr,
@@ -903,22 +923,58 @@ static uint8_t* read_pack_v2_trailer(const SageAssetManager* mgr, const MountedP
     return buf;
 }
 
+/* S3 cold trailer v2 magic ("TRG2"). Legacy trailers start with str_offs[0],
+ * which is always 0, so the layouts are unambiguous. */
+#define SAGE_PACK2_TRAILER_MAGIC 0x32475254u
+
+static int trailer_is_v2(const uint8_t* trailer, size_t trailer_sz) {
+    uint32_t magic = 0u;
+    if (!trailer || trailer_sz < 8u) return 0;
+    memcpy(&magic, trailer, sizeof(magic));
+    return magic == SAGE_PACK2_TRAILER_MAGIC;
+}
+
+static void trailer_layout(const uint8_t* trailer,
+                           size_t trailer_sz,
+                           uint32_t entry_count,
+                           size_t* out_offs_base,
+                           size_t* out_pool_base,
+                           size_t* out_pool_sz) {
+    if (trailer_is_v2(trailer, trailer_sz)) {
+        size_t guid_off_base = 8u + (size_t)entry_count * sizeof(uint32_t);
+        uint32_t guid_off = 0u;
+        *out_offs_base = 8u;
+        *out_pool_base = guid_off_base + sizeof(uint32_t);
+        *out_pool_sz = 0u;
+        if (trailer_sz >= guid_off_base + sizeof(uint32_t)) {
+            memcpy(&guid_off, trailer + guid_off_base, sizeof(guid_off));
+            if ((size_t)guid_off >= *out_pool_base && (size_t)guid_off <= trailer_sz)
+                *out_pool_sz = (size_t)guid_off - *out_pool_base;
+        }
+    } else {
+        *out_offs_base = 0u;
+        *out_pool_base = (size_t)entry_count * sizeof(uint32_t);
+        *out_pool_sz = trailer_sz > *out_pool_base ? trailer_sz - *out_pool_base : 0u;
+    }
+}
+
 static void extract_v2_trailer_path(const uint8_t* trailer,
                                     size_t trailer_sz,
                                     uint32_t entry_count,
                                     uint32_t entry_idx,
                                     char out_path[SAGE_ASSET_PATH_CAPACITY]) {
-    size_t offs_bytes = (size_t)entry_count * sizeof(uint32_t);
+    size_t offs_base = 0u, pool_base = 0u, pool_sz = 0u;
     uint32_t rel_off = 0u;
-    size_t pool_sz;
     const char* pool;
     size_t len = 0u;
 
     out_path[0] = '\0';
-    if (!trailer || trailer_sz <= offs_bytes || entry_idx >= entry_count) return;
-    memcpy(&rel_off, trailer + (size_t)entry_idx * sizeof(uint32_t), sizeof(uint32_t));
-    pool = (const char*)(trailer + offs_bytes);
-    pool_sz = trailer_sz - offs_bytes;
+    if (!trailer || entry_idx >= entry_count) return;
+    trailer_layout(trailer, trailer_sz, entry_count, &offs_base, &pool_base, &pool_sz);
+    if (trailer_sz < offs_base + (size_t)entry_count * sizeof(uint32_t)) return;
+    memcpy(&rel_off, trailer + offs_base + (size_t)entry_idx * sizeof(uint32_t),
+           sizeof(uint32_t));
+    pool = (const char*)(trailer + pool_base);
     if ((size_t)rel_off >= pool_sz) return;
     while ((size_t)rel_off + len < pool_sz &&
            len + 1u < SAGE_ASSET_PATH_CAPACITY &&
@@ -927,6 +983,25 @@ static void extract_v2_trailer_path(const uint8_t* trailer,
         len++;
     }
     out_path[len] = '\0';
+}
+
+/* Returns 1 when the trailer carries a stored persistent GUID for the entry. */
+static int extract_v2_trailer_guid(const uint8_t* trailer,
+                                   size_t trailer_sz,
+                                   uint32_t entry_count,
+                                   uint32_t entry_idx,
+                                   uint64_t* out_lo,
+                                   uint64_t* out_hi) {
+    size_t guid_off_base = 8u + (size_t)entry_count * sizeof(uint32_t);
+    uint32_t guid_off = 0u;
+
+    if (!trailer_is_v2(trailer, trailer_sz) || entry_idx >= entry_count) return 0;
+    if (trailer_sz < guid_off_base + sizeof(uint32_t)) return 0;
+    memcpy(&guid_off, trailer + guid_off_base, sizeof(guid_off));
+    if ((size_t)guid_off + (size_t)entry_count * 16u > trailer_sz) return 0;
+    memcpy(out_lo, trailer + (size_t)guid_off + (size_t)entry_idx * 16u, sizeof(uint64_t));
+    memcpy(out_hi, trailer + (size_t)guid_off + (size_t)entry_idx * 16u + 8u, sizeof(uint64_t));
+    return 1;
 }
 
 uint32_t sage_asset_enumerate_entries(const SageAssetManager* mgr,
@@ -961,7 +1036,9 @@ uint32_t sage_asset_enumerate_entries(const SageAssetManager* mgr,
                 extract_v2_trailer_path(trailer, trailer_sz, mp->v2_header.entry_count, i, info.path);
                 info.path_hash = mp->v2_hashes[i];
                 info.content_xxh64 = e->content_xxh64;
-                fill_entry_guid(info.path, info.path_hash, &info.asset_guid_lo, &info.asset_guid_hi);
+                if (!extract_v2_trailer_guid(trailer, trailer_sz, mp->v2_header.entry_count, i,
+                                             &info.asset_guid_lo, &info.asset_guid_hi))
+                    fill_entry_guid(info.path, info.path_hash, &info.asset_guid_lo, &info.asset_guid_hi);
                 info.asset_type = (SageAssetType)e->asset_type;
                 info.flags = e->flags;
                 info.virt_size = e->virt_size;
@@ -1025,10 +1102,16 @@ SageResult sage_asset_entry_info(const SageAssetManager* mgr,
     out_info->pack_index = p_idx;
     if (mp->version == 2) {
         const SagePack2Entry* e = &mp->v2_entries[idx];
+        size_t trailer_sz = 0u;
+        uint8_t* trailer = read_pack_v2_trailer(mgr, mp, &trailer_sz);
         out_info->path_hash = mp->v2_hashes[idx];
         out_info->content_xxh64 = e->content_xxh64;
-        fill_entry_guid(out_info->path, out_info->path_hash,
-                        &out_info->asset_guid_lo, &out_info->asset_guid_hi);
+        if (!extract_v2_trailer_guid(trailer, trailer_sz, mp->v2_header.entry_count,
+                                     (uint32_t)idx,
+                                     &out_info->asset_guid_lo, &out_info->asset_guid_hi))
+            fill_entry_guid(out_info->path, out_info->path_hash,
+                            &out_info->asset_guid_lo, &out_info->asset_guid_hi);
+        sage_free(&mgr->allocator, trailer);
         out_info->asset_type = (SageAssetType)e->asset_type;
         out_info->flags = e->flags;
         out_info->virt_size = e->virt_size;
@@ -1045,6 +1128,55 @@ SageResult sage_asset_entry_info(const SageAssetManager* mgr,
     return SAGE_OK;
 }
 
+SageResult sage_asset_find_path_by_guid(const SageAssetManager* mgr,
+                                        SageGuid guid,
+                                        char out_path[SAGE_ASSET_PATH_CAPACITY]) {
+    uint32_t p;
+
+    if (!mgr || !out_path || sage_guid_is_null(guid)) return SAGE_ERR_ARGUMENT;
+    out_path[0] = '\0';
+    for (p = 0u; p < mgr->pack_count; ++p) {
+        const MountedPack* mp = &mgr->packs[p];
+        uint32_t i;
+        if (mp->version == 2) {
+            size_t trailer_sz = 0u;
+            uint8_t* trailer = read_pack_v2_trailer(mgr, mp, &trailer_sz);
+            for (i = 0u; i < mp->v2_header.entry_count; ++i) {
+                uint64_t lo = 0u, hi = 0u;
+                if (!extract_v2_trailer_guid(trailer, trailer_sz, mp->v2_header.entry_count,
+                                             i, &lo, &hi)) {
+                    char path[SAGE_ASSET_PATH_CAPACITY];
+                    extract_v2_trailer_path(trailer, trailer_sz, mp->v2_header.entry_count,
+                                            i, path);
+                    fill_entry_guid(path, mp->v2_hashes[i], &lo, &hi);
+                }
+                if (lo == guid.lo && hi == guid.hi) {
+                    extract_v2_trailer_path(trailer, trailer_sz, mp->v2_header.entry_count,
+                                            i, out_path);
+                    sage_free(&mgr->allocator, trailer);
+                    return out_path[0] ? SAGE_OK : SAGE_ERR_NOT_FOUND;
+                }
+            }
+            sage_free(&mgr->allocator, trailer);
+        } else {
+            for (i = 0u; i < mp->v1_entry_count; ++i) {
+                const SagePackTocEntry* e = &mp->v1_toc[i];
+                uint64_t lo = 0u, hi = 0u;
+                fill_entry_guid(e->path, e->path_hash, &lo, &hi);
+                if (lo == guid.lo && hi == guid.hi) {
+                    size_t nlen = strlen(e->path);
+                    if (nlen >= SAGE_ASSET_PATH_CAPACITY)
+                        nlen = SAGE_ASSET_PATH_CAPACITY - 1u;
+                    memcpy(out_path, e->path, nlen);
+                    out_path[nlen] = '\0';
+                    return SAGE_OK;
+                }
+            }
+        }
+    }
+    return SAGE_ERR_NOT_FOUND;
+}
+
 void sage_asset_set_texture_mip_bias(SageAssetManager* mgr, uint32_t mip_bias) {
     if (!mgr) return;
     mgr->texture_mip_bias = mip_bias > 3u ? 3u : mip_bias;
@@ -1056,6 +1188,14 @@ uint32_t sage_asset_get_texture_mip_bias(const SageAssetManager* mgr) {
 
 void sage_asset_set_hot_reload_vfs(SageAssetManager* mgr, const SageVfs* hot_vfs) {
     if (mgr) mgr->hot_vfs = hot_vfs;
+}
+
+void sage_asset_set_reload_callback(SageAssetManager* mgr,
+                                    SageAssetReloadFn fn,
+                                    void* user_data) {
+    if (!mgr) return;
+    mgr->reload_cb = fn;
+    mgr->reload_cb_user = user_data;
 }
 
 uint32_t sage_asset_check_hot_reload(SageAssetManager* mgr) {
@@ -1081,6 +1221,8 @@ uint32_t sage_asset_check_hot_reload(SageAssetManager* mgr) {
             s->from_hot_vfs = 1;
             s->reload_gen++;
             reloaded++;
+            if (mgr->reload_cb)
+                mgr->reload_cb(mgr, asset_make_handle(i, s->gen), s->type, mgr->reload_cb_user);
         } else {
             sage_free(&mgr->allocator, raw);
         }
@@ -1115,6 +1257,8 @@ SageResult sage_asset_reload(SageAssetManager* mgr, SageAssetHandle handle) {
     s->from_hot_vfs = from_hot;
     s->state = SAGE_ASSET_STATE_READY;
     s->reload_gen++;
+    if (mgr->reload_cb)
+        mgr->reload_cb(mgr, handle, s->type, mgr->reload_cb_user);
     return SAGE_OK;
 }
 
@@ -1912,29 +2056,52 @@ SageResult sage_audio_bank_decode_f32(const SageAudioBankView* bank,
     return SAGE_ERR_ARGUMENT;
 }
 
-SageResult sage_asset_get_schema(const SageAssetManager* mgr,
-                                 SageAssetHandle h,
-                                 SageSchemaView* out_view) {
-    AssetSlot* s = lookup_slot(mgr, h);
+uint32_t sage_schema_field_size(SageSchemaFieldType type) {
+    switch (type) {
+        case SAGE_SCHEMA_FIELD_U32:
+        case SAGE_SCHEMA_FIELD_I32:
+        case SAGE_SCHEMA_FIELD_F32:
+        case SAGE_SCHEMA_FIELD_STR:
+        case SAGE_SCHEMA_FIELD_BOOL:
+        case SAGE_SCHEMA_FIELD_ENUM_U32:
+        case SAGE_SCHEMA_FIELD_FLAGS_U32:
+            return 4u;
+        case SAGE_SCHEMA_FIELD_U64:
+        case SAGE_SCHEMA_FIELD_I64:
+        case SAGE_SCHEMA_FIELD_F64:
+        case SAGE_SCHEMA_FIELD_VEC2:
+            return 8u;
+        case SAGE_SCHEMA_FIELD_VEC3:
+        case SAGE_SCHEMA_FIELD_COLOR_RGB:
+            return 12u;
+        case SAGE_SCHEMA_FIELD_VEC4:
+        case SAGE_SCHEMA_FIELD_QUAT:
+        case SAGE_SCHEMA_FIELD_COLOR_RGBA:
+        case SAGE_SCHEMA_FIELD_GUID:
+        case SAGE_SCHEMA_FIELD_ASSET_REF:
+            return 16u;
+        default:
+            return 0u;
+    }
+}
+
+SageResult sage_schema_parse(const uint8_t* bytes, size_t size, SageSchemaView* out_view) {
     size_t off = 8u;
     int saw_schm = 0;
     int saw_data = 0;
+    uint32_t meta_sc = 0u, meta_fc = 0u;
 
-    if (!s || s->state != SAGE_ASSET_STATE_READY || s->type != SAGE_ASSET_SCHEMA || !out_view) {
-        return SAGE_ERR_ARGUMENT;
-    }
-    if (s->data_size < 16u || memcmp(s->data, SAGE_BIN1_MAGIC, 8u) != 0) {
-        return SAGE_ERR_ARGUMENT;
-    }
+    if (!bytes || !out_view) return SAGE_ERR_ARGUMENT;
+    if (size < 16u || memcmp(bytes, SAGE_BIN1_MAGIC, 8u) != 0) return SAGE_ERR_ARGUMENT;
 
     memset(out_view, 0, sizeof(*out_view));
-    while (off + sizeof(SageSchemaIffChunk) <= s->data_size) {
+    while (off + sizeof(SageSchemaIffChunk) <= size) {
         SageSchemaIffChunk ch;
         const uint8_t* body;
-        memcpy(&ch, s->data + off, sizeof(ch));
+        memcpy(&ch, bytes + off, sizeof(ch));
         off += sizeof(ch);
-        if (off + (size_t)ch.byte_size > s->data_size) return SAGE_ERR_ARGUMENT;
-        body = s->data + off;
+        if (off + (size_t)ch.byte_size > size) return SAGE_ERR_ARGUMENT;
+        body = bytes + off;
 
         if (memcmp(ch.tag, "SCHM", 4u) == 0) {
             uint32_t scount, fcount;
@@ -1958,18 +2125,56 @@ SageResult sage_asset_get_schema(const SageAssetManager* mgr,
         } else if (memcmp(ch.tag, "STRS", 4u) == 0) {
             out_view->string_table = (const char*)body;
             out_view->string_table_size = ch.byte_size;
+        } else if (memcmp(ch.tag, "META", 4u) == 0) {
+            uint32_t version, msc, mfc, mec;
+            size_t need;
+            if (ch.byte_size < 16u) return SAGE_ERR_ARGUMENT;
+            memcpy(&version, body, 4u);
+            memcpy(&msc, body + 4u, 4u);
+            memcpy(&mfc, body + 8u, 4u);
+            memcpy(&mec, body + 12u, 4u);
+            if (version != SAGE_SCHEMA_META_VERSION) return SAGE_ERR_ARGUMENT;
+            need = 16u + (size_t)msc * sizeof(SageSchemaStructMeta) +
+                   (size_t)mfc * sizeof(SageSchemaFieldMeta) +
+                   (size_t)mec * sizeof(SageSchemaEnumChoice);
+            if (need > ch.byte_size) return SAGE_ERR_ARGUMENT;
+            out_view->struct_meta = (const SageSchemaStructMeta*)(body + 16u);
+            out_view->field_meta = (const SageSchemaFieldMeta*)(body + 16u +
+                                   (size_t)msc * sizeof(SageSchemaStructMeta));
+            out_view->enum_choices = (const SageSchemaEnumChoice*)(body + 16u +
+                                     (size_t)msc * sizeof(SageSchemaStructMeta) +
+                                     (size_t)mfc * sizeof(SageSchemaFieldMeta));
+            out_view->enum_choice_count = mec;
+            meta_sc = msc;
+            meta_fc = mfc;
         } else if (memcmp(ch.tag, "CHKS", 4u) == 0) {
             uint64_t expected_hash = 0u;
             uint64_t computed;
             if (ch.byte_size != sizeof(uint64_t)) return SAGE_ERR_ARGUMENT;
             memcpy(&expected_hash, body, sizeof(uint64_t));
-            computed = sage_xxh64(s->data, off - sizeof(SageSchemaIffChunk), 0u);
+            computed = sage_xxh64(bytes, off - sizeof(SageSchemaIffChunk), 0u);
             if (computed != expected_hash) return SAGE_ERR_ARGUMENT;
         }
         off += ch.byte_size;
     }
 
-    return (saw_schm && saw_data) ? SAGE_OK : SAGE_ERR_ARGUMENT;
+    if (!saw_schm || !saw_data) return SAGE_ERR_ARGUMENT;
+    /* META must parallel SCHM 1:1 (same struct/field order). */
+    if (out_view->struct_meta &&
+        (meta_sc != out_view->struct_count || meta_fc != out_view->field_count))
+        return SAGE_ERR_ARGUMENT;
+    return SAGE_OK;
+}
+
+SageResult sage_asset_get_schema(const SageAssetManager* mgr,
+                                 SageAssetHandle h,
+                                 SageSchemaView* out_view) {
+    AssetSlot* s = lookup_slot(mgr, h);
+
+    if (!s || s->state != SAGE_ASSET_STATE_READY || s->type != SAGE_ASSET_SCHEMA || !out_view) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    return sage_schema_parse(s->data, s->data_size, out_view);
 }
 
 SageResult sage_schema_find_struct(const SageSchemaView* schema,
@@ -1996,7 +2201,9 @@ static const uint8_t* schema_field_ptr(const SageSchemaView* schema,
     const SageSchemaStructDesc* sd;
     uint64_t fhash;
     uint32_t i;
-    if (!schema || struct_index >= schema->struct_count || !field_name) return NULL;
+    uint32_t size = sage_schema_field_size(expected_type);
+    if (!schema || struct_index >= schema->struct_count || !field_name || size == 0u)
+        return NULL;
     sd = &schema->structs[struct_index];
     if (instance_index >= sd->instance_count) return NULL;
     fhash = sage_xxh64_str(field_name);
@@ -2008,11 +2215,45 @@ static const uint8_t* schema_field_ptr(const SageSchemaView* schema,
             size_t pos = (size_t)sd->data_offset +
                          (size_t)instance_index * (size_t)sd->stride +
                          (size_t)schema->fields[fi].offset;
-            if (pos + 4u > schema->data_size) return NULL;
+            if (pos + size > schema->data_size) return NULL;
             return schema->data_bytes + pos;
         }
     }
     return NULL;
+}
+
+SageResult sage_schema_field_ptr(const SageSchemaView* schema,
+                                 uint32_t struct_index,
+                                 uint32_t instance_index,
+                                 const char* field_name,
+                                 const uint8_t** out_ptr,
+                                 uint32_t* out_size) {
+    const SageSchemaStructDesc* sd;
+    uint64_t fhash;
+    uint32_t i;
+    if (!schema || !out_ptr || !out_size || !field_name ||
+        struct_index >= schema->struct_count)
+        return SAGE_ERR_ARGUMENT;
+    sd = &schema->structs[struct_index];
+    if (instance_index >= sd->instance_count) return SAGE_ERR_NOT_FOUND;
+    fhash = sage_xxh64_str(field_name);
+    for (i = 0u; i < sd->field_count; ++i) {
+        uint32_t fi = sd->first_field + i;
+        uint32_t size;
+        size_t pos;
+        if (fi >= schema->field_count) return SAGE_ERR_ARGUMENT;
+        if (schema->fields[fi].name_hash != fhash) continue;
+        size = sage_schema_field_size((SageSchemaFieldType)schema->fields[fi].field_type);
+        if (size == 0u) return SAGE_ERR_ARGUMENT;
+        pos = (size_t)sd->data_offset +
+              (size_t)instance_index * (size_t)sd->stride +
+              (size_t)schema->fields[fi].offset;
+        if (pos + size > schema->data_size) return SAGE_ERR_ARGUMENT;
+        *out_ptr = schema->data_bytes + pos;
+        *out_size = size;
+        return SAGE_OK;
+    }
+    return SAGE_ERR_NOT_FOUND;
 }
 
 SageResult sage_schema_read_f32(const SageSchemaView* schema,
@@ -2051,6 +2292,300 @@ SageResult sage_schema_read_str(const SageSchemaView* schema,
     memcpy(&off, p, sizeof(uint32_t));
     if (off >= schema->string_table_size) return SAGE_ERR_ARGUMENT;
     *out_str = schema->string_table + off;
+    return SAGE_OK;
+}
+
+SageResult sage_schema_read_bool(const SageSchemaView* schema, uint32_t struct_index,
+                                 uint32_t instance_index, const char* field_name,
+                                 int32_t* out_value) {
+    const uint8_t* p = schema_field_ptr(schema, struct_index, instance_index,
+                                        field_name, SAGE_SCHEMA_FIELD_BOOL);
+    uint32_t raw = 0u;
+    if (!p || !out_value) return SAGE_ERR_NOT_FOUND;
+    memcpy(&raw, p, sizeof(raw));
+    *out_value = raw ? 1 : 0;
+    return SAGE_OK;
+}
+
+SageResult sage_schema_read_u64(const SageSchemaView* schema, uint32_t struct_index,
+                                uint32_t instance_index, const char* field_name,
+                                uint64_t* out_value) {
+    const uint8_t* p = schema_field_ptr(schema, struct_index, instance_index,
+                                        field_name, SAGE_SCHEMA_FIELD_U64);
+    if (!p || !out_value) return SAGE_ERR_NOT_FOUND;
+    memcpy(out_value, p, sizeof(uint64_t));
+    return SAGE_OK;
+}
+
+SageResult sage_schema_read_i64(const SageSchemaView* schema, uint32_t struct_index,
+                                uint32_t instance_index, const char* field_name,
+                                int64_t* out_value) {
+    const uint8_t* p = schema_field_ptr(schema, struct_index, instance_index,
+                                        field_name, SAGE_SCHEMA_FIELD_I64);
+    if (!p || !out_value) return SAGE_ERR_NOT_FOUND;
+    memcpy(out_value, p, sizeof(int64_t));
+    return SAGE_OK;
+}
+
+SageResult sage_schema_read_f64(const SageSchemaView* schema, uint32_t struct_index,
+                                uint32_t instance_index, const char* field_name,
+                                double* out_value) {
+    const uint8_t* p = schema_field_ptr(schema, struct_index, instance_index,
+                                        field_name, SAGE_SCHEMA_FIELD_F64);
+    if (!p || !out_value) return SAGE_ERR_NOT_FOUND;
+    memcpy(out_value, p, sizeof(double));
+    return SAGE_OK;
+}
+
+SageResult sage_schema_read_f32n(const SageSchemaView* schema, uint32_t struct_index,
+                                 uint32_t instance_index, const char* field_name,
+                                 float* out_values, uint32_t max_components) {
+    const SageSchemaStructDesc* sd;
+    uint64_t fhash;
+    uint32_t i;
+    if (!schema || !out_values || struct_index >= schema->struct_count)
+        return SAGE_ERR_ARGUMENT;
+    sd = &schema->structs[struct_index];
+    if (instance_index >= sd->instance_count) return SAGE_ERR_NOT_FOUND;
+    fhash = sage_xxh64_str(field_name);
+    for (i = 0u; i < sd->field_count; ++i) {
+        uint32_t fi = sd->first_field + i;
+        uint32_t comps;
+        size_t pos;
+        if (fi >= schema->field_count) return SAGE_ERR_ARGUMENT;
+        if (schema->fields[fi].name_hash != fhash) continue;
+        switch ((SageSchemaFieldType)schema->fields[fi].field_type) {
+            case SAGE_SCHEMA_FIELD_VEC2: comps = 2u; break;
+            case SAGE_SCHEMA_FIELD_VEC3:
+            case SAGE_SCHEMA_FIELD_COLOR_RGB: comps = 3u; break;
+            case SAGE_SCHEMA_FIELD_VEC4:
+            case SAGE_SCHEMA_FIELD_QUAT:
+            case SAGE_SCHEMA_FIELD_COLOR_RGBA: comps = 4u; break;
+            default: return SAGE_ERR_NOT_FOUND;
+        }
+        if (max_components < comps) return SAGE_ERR_ARGUMENT;
+        pos = (size_t)sd->data_offset +
+              (size_t)instance_index * (size_t)sd->stride +
+              (size_t)schema->fields[fi].offset;
+        if (pos + (size_t)comps * 4u > schema->data_size) return SAGE_ERR_ARGUMENT;
+        memcpy(out_values, schema->data_bytes + pos, (size_t)comps * 4u);
+        return SAGE_OK;
+    }
+    return SAGE_ERR_NOT_FOUND;
+}
+
+SageResult sage_schema_read_guid(const SageSchemaView* schema, uint32_t struct_index,
+                                 uint32_t instance_index, const char* field_name,
+                                 SageGuid* out_guid) {
+    const uint8_t* p = schema_field_ptr(schema, struct_index, instance_index,
+                                        field_name, SAGE_SCHEMA_FIELD_GUID);
+    if (!p) {
+        p = schema_field_ptr(schema, struct_index, instance_index,
+                             field_name, SAGE_SCHEMA_FIELD_ASSET_REF);
+    }
+    if (!p || !out_guid) return SAGE_ERR_NOT_FOUND;
+    memcpy(&out_guid->lo, p, sizeof(uint64_t));
+    memcpy(&out_guid->hi, p + 8u, sizeof(uint64_t));
+    return SAGE_OK;
+}
+
+/* =========================================================================
+ * S4 validation
+ * =========================================================================*/
+static int schema_value_in_bounds(double v, const SageSchemaFieldMeta* meta) {
+    if (!meta) return 1;
+    if (isfinite(meta->min_value) && v < meta->min_value) return 0;
+    if (isfinite(meta->max_value) && v > meta->max_value) return 0;
+    return 1;
+}
+
+SageResult sage_schema_validate_value(const SageSchemaFieldMeta* meta,
+                                      const SageSchemaEnumChoice* choices,
+                                      uint32_t choice_count,
+                                      SageSchemaFieldType type,
+                                      const void* value) {
+    uint32_t size = sage_schema_field_size(type);
+    uint32_t comps, c;
+    uint32_t u32v;
+    int64_t i64v;
+    uint64_t u64v;
+    double f64v;
+    float f32v[4];
+
+    if (!value || size == 0u) return SAGE_ERR_ARGUMENT;
+    switch (type) {
+        case SAGE_SCHEMA_FIELD_BOOL:
+            memcpy(&u32v, value, 4u);
+            return (u32v <= 1u) ? SAGE_OK : SAGE_ERR_ARGUMENT;
+        case SAGE_SCHEMA_FIELD_U32:
+            memcpy(&u32v, value, 4u);
+            return schema_value_in_bounds((double)u32v, meta) ? SAGE_OK : SAGE_ERR_ARGUMENT;
+        case SAGE_SCHEMA_FIELD_I32: {
+            int32_t i32v;
+            memcpy(&i32v, value, 4u);
+            return schema_value_in_bounds((double)i32v, meta) ? SAGE_OK : SAGE_ERR_ARGUMENT;
+        }
+        case SAGE_SCHEMA_FIELD_F32:
+            memcpy(&f32v[0], value, 4u);
+            if (!isfinite(f32v[0])) return SAGE_ERR_ARGUMENT;
+            return schema_value_in_bounds((double)f32v[0], meta) ? SAGE_OK : SAGE_ERR_ARGUMENT;
+        case SAGE_SCHEMA_FIELD_U64:
+            memcpy(&u64v, value, 8u);
+            return schema_value_in_bounds((double)u64v, meta) ? SAGE_OK : SAGE_ERR_ARGUMENT;
+        case SAGE_SCHEMA_FIELD_I64:
+            memcpy(&i64v, value, 8u);
+            return schema_value_in_bounds((double)i64v, meta) ? SAGE_OK : SAGE_ERR_ARGUMENT;
+        case SAGE_SCHEMA_FIELD_F64:
+            memcpy(&f64v, value, 8u);
+            if (!isfinite(f64v)) return SAGE_ERR_ARGUMENT;
+            return schema_value_in_bounds(f64v, meta) ? SAGE_OK : SAGE_ERR_ARGUMENT;
+        case SAGE_SCHEMA_FIELD_VEC2:
+        case SAGE_SCHEMA_FIELD_VEC3:
+        case SAGE_SCHEMA_FIELD_VEC4:
+        case SAGE_SCHEMA_FIELD_QUAT:
+        case SAGE_SCHEMA_FIELD_COLOR_RGB:
+        case SAGE_SCHEMA_FIELD_COLOR_RGBA:
+            comps = size / 4u;
+            memcpy(f32v, value, size);
+            for (c = 0u; c < comps; ++c) {
+                if (!isfinite(f32v[c])) return SAGE_ERR_ARGUMENT;
+                if (!schema_value_in_bounds((double)f32v[c], meta)) return SAGE_ERR_ARGUMENT;
+            }
+            return SAGE_OK;
+        case SAGE_SCHEMA_FIELD_ENUM_U32:
+            memcpy(&u32v, value, 4u);
+            if (meta && meta->enum_choice_count > 0u) {
+                uint32_t k;
+                if (!choices ||
+                    (size_t)meta->first_enum_choice + meta->enum_choice_count > choice_count)
+                    return SAGE_ERR_ARGUMENT;
+                for (k = 0u; k < meta->enum_choice_count; ++k) {
+                    if ((uint64_t)u32v == choices[meta->first_enum_choice + k].value)
+                        return SAGE_OK;
+                }
+                return SAGE_ERR_ARGUMENT;
+            }
+            return SAGE_OK;
+        case SAGE_SCHEMA_FIELD_FLAGS_U32:
+            memcpy(&u32v, value, 4u);
+            if (meta && meta->enum_choice_count > 0u) {
+                uint32_t k;
+                uint64_t allowed = 0u;
+                if (!choices ||
+                    (size_t)meta->first_enum_choice + meta->enum_choice_count > choice_count)
+                    return SAGE_ERR_ARGUMENT;
+                for (k = 0u; k < meta->enum_choice_count; ++k)
+                    allowed |= choices[meta->first_enum_choice + k].value;
+                return ((uint64_t)u32v & ~allowed) ? SAGE_ERR_ARGUMENT : SAGE_OK;
+            }
+            return SAGE_OK;
+        case SAGE_SCHEMA_FIELD_STR:
+        case SAGE_SCHEMA_FIELD_GUID:
+        case SAGE_SCHEMA_FIELD_ASSET_REF:
+            return SAGE_OK;
+        default:
+            return SAGE_ERR_ARGUMENT;
+    }
+}
+
+SageResult sage_schema_validate(const SageSchemaView* schema) {
+    uint32_t s, i, f;
+
+    if (!schema || !schema->structs || !schema->fields) return SAGE_ERR_ARGUMENT;
+    for (s = 0u; s < schema->struct_count; ++s) {
+        const SageSchemaStructDesc* sd = &schema->structs[s];
+        uint64_t sig;
+        if ((size_t)sd->first_field + sd->field_count > schema->field_count)
+            return SAGE_ERR_ARGUMENT;
+        sig = sage_xxh64(schema->fields + sd->first_field,
+                         (size_t)sd->field_count * sizeof(SageSchemaFieldDesc), 0u);
+        if (sig != sd->layout_sig) return SAGE_ERR_ARGUMENT;
+        if ((size_t)sd->data_offset + (size_t)sd->instance_count * sd->stride >
+            schema->data_size)
+            return SAGE_ERR_ARGUMENT;
+
+        for (f = 0u; f < sd->field_count; ++f) {
+            const SageSchemaFieldDesc* fd = &schema->fields[sd->first_field + f];
+            const SageSchemaFieldMeta* meta =
+                schema->field_meta ? &schema->field_meta[sd->first_field + f] : NULL;
+            uint32_t size = sage_schema_field_size((SageSchemaFieldType)fd->field_type);
+            if (size == 0u || (size_t)fd->offset + size > sd->stride)
+                return SAGE_ERR_ARGUMENT;
+            for (i = 0u; i < sd->instance_count; ++i) {
+                const uint8_t* p = schema->data_bytes + sd->data_offset +
+                                   (size_t)i * sd->stride + fd->offset;
+                SageResult r = sage_schema_validate_value(meta,
+                                   schema->enum_choices, schema->enum_choice_count,
+                                   (SageSchemaFieldType)fd->field_type, p);
+                if (r != SAGE_OK) return r;
+                if (fd->field_type == SAGE_SCHEMA_FIELD_STR) {
+                    uint32_t off;
+                    size_t len = 0u;
+                    memcpy(&off, p, 4u);
+                    if (!schema->string_table || (size_t)off >= schema->string_table_size)
+                        return SAGE_ERR_ARGUMENT;
+                    while ((size_t)off + len < schema->string_table_size &&
+                           schema->string_table[off + len] != '\0')
+                        len++;
+                    if ((size_t)off + len >= schema->string_table_size)
+                        return SAGE_ERR_ARGUMENT;
+                }
+            }
+        }
+    }
+    return SAGE_OK;
+}
+
+SageResult sage_schema_strip_meta(const uint8_t* bytes, size_t size,
+                                  const SageAllocator* allocator,
+                                  uint8_t** out_bytes, size_t* out_size) {
+    size_t off = 8u;
+    size_t meta_start = 0u, meta_end = 0u;
+    size_t chks_start = 0u;
+    uint8_t* out;
+    size_t out_size_local;
+    uint64_t hash;
+
+    if (!bytes || !out_bytes || !out_size) return SAGE_ERR_ARGUMENT;
+    *out_bytes = NULL;
+    *out_size = 0u;
+    if (size < 16u || memcmp(bytes, SAGE_BIN1_MAGIC, 8u) != 0) return SAGE_ERR_ARGUMENT;
+
+    while (off + sizeof(SageSchemaIffChunk) <= size) {
+        SageSchemaIffChunk ch;
+        size_t chunk_start = off;
+        memcpy(&ch, bytes + off, sizeof(ch));
+        off += sizeof(ch);
+        if (off + (size_t)ch.byte_size > size) return SAGE_ERR_ARGUMENT;
+        if (memcmp(ch.tag, "META", 4u) == 0) {
+            if (meta_start != 0u) return SAGE_ERR_ARGUMENT;
+            meta_start = chunk_start;
+            meta_end = off + ch.byte_size;
+        } else if (memcmp(ch.tag, "CHKS", 4u) == 0) {
+            chks_start = chunk_start;
+        }
+        off += ch.byte_size;
+    }
+    if (chks_start == 0u) return SAGE_ERR_ARGUMENT;
+    if (meta_start != 0u && meta_end > chks_start) return SAGE_ERR_ARGUMENT;
+
+    out_size_local = size - (meta_end - meta_start);
+    out = (uint8_t*)sage_alloc(allocator, out_size_local);
+    if (!out) return SAGE_ERR_NOMEM;
+    if (meta_start == 0u) {
+        memcpy(out, bytes, size);
+    } else {
+        memcpy(out, bytes, meta_start);
+        memcpy(out + meta_start, bytes + meta_end, size - meta_end);
+    }
+    /* Recompute CHKS over everything preceding the (final) CHKS chunk. */
+    {
+        size_t new_chks = chks_start - (meta_end - meta_start);
+        hash = sage_xxh64(out, new_chks, 0u);
+        memcpy(out + new_chks + sizeof(SageSchemaIffChunk), &hash, sizeof(hash));
+    }
+    *out_bytes = out;
+    *out_size = out_size_local;
     return SAGE_OK;
 }
 

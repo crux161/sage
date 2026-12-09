@@ -32,6 +32,7 @@ set(_manifest_path "${_prefix}/sage-sdk.json")
 set(_engine_dylib "@SAGE_SDK_ENGINE_DYLIB_REL@")
 set(_pack_dylib "@SAGE_SDK_PACK_DYLIB_REL@")
 set(_pack_cli "@SAGE_SDK_PACK_CLI_REL@")
+set(_author_dylib "@SAGE_SDK_AUTHOR_DYLIB_REL@")
 set(_has_metal_rt "@SAGE_SDK_HAS_METAL_RT@")
 set(_built_with_nimbus "@SAGE_SDK_BUILT_WITH_NIMBUS_BOOL@")
 
@@ -52,6 +53,7 @@ string(CONCAT _json
 "    \"engine_dylib\": \"${_engine_dylib}\",\n"
 "    \"pack_dylib\": \"${_pack_dylib}\",\n"
 "    \"pack_cli\": \"${_pack_cli}\",\n"
+"    \"author_dylib\": \"${_author_dylib}\",\n"
 "    \"cmake_config\": \"lib/cmake/SAGE/SAGEConfig.cmake\"\n"
 "  },\n"
 "  \"toolchain\": {\n"
@@ -72,7 +74,9 @@ string(CONCAT _json
 "    \"multi_viewport\": true,\n"
 "    \"authoring_budget\": true,\n"
 "    \"incremental_pack\": true,\n"
-"    \"has_vdb1\": false\n"
+"    \"has_vdb1\": true,\n"
+"    \"has_author\": true,\n"
+"    \"author_abi_version\": 1\n"
 "  },\n"
 "  \"formats\": {\n"
 "    \"SAGEPAK2\": 2,\n"
@@ -83,6 +87,7 @@ string(CONCAT _json
 "    \"SAGEMTL1\": 1,\n"
 "    \"SAGEIBL1\": 1,\n"
 "    \"SAGESDF1\": 1,\n"
+"    \"SAGEVDB1\": 1,\n"
 "    \"SAGEANM1\": 1,\n"
 "    \"SAGESCN1\": 1,\n"
 "    \"SAGEPHY1\": 1\n"

@@ -139,6 +139,39 @@ typedef enum SageSssTier {
     SAGE_SSS_TIER_DESKTOP_SEPARABLE = 2  /* Jimenez (2015) 2-pass separable Burley SSSS + additive crisp specular pass */
 } SageSssTier;
 
+/* =========================================================================
+ * M20 Volumetric / transparent-fluid composite hook.
+ *
+ * A registered callback runs once per frame after opaque, translucent,
+ * transmissive and SSS passes have resolved into the HDR target, and before
+ * tonemapping. It receives a sampled scene color + stored depth pair and a
+ * destination RGBA16F texture. Depth-aware liquid and volume raymarch passes
+ * live behind this seam so sage_render3d keeps zero fluid dependencies.
+ * =========================================================================*/
+typedef struct SageR3DVolumetricView {
+    SageMat4 view_proj;       /* Same convention/style as the PBR pass */
+    float camera_position[3];
+    float camera_forward[3];  /* Unit view direction */
+    float camera_right[3];    /* Unit right */
+    float camera_up[3];       /* Unit up */
+    float near_plane, far_plane, fov_y_radians, aspect;
+    float sun_direction[3];   /* Direction light travels (normalized) */
+    float sun_color[3];
+    float sun_intensity;
+    float sky_zenith[3];
+    float sky_horizon[3];
+    float exposure;
+    float time_seconds;
+    int32_t width, height;    /* Resolved HDR target dimensions */
+} SageR3DVolumetricView;
+
+typedef SageResult (*SageR3DVolumetricFn)(SageGpuDevice* gpu,
+                                          SageGpuTexture scene_color,
+                                          SageGpuTexture scene_depth,
+                                          SageGpuTexture out_color,
+                                          const SageR3DVolumetricView* view,
+                                          void* user_data);
+
 typedef struct SageRender3DConfig {
     int32_t width;
     int32_t height;
@@ -200,6 +233,11 @@ typedef struct SageRender3DShaders {
  * =========================================================================*/
 typedef struct SageRender3D SageRender3D;
 
+/* NULL disables the M20 volumetric pass and restores the direct HDR -> post path. */
+void sage_r3d_set_volumetric_pass(SageRender3D* r3d,
+                                  SageR3DVolumetricFn fn,
+                                  void* user_data);
+
 SageRender3DConfig sage_r3d_config_default(void);
 SageCamera3D sage_r3d_camera_default(void);
 SageMaterial3D sage_r3d_material_default(void);
@@ -243,6 +281,38 @@ SageResult sage_r3d_texture_create_rgba8(SageRender3D* r3d,
                                          const uint8_t* rgba8_pixels,
                                          SageTexture3D* out_tex);
 void sage_r3d_texture_destroy(SageRender3D* r3d, SageTexture3D tex);
+/* S5 hot-reload: re-upload pixels in place, preserving the texture handle and
+ * all material bindings referencing it. Dimension changes recreate the GPU
+ * resource inside the same slot. */
+SageResult sage_r3d_texture_update_rgba8(SageRender3D* r3d,
+                                         SageTexture3D tex,
+                                         uint32_t width,
+                                         uint32_t height,
+                                         const uint8_t* rgba8_pixels);
+
+/* =========================================================================
+ * S7 editor pick pass — opt-in triangle-ID + barycentric target for 3D
+ * projection painting. Forward+ has no G-buffer, so this is a CPU ray/triangle
+ * pick over meshes registered for picking. Available ONLY under
+ * SAGE_BUDGET_AUTHORING / UNLIMITED; registration returns SAGE_ERR_UNSUPPORTED
+ * in runtime profiles and the pass is never compiled into them.
+ * =========================================================================*/
+typedef struct SageR3dPickHit {
+    uint32_t mesh_id;
+    uint32_t triangle_id;
+    float barycentric[3];   /* weights for the hit triangle's 3 vertices */
+    float distance;
+    float point[3];
+} SageR3dPickHit;
+
+/* Registers position-only mesh data (vertex_count * 3 floats) for picking. */
+SageResult sage_r3d_pick_register_mesh(SageRender3D* r3d, uint32_t mesh_id,
+                                       const float* vertices, uint32_t vertex_count,
+                                       const uint32_t* indices, uint32_t index_count);
+void sage_r3d_pick_clear(SageRender3D* r3d);
+/* Nearest ray hit across registered pick meshes; returns 1 on hit. */
+int sage_r3d_pick_ray(const SageRender3D* r3d, const float origin[3], const float dir[3],
+                      float max_dist, SageR3dPickHit* out_hit);
 
 /* =========================================================================
  * Frame Submission (Frustum Culling, Instancing, Lights, Debug Draw)

@@ -24,6 +24,7 @@
 #include "sage_render3d.h"
 #include "sage_script.h"
 #include "sage_sky.h"
+#include "sage_volume.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,6 +34,23 @@ extern "C" {
 #define SAGE_SEQ_MAX_CUES         64u
 #define SAGE_SEQ_NAME_LEN         64u
 #define SAGE_CHECKPOINT_MAX_VARS  32u
+#define SAGE_SEQ_MAX_VOLUME_TRACKS 8u
+
+/* Players are borrowed and must outlive the sequencer binding. Give each track
+ * its own player so overlapping clips can seek independently. Track definitions
+ * are authored content; checkpoints store the timeline time, not cache residency. */
+typedef struct SageSeqVolumeTrack {
+    SageVolumePlayer* player;
+    float start_s, end_s, source_offset_s, playback_rate;
+    float fade_in_s, fade_out_s, gain;
+    int32_t loop;
+} SageSeqVolumeTrack;
+typedef struct SageSeqVolumeState {
+    SageVolumePlayer* player;
+    uint32_t track_index;
+    float weight;
+    double source_time_s;
+} SageSeqVolumeState;
 
 typedef enum SageSeqCueKind {
     SAGE_SEQ_CUE_ANIM   = 1,
@@ -66,6 +84,24 @@ SageSequencer* sage_seq_create(const SageAllocator* allocator);
 void sage_seq_destroy(SageSequencer* seq);
 
 void sage_seq_clear(SageSequencer* seq);
+SageResult sage_seq_add_volume_track(SageSequencer* seq, const SageSeqVolumeTrack* track);
+/* Evaluate active clips and seek their players at current timeline time.
+ * Explicit evaluation keeps blocking source reads out of update/seek callbacks.
+ * Crossfades use linear ramps; overlapping weights are not normalized.
+ * On error, out_count is zero and the caller must retain its previous composite.
+ * Individual players preserve their previous frame pair on failed reads. */
+SageResult sage_seq_eval_volumes(SageSequencer* seq, SageSeqVolumeState* out_states,
+                                uint32_t capacity, uint32_t* out_count);
+/* Snapshot the current timeline and queue nonblocking volume evaluation. Players
+ * and pool remain borrowed until poll completes or clear/destroy drains the job.
+ * Loads are serialized on the supplied pool. The caller must retain its last
+ * composite IMAGE while poll returns BUSY/error: individual players can publish
+ * before the whole set is ready. Do not externally seek/poll bound players while
+ * a request is outstanding. Timeline changes do not alter the captured request.
+ * A zero-worker pool may perform I/O inline. No per-request allocation occurs. */
+SageResult sage_seq_prepare_volumes_async(SageSequencer* seq, SageJobPool* pool);
+SageResult sage_seq_poll_volumes(SageSequencer* seq, SageSeqVolumeState* out_states,
+                                uint32_t capacity, uint32_t* out_count);
 void sage_seq_set_duration(SageSequencer* seq, float duration_s, int32_t loop);
 SageResult sage_seq_add_cam_key(SageSequencer* seq, const SageSeqCamKey* key);
 SageResult sage_seq_add_cue(SageSequencer* seq,
@@ -87,6 +123,17 @@ int32_t sage_seq_is_playing(const SageSequencer* seq);
 int32_t sage_seq_is_finished(const SageSequencer* seq);
 float sage_seq_time(const SageSequencer* seq);
 float sage_seq_duration(const SageSequencer* seq);
+
+/* =========================================================================
+ * S5 deterministic tick snapshots: playhead + cue-fired flags. Timeline
+ * content (cam keys, cues, volume tracks) is host-owned and must match.
+ * Runtime-only opaque blobs (same build); NOT a disk format.
+ * =========================================================================*/
+struct SageAllocator;
+SageResult sage_seq_snapshot(const SageSequencer* seq,
+                             const struct SageAllocator* allocator,
+                             uint8_t** out_bytes, size_t* out_size);
+SageResult sage_seq_restore(SageSequencer* seq, const uint8_t* bytes, size_t size);
 
 /*
  * Advances playback by `dt_seconds`, firing any crossed anim/audio/script cues.

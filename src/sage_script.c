@@ -1178,6 +1178,7 @@ SageResult sage_script_set_global_str(SageScriptVm* vm, const char* name, const 
     if (!g) return SAGE_ERR_NOMEM;
     g->value.type = SAGE_SCRIPT_VAL_STRING;
     g->value.number = 0.0;
+    memset(g->value.str, 0, sizeof(g->value.str));
     copy_str_safe(g->value.str, sizeof(g->value.str), value);
     vm->stats.total_globals = vm->global_count;
     return SAGE_OK;
@@ -1216,4 +1217,76 @@ const char* sage_script_last_error(const SageScriptVm* vm) {
 void sage_script_get_stats(const SageScriptVm* vm, SageScriptStats* out_stats) {
     if (!vm || !out_stats) return;
     *out_stats = vm->stats;
+}
+
+/* =========================================================================
+ * S5 deterministic tick snapshots (globals + fibers; program/natives are
+ * host-owned and must match on restore).
+ * =========================================================================*/
+#define SAGE_SCRIPT_SNAP_MAGIC "SAGESCR1"
+#define SAGE_SCRIPT_SNAP_VERSION 1u
+
+SageResult sage_script_snapshot(const SageScriptVm* vm,
+                                const SageAllocator* allocator,
+                                uint8_t** out_bytes, size_t* out_size) {
+    size_t total;
+    uint8_t* buf;
+    size_t off = 0u;
+    uint32_t version = SAGE_SCRIPT_SNAP_VERSION;
+
+    if (!vm || !out_bytes || !out_size) return SAGE_ERR_ARGUMENT;
+    *out_bytes = NULL;
+    *out_size = 0u;
+    total = 8u + 4u + 4u +
+            sizeof(ScriptGlobalEntry) * SAGE_SCRIPT_MAX_GLOBALS +
+            sizeof(ScriptFiber) * SAGE_SCRIPT_MAX_FIBERS +
+            4u + sizeof(SageScriptConfig) + sizeof(SageScriptStats) + 192u;
+    buf = (uint8_t*)sage_alloc(allocator, total);
+    if (!buf) return SAGE_ERR_NOMEM;
+
+    memcpy(buf + off, SAGE_SCRIPT_SNAP_MAGIC, 8u); off += 8u;
+    memcpy(buf + off, &version, 4u); off += 4u;
+    memcpy(buf + off, &vm->global_count, 4u); off += 4u;
+    memcpy(buf + off, vm->globals, sizeof(ScriptGlobalEntry) * SAGE_SCRIPT_MAX_GLOBALS);
+    off += sizeof(ScriptGlobalEntry) * SAGE_SCRIPT_MAX_GLOBALS;
+    memcpy(buf + off, vm->fibers, sizeof(ScriptFiber) * SAGE_SCRIPT_MAX_FIBERS);
+    off += sizeof(ScriptFiber) * SAGE_SCRIPT_MAX_FIBERS;
+    memcpy(buf + off, &vm->next_fiber_id, 4u); off += 4u;
+    memcpy(buf + off, &vm->cfg, sizeof(SageScriptConfig)); off += sizeof(SageScriptConfig);
+    memcpy(buf + off, &vm->stats, sizeof(SageScriptStats)); off += sizeof(SageScriptStats);
+    memcpy(buf + off, vm->last_error, 192u); off += 192u;
+
+    *out_bytes = buf;
+    *out_size = off;
+    return SAGE_OK;
+}
+
+SageResult sage_script_restore(SageScriptVm* vm, const uint8_t* bytes, size_t size) {
+    size_t off = 0u;
+    uint32_t version = 0u;
+    uint32_t global_count = 0u;
+    size_t expected;
+
+    if (!vm || !bytes) return SAGE_ERR_ARGUMENT;
+    expected = 8u + 4u + 4u +
+               sizeof(ScriptGlobalEntry) * SAGE_SCRIPT_MAX_GLOBALS +
+               sizeof(ScriptFiber) * SAGE_SCRIPT_MAX_FIBERS +
+               4u + sizeof(SageScriptConfig) + sizeof(SageScriptStats) + 192u;
+    if (size != expected || memcmp(bytes, SAGE_SCRIPT_SNAP_MAGIC, 8u) != 0)
+        return SAGE_ERR_ARGUMENT;
+    off = 8u;
+    memcpy(&version, bytes + off, 4u); off += 4u;
+    if (version != SAGE_SCRIPT_SNAP_VERSION) return SAGE_ERR_ARGUMENT;
+    memcpy(&global_count, bytes + off, 4u); off += 4u;
+    if (global_count > SAGE_SCRIPT_MAX_GLOBALS) return SAGE_ERR_ARGUMENT;
+    vm->global_count = global_count;
+    memcpy(vm->globals, bytes + off, sizeof(ScriptGlobalEntry) * SAGE_SCRIPT_MAX_GLOBALS);
+    off += sizeof(ScriptGlobalEntry) * SAGE_SCRIPT_MAX_GLOBALS;
+    memcpy(vm->fibers, bytes + off, sizeof(ScriptFiber) * SAGE_SCRIPT_MAX_FIBERS);
+    off += sizeof(ScriptFiber) * SAGE_SCRIPT_MAX_FIBERS;
+    memcpy(&vm->next_fiber_id, bytes + off, 4u); off += 4u;
+    memcpy(&vm->cfg, bytes + off, sizeof(SageScriptConfig)); off += sizeof(SageScriptConfig);
+    memcpy(&vm->stats, bytes + off, sizeof(SageScriptStats)); off += sizeof(SageScriptStats);
+    memcpy(vm->last_error, bytes + off, 192u);
+    return SAGE_OK;
 }

@@ -210,6 +210,186 @@ int main(int argc, char** argv) {
         sage_vfs_destroy(vfs);
     }
 
+    /* 4. S4: INI reflection annotations -> META UI hints; strip_meta -> zero
+     *    runtime overhead (same cooked-blob cache serves both builds). */
+    {
+        fs::path ann_ini = work_dir / "annotated.ini";
+        fs::path ann_pack = work_dir / "annotated.sagepack";
+        fs::path strip_pack = work_dir / "stripped.sagepack";
+        write_text_file(ann_ini,
+            "[Sun]\n"
+            "intensity = 3.0\n"
+            "@range intensity 0.0 10.0\n"
+            "@step intensity 0.1\n"
+            "@units intensity \"lx\"\n"
+            "@tooltip intensity \"Direct sun illuminance\"\n"
+            "@category intensity \"Lighting\"\n"
+            "@display intensity \"Sun Intensity\"\n"
+            "mode = 1u\n"
+            "@enum mode 0 \"Off\" 1 \"On\" 2 \"Auto\"\n"
+            "flags = 3u\n"
+            "@flags flags 1 \"Shadows\" 2 \"Flare\" 4 \"Halo\"\n"
+            "tint = 0.5\n"
+            "@color tint linear\n"
+            "secret = 7u\n"
+            "@readonly secret\n"
+            "@hidden secret\n");
+
+        SagePackConfig acfg = sage_pack_config_default();
+        acfg.cache_dir = cache_str.c_str();
+        SagePackContext* actx = sage_pack_context_create(&acfg);
+        SagePackBuildStats ast = {};
+        if (!actx ||
+            sage_pack_add_schema(actx, "config/sun", ann_ini.string().c_str()) != SAGE_OK ||
+            sage_pack_build(actx, ann_pack.string().c_str(), nullptr, &ast) != SAGE_OK) {
+            std::fprintf(stderr, "S4 annotated schema build failed\n");
+            return 1;
+        }
+        sage_pack_context_destroy(actx);
+
+        SagePackConfig scfg = sage_pack_config_default();
+        scfg.cache_dir = cache_str.c_str();
+        scfg.strip_meta = 1;
+        SagePackContext* sctx = sage_pack_context_create(&scfg);
+        SagePackBuildStats sst = {};
+        if (!sctx ||
+            sage_pack_add_schema(sctx, "config/sun", ann_ini.string().c_str()) != SAGE_OK ||
+            sage_pack_build(sctx, strip_pack.string().c_str(), nullptr, &sst) != SAGE_OK ||
+            sst.cached_entries != 1u) {
+            std::fprintf(stderr, "S4 strip-meta build failed (cache reuse expected)\n");
+            return 1;
+        }
+        sage_pack_context_destroy(sctx);
+
+        SageVfs* vfs = sage_vfs_stdio_create(work_dir.string().c_str(), nullptr);
+        SageAssetManagerConfig ac = sage_asset_manager_config_default();
+        SageAssetManager* mgr = sage_asset_manager_create(&ac, nullptr);
+        if (!vfs || !mgr ||
+            sage_asset_mount_pack(mgr, vfs, "annotated.sagepack") != SAGE_OK) {
+            std::fprintf(stderr, "S4 annotated pack mount failed\n");
+            return 1;
+        }
+        SageAssetHandle h = SAGE_ASSET_INVALID_HANDLE;
+        SageSchemaView sv = {};
+        if (sage_asset_load(mgr, "config/sun", SAGE_ASSET_SCHEMA, &h) != SAGE_OK ||
+            sage_asset_get_schema(mgr, h, &sv) != SAGE_OK ||
+            sv.struct_meta == nullptr || sv.field_meta == nullptr ||
+            sage_schema_validate(&sv) != SAGE_OK) {
+            std::fprintf(stderr, "S4 annotated schema load/validate failed\n");
+            return 1;
+        }
+        auto meta_str = [&](uint32_t off) -> const char* {
+            if (off == SAGE_SCHEMA_NO_STRING || !sv.string_table) return nullptr;
+            return sv.string_table + off;
+        };
+        auto field_index = [&](const char* name) -> uint32_t {
+            for (uint32_t f = 0u; f < sv.field_count; ++f) {
+                const char* n = meta_str(sv.field_meta[f].name_off);
+                if (n && std::strcmp(n, name) == 0) return f;
+            }
+            return UINT32_MAX;
+        };
+        uint32_t fi = field_index("intensity");
+        if (fi == UINT32_MAX ||
+            sv.fields[fi].field_type != SAGE_SCHEMA_FIELD_F32 ||
+            sv.field_meta[fi].min_value != 0.0 || sv.field_meta[fi].max_value != 10.0 ||
+            sv.field_meta[fi].step != 0.1 ||
+            !(sv.field_meta[fi].flags & SAGE_SCHEMA_HINT_SLIDER) ||
+            !meta_str(sv.field_meta[fi].units_off) ||
+            std::strcmp(meta_str(sv.field_meta[fi].units_off), "lx") != 0 ||
+            !meta_str(sv.field_meta[fi].tooltip_off) ||
+            std::strcmp(meta_str(sv.field_meta[fi].tooltip_off), "Direct sun illuminance") != 0 ||
+            !meta_str(sv.field_meta[fi].category_off) ||
+            std::strcmp(meta_str(sv.field_meta[fi].category_off), "Lighting") != 0 ||
+            !meta_str(sv.field_meta[fi].display_name_off) ||
+            std::strcmp(meta_str(sv.field_meta[fi].display_name_off), "Sun Intensity") != 0) {
+            std::fprintf(stderr, "S4 intensity META hints mismatch\n");
+            return 1;
+        }
+        fi = field_index("mode");
+        if (fi == UINT32_MAX ||
+            sv.fields[fi].field_type != SAGE_SCHEMA_FIELD_ENUM_U32 ||
+            sv.field_meta[fi].enum_choice_count != 3u ||
+            sv.enum_choices[sv.field_meta[fi].first_enum_choice].value != 0u ||
+            !meta_str(sv.enum_choices[sv.field_meta[fi].first_enum_choice].label_off) ||
+            std::strcmp(meta_str(sv.enum_choices[sv.field_meta[fi].first_enum_choice].label_off), "Off") != 0) {
+            std::fprintf(stderr, "S4 mode enum META mismatch\n");
+            return 1;
+        }
+        fi = field_index("flags");
+        if (fi == UINT32_MAX || sv.fields[fi].field_type != SAGE_SCHEMA_FIELD_FLAGS_U32 ||
+            sv.field_meta[fi].enum_choice_count != 3u) {
+            std::fprintf(stderr, "S4 flags META mismatch\n");
+            return 1;
+        }
+        fi = field_index("secret");
+        if (fi == UINT32_MAX ||
+            !(sv.field_meta[fi].flags & SAGE_SCHEMA_HINT_READONLY) ||
+            !(sv.field_meta[fi].flags & SAGE_SCHEMA_HINT_HIDDEN)) {
+            std::fprintf(stderr, "S4 readonly/hidden hints mismatch\n");
+            return 1;
+        }
+        fi = field_index("tint");
+        if (fi == UINT32_MAX || !(sv.field_meta[fi].flags & SAGE_SCHEMA_HINT_COLOR_LINEAR)) {
+            std::fprintf(stderr, "S4 color hint mismatch\n");
+            return 1;
+        }
+        if (!meta_str(sv.struct_meta[0].name_off) ||
+            std::strcmp(meta_str(sv.struct_meta[0].name_off), "Sun") != 0) {
+            std::fprintf(stderr, "S4 struct name META mismatch\n");
+            return 1;
+        }
+        SageAssetPackEntryInfo ann_info = {};
+        if (sage_asset_entry_info(mgr, "config/sun", &ann_info) != SAGE_OK) {
+            std::fprintf(stderr, "S4 annotated entry info failed\n");
+            return 1;
+        }
+        /* Fresh manager: asset slots cache loaded payloads per path, so the
+         * stripped pack must be inspected without the annotated slot. */
+        sage_asset_manager_destroy(mgr);
+        mgr = sage_asset_manager_create(&ac, nullptr);
+        if (!mgr || sage_asset_mount_pack(mgr, vfs, "stripped.sagepack") != SAGE_OK) {
+            std::fprintf(stderr, "S4 stripped pack mount failed\n");
+            return 1;
+        }
+        h = SAGE_ASSET_INVALID_HANDLE;
+        SageResult lr = sage_asset_load(mgr, "config/sun", SAGE_ASSET_SCHEMA, &h);
+        if (lr != SAGE_OK) {
+            std::fprintf(stderr, "S4 stripped schema load failed: %d\n", (int)lr);
+            return 1;
+        }
+        SageResult gr = sage_asset_get_schema(mgr, h, &sv);
+        if (gr != SAGE_OK) {
+            std::fprintf(stderr, "S4 stripped get_schema failed: %d\n", (int)gr);
+            return 1;
+        }
+        if (sv.struct_meta != nullptr || sv.field_meta != nullptr) {
+            std::fprintf(stderr, "S4 stripped schema still carries META\n");
+            return 1;
+        }
+        SageResult vr = sage_schema_validate(&sv);
+        if (vr != SAGE_OK) {
+            std::fprintf(stderr, "S4 stripped validate failed: %d\n", (int)vr);
+            return 1;
+        }
+        float intensity = 0.0f;
+        if (sage_schema_read_f32(&sv, 0u, 0u, "intensity", &intensity) != SAGE_OK ||
+            intensity < 2.9f || intensity > 3.1f) {
+            std::fprintf(stderr, "S4 stripped schema data mismatch\n");
+            return 1;
+        }
+        SageAssetPackEntryInfo strip_info = {};
+        if (sage_asset_entry_info(mgr, "config/sun", &strip_info) != SAGE_OK ||
+            strip_info.virt_size >= ann_info.virt_size) {
+            std::fprintf(stderr, "S4 strip-meta did not shrink the schema payload\n");
+            return 1;
+        }
+        sage_asset_manager_destroy(mgr);
+        sage_vfs_destroy(vfs);
+        std::printf("sage_pack_lib_test: S4 META annotations verified, strip-meta %u -> %u bytes\n",
+                    ann_info.virt_size, strip_info.virt_size);
+    }
+
     fs::remove_all(work_dir, ec);
     std::printf("sage_pack_lib_test PASSED (zero symbol collisions, incremental cache 3/4 hit, delta patch live reload)\n");
     return 0;

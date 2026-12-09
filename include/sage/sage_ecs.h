@@ -11,11 +11,18 @@
 #ifndef SAGE_ECS_H
 #define SAGE_ECS_H
 
+#include <stddef.h>
 #include <stdint.h>
+
+#include "sage_guid.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Defined in sage_platform.h; forward-declared so the core ECS header stays
+ * free of platform HAL dependencies. */
+struct SageAllocator;
 
 typedef uint32_t SageEntity;
 
@@ -39,7 +46,8 @@ typedef enum SageResult {
     SAGE_ERR_BUSY = -6,
     SAGE_ERR_RENDER = -7,
     SAGE_ERR_PHYSICS = -8,
-    SAGE_ERR_AUDIO = -9
+    SAGE_ERR_AUDIO = -9,
+    SAGE_ERR_UNSUPPORTED = -10 /* optional seam/hook not implemented (e.g. console) */
 } SageResult;
 
 typedef struct SageWorld SageWorld;
@@ -58,14 +66,45 @@ typedef struct SageWorldConfig {
 
 SageWorldConfig sage_ecs_config_default(void);
 SageWorld* sage_ecs_world_create(const SageWorldConfig* config);
+/*
+ * Creates a world whose every allocation (pools, identity tables, hierarchy,
+ * labels, systems) goes through `allocator` (NULL selects the default heap),
+ * so play-in-editor worlds can be arena-isolated and leak-checked.
+ */
+SageWorld* sage_ecs_world_create_ex(const SageWorldConfig* config,
+                                    const struct SageAllocator* allocator);
 void sage_ecs_world_destroy(SageWorld* world);
 
-/* Returns SAGE_NULL_ENTITY if the world is full or is currently advancing. */
+/*
+ * Returns SAGE_NULL_ENTITY if the world is full or is currently advancing.
+ * Every entity receives a persistent SageGuid at creation (drawn from a
+ * per-world deterministic stream seeded by world creation order).
+ */
 SageEntity sage_ecs_entity_create(SageWorld* world);
+/*
+ * Creates an entity with an explicit persistent GUID (prefab instantiation,
+ * undo/redo, scene load). Fails with SAGE_NULL_ENTITY if the GUID is null or
+ * already assigned to a live entity. Recreating a destroyed entity's GUID
+ * succeeds and resolves to the new runtime handle.
+ */
+SageEntity sage_ecs_entity_create_with_guid(SageWorld* world, SageGuid guid);
 SageResult sage_ecs_entity_destroy(SageWorld* world, SageEntity entity);
 int sage_ecs_entity_alive(const SageWorld* world, SageEntity entity);
 uint32_t sage_ecs_entity_count(const SageWorld* world);
 int sage_ecs_world_is_advancing(const SageWorld* world);
+
+/* Persistent identity lookup (dense GUID <-> entity map). */
+SageGuid sage_ecs_entity_guid(const SageWorld* world, SageEntity entity);
+SageEntity sage_ecs_entity_find_by_guid(const SageWorld* world, SageGuid guid);
+
+/*
+ * Copies up to `capacity` live entities into out_entities in ascending index
+ * order; returns the total live entity count (snapshot may be partial when
+ * capacity is smaller). Cold-path helper for serialization and outliners.
+ */
+uint32_t sage_ecs_entity_snapshot(const SageWorld* world,
+                                  SageEntity* out_entities,
+                                  uint32_t capacity);
 
 typedef struct SageTransform {
     float position_m[3];
@@ -169,6 +208,154 @@ SAGE_DECLARE_COMPONENT_API(physics_body, SagePhysicsBody, SagePhysicsBodyView);
 SAGE_DECLARE_COMPONENT_API(audio_trigger, SageAudioTrigger, SageAudioTriggerView);
 
 #undef SAGE_DECLARE_COMPONENT_API
+
+/* =========================================================================
+ * Parent-child hierarchy (S3). first_child / next_sibling are runtime-only
+ * caches rebuilt on load; serialization persists the parent GUID alone.
+ * =========================================================================*/
+typedef struct SageHierarchy {
+    SageEntity parent;       /* SAGE_NULL_ENTITY for roots */
+    SageEntity first_child;  /* head of the child linked list */
+    SageEntity next_sibling; /* next child of the same parent */
+} SageHierarchy;
+
+typedef struct SageHierarchyView {
+    const SageEntity* entities;
+    SageHierarchy* components;
+    uint32_t count;
+} SageHierarchyView;
+
+/*
+ * Reparents `entity` under `parent` (SAGE_NULL_ENTITY makes it a root).
+ * Cycle-checked: reparenting an entity under itself or any of its descendants
+ * returns SAGE_ERR_ARGUMENT. Hierarchy components are created on demand for
+ * both entities. Destroying a parent reparents its children to its own parent
+ * (or to root). Structural change: SAGE_ERR_BUSY while advancing.
+ */
+SageResult sage_ecs_set_parent(SageWorld* world, SageEntity entity, SageEntity parent);
+const SageHierarchy* sage_ecs_hierarchy_get(const SageWorld* world, SageEntity entity);
+SageResult sage_ecs_hierarchy_view(SageWorld* world, SageHierarchyView* out_view);
+
+/*
+ * Composes two TRS transforms: out = a ∘ b (b expressed in a's local space).
+ * Scales multiply, rotations quaternion-multiply, positions rotate by a.
+ * Non-uniform scale combined with rotation discards shear (standard TRS
+ * limitation). out may alias a or b.
+ */
+void sage_transform_mul(const SageTransform* a, const SageTransform* b, SageTransform* out);
+
+/*
+ * Local -> world transform propagation: composes the entity's local transform
+ * with every ancestor up to the root. Entities without a transform component
+ * contribute identity. Returns SAGE_ERR_INVALID_ENTITY for stale handles and
+ * SAGE_ERR_LIMIT beyond 1024 hierarchy depth.
+ */
+SageResult sage_ecs_transform_world_get(const SageWorld* world,
+                                        SageEntity entity,
+                                        SageTransform* out_world);
+
+/* =========================================================================
+ * Cold entity labels & tags (S3 outliner metadata; not hot component pools)
+ * =========================================================================*/
+SageResult sage_ecs_entity_set_label(SageWorld* world, SageEntity entity, const char* label);
+const char* sage_ecs_entity_label(const SageWorld* world, SageEntity entity);
+SageResult sage_ecs_entity_add_tag(SageWorld* world, SageEntity entity, const char* tag);
+SageResult sage_ecs_entity_remove_tag(SageWorld* world, SageEntity entity, const char* tag);
+int sage_ecs_entity_has_tag(const SageWorld* world, SageEntity entity, const char* tag);
+uint32_t sage_ecs_entity_tag_count(const SageWorld* world, SageEntity entity);
+const char* sage_ecs_entity_tag(const SageWorld* world, SageEntity entity, uint32_t index);
+
+/* =========================================================================
+ * Persistent asset GUID references (S3). Runtime binding ids (material_id,
+ * shader_id, event_id) stay runtime-scoped; these references carry the durable
+ * asset identity so links survive asset moves/renames and scene reloads.
+ * =========================================================================*/
+typedef enum SageSceneAssetKind {
+    SAGE_SCENE_ASSET_OTHER = 0,
+    SAGE_SCENE_ASSET_MESH = 1,
+    SAGE_SCENE_ASSET_MATERIAL = 2,
+    SAGE_SCENE_ASSET_TEXTURE = 3,
+    SAGE_SCENE_ASSET_SHADER = 4,
+    SAGE_SCENE_ASSET_AUDIO = 5,
+    SAGE_SCENE_ASSET_COLLIDER = 6,
+    SAGE_SCENE_ASSET_SCENE = 7,
+    SAGE_SCENE_ASSET_SCRIPT = 8,
+    SAGE_SCENE_ASSET_SEQUENCE = 9,
+    SAGE_SCENE_ASSET_LIGHT = 10,
+    SAGE_SCENE_ASSET_CAMERA = 11
+} SageSceneAssetKind;
+
+typedef struct SageAssetRef {
+    SageGuid guid;   /* persistent asset GUID (SAGEPAK2 trailer / cook metadata) */
+    uint32_t kind;   /* SageSceneAssetKind */
+    uint32_t slot;   /* runtime binding slot the GUID resolves to (e.g. material_id) */
+} SageAssetRef;
+
+/* Upserts by (kind, slot); a null GUID removes the reference. */
+SageResult sage_ecs_asset_ref_set(SageWorld* world, SageEntity entity, const SageAssetRef* ref);
+SageResult sage_ecs_asset_ref_remove(SageWorld* world, SageEntity entity,
+                                     uint32_t kind, uint32_t slot);
+uint32_t sage_ecs_asset_ref_count(const SageWorld* world, SageEntity entity);
+/* index < sage_ecs_asset_ref_count(); refs iterate in insertion order. */
+SageResult sage_ecs_asset_ref_get(const SageWorld* world, SageEntity entity,
+                                  uint32_t index, SageAssetRef* out_ref);
+
+/*
+ * Restores serialization clock state (used by scene load and editor snapshots).
+ * fixed_step_seconds must be finite and positive; the accumulator resets to 0.
+ */
+SageResult sage_ecs_world_set_clock(SageWorld* world,
+                                    float fixed_step_seconds,
+                                    uint64_t frame_index,
+                                    uint64_t simulation_tick);
+
+/* =========================================================================
+ * S5 deterministic tick snapshots (play-in-editor rollback / replay).
+ * Runtime-only opaque blobs (same build & world capacity); NOT a disk format.
+ * Systems registrations are host-owned and are neither captured nor restored.
+ * =========================================================================*/
+/*
+ * Captures the complete world state: entity slots & generations, free list,
+ * persistent GUIDs + auto-GUID stream, every component pool (dense order and
+ * interpolation shadows included), hierarchy, labels/tags/asset refs, and the
+ * full simulation clock. Caller frees *out_bytes with sage_free(allocator,...).
+ */
+SageResult sage_ecs_world_snapshot(const SageWorld* world,
+                                   const struct SageAllocator* allocator,
+                                   uint8_t** out_bytes, size_t* out_size);
+/*
+ * Restores a snapshot into a world created with the same max_entities,
+ * reproducing bit-identical state (including future auto-GUID draws and
+ * entity handle values). Returns SAGE_ERR_ARGUMENT on capacity/format mismatch.
+ */
+SageResult sage_ecs_world_restore(SageWorld* world, const uint8_t* bytes, size_t size);
+
+/* =========================================================================
+ * Entity picking (S3): analytic ray vs entity colliders, hierarchy-aware.
+ * =========================================================================*/
+typedef struct SagePickHit {
+    SageEntity entity;
+    SageGuid guid;
+    float distance_m;
+    float point_m[3];
+    float normal[3];
+} SagePickHit;
+
+#define SAGE_PICK_INCLUDE_TRIGGERS (1u << 0)
+
+/*
+ * Nearest ray hit against entities carrying a SagePhysicsBody (box / sphere /
+ * capsule analytic; other shapes fall back to their dimensions AABB). Collider
+ * pose follows the hierarchy world transform; dimensions do not inherit scale
+ * (matching sage_phys). `direction` need not be normalized. Returns
+ * SAGE_ERR_NOT_FOUND on miss, SAGE_ERR_ARGUMENT on bad input.
+ */
+SageResult sage_ecs_pick_ray(const SageWorld* world,
+                             const float origin_m[3],
+                             const float direction[3],
+                             float max_distance_m,
+                             uint32_t flags,
+                             SagePickHit* out_hit);
 
 typedef enum SageSystemPhase {
     SAGE_PHASE_INPUT = 0,

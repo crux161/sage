@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+// M20 screen-space liquid layer build: particle depth (atomic min) + thickness
+// (atomic add) at a reduced internal resolution. Stage 0 clears, stage 1 splats.
+// 64 invocations in an 8x8 group match the Mali Valhall fluid-solver layout.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct Particle {
+    vec4 position_density;
+    vec4 velocity_temperature;
+};
+
+layout(std430, binding = 0) readonly buffer Particles { Particle particles[]; };
+layout(std430, binding = 1) buffer LayerDepth { uint depth_bits[]; };
+layout(std430, binding = 2) buffer LayerThickness { uint thickness_units[]; };
+
+layout(push_constant) uniform Push {
+    mat4 view_proj;
+    vec4 params;   // x = layer width, y = layer height, z = particle count, w = height*0.5/tan(fov/2)
+    vec4 params2;  // x = spacing m, y = spacing m^3, z = thickness units per metre, w = stage
+} pc;
+
+void main() {
+    uint gid = gl_WorkGroupID.x * 64u + gl_LocalInvocationIndex;
+    uint stage = uint(pc.params2.w + 0.5);
+    uint width = uint(pc.params.x + 0.5);
+    uint height = uint(pc.params.y + 0.5);
+    uint pixels = width * height;
+    if (stage == 0u) {
+        if (gid < pixels) {
+            depth_bits[gid] = 0xffffffffu;
+            thickness_units[gid] = 0u;
+        }
+        return;
+    }
+    uint count = uint(pc.params.z + 0.5);
+    if (gid >= count)
+        return;
+    vec4 world = vec4(particles[gid].position_density.xyz, 1.0);
+    vec4 clip = pc.view_proj * world;
+    if (clip.w <= 1e-4)
+        return;
+    vec2 uv = (clip.xy / clip.w) * 0.5 + 0.5;
+    if (uv.x < 0.0 || uv.x >= 1.0 || uv.y < 0.0 || uv.y >= 1.0)
+        return;
+    float px = uv.x * (float(width) - 1.0);
+    float py = uv.y * (float(height) - 1.0);
+    float radius = clamp(pc.params.w * pc.params2.x * 0.75 / clip.w, 1.2, 6.0);
+    float sigma = max(radius * 0.55, 0.75);
+    float inv2s2 = 1.0 / (2.0 * sigma * sigma);
+    float metres_per_pixel = clip.w / max(pc.params.w, 1e-4);
+    float area = max(3.14159265 * radius * radius * metres_per_pixel * metres_per_pixel, 1e-6);
+    float thickness_m = pc.params2.y / area;
+    int r = int(ceil(radius * 1.75));
+    int cx = int(px + 0.5);
+    int cy = int(py + 0.5);
+    uint depth_word = floatBitsToUint(clip.w);
+    for (int oy = -r; oy <= r; ++oy) {
+        int y = cy + oy;
+        if (y < 0 || y >= int(height))
+            continue;
+        for (int ox = -r; ox <= r; ++ox) {
+            int x = cx + ox;
+            if (x < 0 || x >= int(width))
+                continue;
+            float fx = float(x) - px;
+            float fy = float(y) - py;
+            float w = exp(-(fx * fx + fy * fy) * inv2s2);
+            if (w < 0.02)
+                continue;
+            uint idx = uint(y) * width + uint(x);
+            atomicMin(depth_bits[idx], depth_word);
+            uint units = uint(clamp(w * thickness_m * pc.params2.z, 0.0, 65535.0));
+            if (units != 0u)
+                atomicAdd(thickness_units[idx], units);
+        }
+    }
+}

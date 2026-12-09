@@ -109,6 +109,12 @@ SageRadio* sage_radio_create(SageAudioMixer* mixer,
                              const SageAllocator* allocator);
 void sage_radio_destroy(SageRadio* radio);
 
+/* S5 authoring hot-reload: rebuild stations from an updated config in place,
+ * preserving the tuned station index (clamped). Playback restarts at track 0. */
+SageResult sage_radio_reload_schema(SageRadio* radio,
+                                    const SageAudioBankView* bank,
+                                    const SageSchemaView* schema);
+
 /* Sets active station (-1 turns radio off). */
 SageResult sage_radio_set_station(SageRadio* radio, int32_t station_index);
 int32_t sage_radio_next_station(SageRadio* radio);
