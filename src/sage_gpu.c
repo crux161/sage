@@ -34,6 +34,9 @@ uint64_t sage_gpu_estimate_texture_bytes(SageGpuFormat format,
         case SAGE_GPU_FORMAT_RGBA16_FLOAT:
             base = (uint64_t)w * (uint64_t)h * 8u;
             break;
+        case SAGE_GPU_FORMAT_RGBA32_FLOAT:
+            base = (uint64_t)w * (uint64_t)h * 16u;
+            break;
         case SAGE_GPU_FORMAT_ASTC_4x4_UNORM:
             base = (uint64_t)((w + 3u) / 4u) * (uint64_t)((h + 3u) / 4u) * 16u;
             break;

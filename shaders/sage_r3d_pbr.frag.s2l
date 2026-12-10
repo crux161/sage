@@ -57,6 +57,10 @@ struct MaterialGpu {
     vec4 probe_refl_min;    /* xyz = box min, w = 1 when a local reflection probe is active */
     vec4 probe_refl_max;    /* xyz = box max, w = intensity */
     vec4 probe_refl_capture;/* xyz = capture position, w = box blend weight */
+    /* M25 clustered decals */
+    vec4 decal_grid;        /* xyz = cluster counts, w = 1 when decals are active */
+    vec4 decal_depth;       /* x = near, y = far, z = slices / ln(far/near), w = ln(near) */
+    vec4 decal_layout;      /* x = cluster header texel, y = index list texel, z = data width, w = atlas pages */
 } frame;
 
 @s2l_ubo(2, SageUbo2) {
@@ -75,6 +79,8 @@ struct MaterialGpu {
 @s2l_tex2d(12, u_tex12) /* M24: probe SH atlas (width = probes, height = 12: 3 species x L1) */
 @s2l_tex2d(13, u_tex13) /* M24: probe octahedral radial-depth atlas (mean, mean^2) */
 @s2l_tex2d(14, u_tex14) /* M24: local reflection probe prefiltered radiance mip chain */
+@s2l_tex2d(15, u_tex15) /* M25: decal records + cluster lists (RGBA32F, texelFetch) */
+@s2l_tex2d(16, u_tex16) /* M25: decal atlas, albedo / normal / ORM pages stacked in v */
 
 @s2l_in(0, vec3, v_world_pos)
 @s2l_in(1, vec3, v_world_normal)
@@ -84,6 +90,7 @@ struct MaterialGpu {
 @s2l_in(5, vec2, v_uv)
 @s2l_in(6, vec4, v_clip_pos)
 @s2l_flat_in(7, float, v_mat_index)
+@s2l_flat_in(8, float, v_layers)
 
 @s2l_frag_out(0, vec4, out_hdr)
 
@@ -495,6 +502,89 @@ void build_tangent_frame(vec3 N, vec3 world_pos, vec2 uv, float rot_rad, out vec
     out_B = B;
 }
 
+#ifndef S2L_TRANSMISSION
+/* =========================================================================
+ * M25 projected decals: walk this fragment's view-space cluster list and blend
+ * albedo / ORM / normal before lighting. Records are 8 RGBA32F texels each.
+ * =========================================================================*/
+vec4 decal_fetch(int idx) {
+    int w = int(frame.decal_layout.z);
+    return texelFetch(u_tex15, ivec2(idx - (idx / w) * w, idx / w), 0);
+}
+
+void apply_decals(inout vec3 albedo, inout float rough, inout float metal, inout float ao,
+                  inout vec3 N, vec3 geom_N, vec3 P, vec3 dPdx, vec3 dPdy) {
+    vec2 ndc = v_clip_pos.xy / v_clip_pos.w;
+    int gx = int(frame.decal_grid.x);
+    int gy = int(frame.decal_grid.y);
+    int gz = int(frame.decal_grid.z);
+    int cx = clamp(int(floor((ndc.x * 0.5 + 0.5) * frame.decal_grid.x)), 0, gx - 1);
+    int cy = clamp(int(floor((ndc.y * 0.5 + 0.5) * frame.decal_grid.y)), 0, gy - 1);
+    float vz = max(v_clip_pos.w, frame.decal_depth.x);
+    int cz = clamp(int(floor((log(vz) - frame.decal_depth.w) * frame.decal_depth.z)), 0, gz - 1);
+    vec4 hdr = decal_fetch(int(frame.decal_layout.x) + (cz * gy + cy) * gx + cx);
+    int first = int(hdr.x + 0.5);
+    int count = int(hdr.y + 0.5);
+    int list_base = int(frame.decal_layout.y);
+    uint item_layers = uint(v_layers + 0.5);
+    /* Lists are stored highest priority first: walk backwards so it lands on top. */
+    for (int k = count - 1; k >= 0; --k) {
+        int e = first + k;
+        vec4 lw = decal_fetch(list_base + e / 4);
+        int lane = e - (e / 4) * 4;
+        float fid = (lane == 0) ? lw.x : ((lane == 1) ? lw.y : ((lane == 2) ? lw.z : lw.w));
+        int base = int(fid + 0.5) * 8;
+        vec4 r0 = decal_fetch(base);
+        vec4 r1 = decal_fetch(base + 1);
+        vec4 r2 = decal_fetch(base + 2);
+        vec3 lp = vec3(dot(r0.xyz, P) + r0.w, dot(r1.xyz, P) + r1.w, dot(r2.xyz, P) + r2.w);
+        if (abs(lp.x) > 0.5 || abs(lp.y) > 0.5 || abs(lp.z) > 0.5) continue;
+        vec4 surf = decal_fetch(base + 5);
+        uint flags = uint(surf.w + 0.5);
+        if (((flags >> 8u) & item_layers) == 0u) continue;
+        vec4 fades = decal_fetch(base + 6);
+        /* Angle fade against the projection axis (+Y), measured on the geometric normal. */
+        float cosang = dot(geom_N, normalize(r1.xyz));
+        float fade = clamp((cosang - fades.y) / max(fades.x - fades.y, 1e-4), 0.0, 1.0);
+        if (fades.z > 1e-4) fade *= clamp((0.5 - abs(lp.y)) / (0.5 * fades.z), 0.0, 1.0);
+        if (fade <= 0.0) continue;
+        vec4 rect = decal_fetch(base + 3);
+        vec4 tint = decal_fetch(base + 4);
+        vec2 auv = rect.xy + vec2(lp.x + 0.5, lp.z + 0.5) * rect.zw;
+        vec2 ddx_uv = rect.zw * vec2(dot(r0.xyz, dPdx), dot(r2.xyz, dPdx));
+        vec2 ddy_uv = rect.zw * vec2(dot(r0.xyz, dPdy), dot(r2.xyz, dPdy));
+        bool textured = (flags & 128u) != 0u;
+        vec4 alb = textured ? textureGrad(u_tex16, auv, ddx_uv, ddy_uv) : vec4(1.0);
+        float a = clamp(alb.a * tint.a * fade, 0.0, 1.0);
+        if (a <= 0.002) continue;
+        if ((flags & 1u) != 0u) {
+            albedo = mix(albedo, pow(max(alb.rgb, vec3(0.0)), vec3(2.2)) * tint.rgb, a);
+        }
+        bool has_orm = textured && (flags & 64u) != 0u;
+        vec3 orm = has_orm ? textureGrad(u_tex16, auv + vec2(0.0, 2.0 / 3.0), ddx_uv, ddy_uv).rgb
+                           : vec3(1.0, surf.x, surf.y);
+        if ((flags & 4u) != 0u) rough = clamp(mix(rough, orm.g, a), 0.04, 1.0);
+        if ((flags & 8u) != 0u) metal = clamp(mix(metal, orm.b, a), 0.0, 1.0);
+        if ((flags & 16u) != 0u && has_orm) ao = mix(ao, orm.r, a);
+        if ((flags & 2u) != 0u && textured && (flags & 32u) != 0u && surf.z > 0.001) {
+            vec3 tn = textureGrad(u_tex16, auv + vec2(0.0, 1.0 / 3.0), ddx_uv, ddy_uv).rgb * 2.0 - 1.0;
+            tn.y = -tn.y;
+            /* Decal tangent frame re-oriented onto the receiving surface, so the
+             * detail follows curvature instead of the flat projection axis. */
+            vec3 dx = normalize(r0.xyz);
+            vec3 dz = normalize(r2.xyz);
+            vec3 T = dx - N * dot(N, dx);
+            if (dot(T, T) < 1e-6) T = dz - N * dot(N, dz);
+            T = normalize(T);
+            vec3 B = cross(N, T);
+            if (dot(B, dz) < 0.0) B = -B;
+            vec3 nd = normalize(T * tn.x + B * tn.y + N * max(tn.z, 0.01));
+            N = normalize(mix(N, nd, a * surf.z));
+        }
+    }
+}
+#endif
+
 struct ShadingParams {
     vec3 albedo;
     float metallic;
@@ -738,6 +828,8 @@ void main() {
     if (dot(geom_N, V) < 0.0) geom_N = -geom_N;
 
     vec3 T, B;
+    vec3 dPdx = dFdx(v_world_pos);
+    vec3 dPdy = dFdy(v_world_pos);
     build_tangent_frame(geom_N, v_world_pos, uv, sp.aniso_rot, T, B);
     vec3 N = geom_N;
     {
@@ -750,6 +842,14 @@ void main() {
             B = normalize(cross(N, T));
         }
     }
+#ifndef S2L_TRANSMISSION
+    /* M25 clustered decals (in-pass: no G-buffer, no extra pass). */
+    if (frame.decal_grid.w > 0.5) {
+        apply_decals(sp.albedo, sp.rough, sp.metallic, sp.ao, N, geom_N, v_world_pos, dPdx, dPdy);
+        T = normalize(T - N * dot(N, T));
+        B = normalize(cross(N, T));
+    }
+#endif
 
     /* Rain wetness & porosity modulation */
     float wetness = clamp(frame.lightning_col_storm.w, 0.0, 1.0);

@@ -1603,6 +1603,23 @@ if(SAGE_BUILD_TESTS)
                      "${CMAKE_CURRENT_BINARY_DIR}"
                      "demo.sagepack")
 
+        add_executable(sage_m25_test tests/sage_m25_test.cpp)
+        target_compile_features(sage_m25_test PRIVATE cxx_std_17)
+        target_link_libraries(sage_m25_test PRIVATE sage_vfx sage_render3d sage_sky sage_pack_lib sage_asset sage_material sage_gpu sage_ecs sage_jobs)
+        if(SAGE_BUILD_SDL3_DEMO OR SAGE_BUILD_SDL3_AUDIO)
+            target_compile_definitions(sage_m25_test PRIVATE SAGE_TEST_WITH_SDL3_GL=1)
+            target_link_libraries(sage_m25_test PRIVATE sage_platform_sdl3)
+        else()
+            target_link_libraries(sage_m25_test PRIVATE sage_platform)
+        endif()
+        if(TARGET sage_demo_pack)
+            add_dependencies(sage_m25_test sage_demo_pack)
+        endif()
+        add_test(NAME sage_m25_test
+                 COMMAND sage_m25_test
+                     "${CMAKE_CURRENT_BINARY_DIR}"
+                     "demo.sagepack")
+
         add_executable(sage_fluid_mesh_test tests/sage_fluid_mesh_test.cpp)
         target_compile_features(sage_fluid_mesh_test PRIVATE cxx_std_17)
         sage_apply_cxx_portability(sage_fluid_mesh_test)

@@ -35,6 +35,14 @@ extern "C" {
 #define SAGE_R3D_MAX_POINT_LIGHTS 16u
 #define SAGE_R3D_MAX_INSTANCES_PER_BATCH 128u
 #define SAGE_R3D_MAX_DEBUG_LINES 16384u
+/* M25 projected decals */
+#define SAGE_R3D_MAX_DECALS 1024u             /* Decals submitted per frame */
+#define SAGE_R3D_MAX_DECAL_IMAGES 256u        /* Images resident in the decal atlas */
+#define SAGE_R3D_DECAL_ATLAS_PAGE 1024u       /* Square page size; the atlas holds albedo, normal and ORM pages */
+#define SAGE_R3D_DECAL_CLUSTERS_X 16u         /* View-space cluster grid (screen tiles x depth slices) */
+#define SAGE_R3D_DECAL_CLUSTERS_Y 9u
+#define SAGE_R3D_DECAL_CLUSTERS_Z 24u
+#define SAGE_R3D_DECALS_PER_CLUSTER 32u       /* Highest-priority decals kept when a cluster overflows */
 
 typedef uint32_t SageMesh3D;
 typedef uint32_t SageTexture3D;
@@ -251,6 +259,14 @@ typedef struct SageRender3DStats {
     int32_t probe_gi_active;         /* 1 when this frame sampled the attached probe volume */
     uint32_t probe_count;            /* Probes in the attached SAGEPRB1 volume */
     int32_t reflection_probe_active; /* 1 when a local reflection probe replaced the global IBL lookup */
+    /* M25 projected decals and pass accounting */
+    uint32_t render_passes;          /* Render passes begun by sage_r3d_render() this frame */
+    uint32_t decals_submitted;       /* Decals submitted this frame */
+    uint32_t decals_visible;         /* Decals that intersected the view and were binned */
+    uint32_t decal_cluster_entries;  /* Total (cluster, decal) pairs in the cluster lists */
+    uint32_t decal_clusters_overflowed; /* Clusters that dropped lower-priority decals at the cap */
+    uint32_t decal_max_per_cluster;  /* Longest cluster list after the cap */
+    uint64_t decal_upload_bytes;     /* Bytes of decal data uploaded this frame (0 when unchanged) */
 } SageRender3DStats;
 
 /* Optional shader bundle loaded from SAGEPAK2 via SageAssetManager. */
@@ -303,7 +319,7 @@ typedef struct SageRender3DShaders {
  * and dynamic-resolution steps allocate nothing and build no pipelines (every
  * pipeline is created up front in sage_r3d_create()).
  * =========================================================================*/
-#define SAGE_R3D_QUALITY_PROFILE_VERSION 4u /* 4 = M24 probe GI tier */
+#define SAGE_R3D_QUALITY_PROFILE_VERSION 5u /* 4 = M24 probe GI tier, 5 = M25 decal tier */
 #define SAGE_R3D_QUALITY_NAME_CAPACITY 32u
 #define SAGE_R3D_RENDER_SCALE_MIN 0.25f
 #define SAGE_R3D_DYNRES_SCALE_STEP 0.05f
@@ -335,6 +351,13 @@ typedef enum SageR3dProbeGiTier {
     SAGE_R3D_PROBE_GI_DYNAMIC = 2
 } SageR3dProbeGiTier;
 
+/* M25 decal tier. CLUSTERED evaluates box-projected decals inside the forward
+ * PBR pass from view-space cluster lists: no G-buffer and no extra pass. */
+typedef enum SageR3dDecalTier {
+    SAGE_R3D_DECALS_OFF = 0,
+    SAGE_R3D_DECALS_CLUSTERED = 1
+} SageR3dDecalTier;
+
 /* sage_rt tier a host should drive alongside raster (sage_render3d itself only rasterizes). */
 typedef enum SageR3dRtTier {
     SAGE_R3D_RT_OFF = 0,
@@ -347,7 +370,7 @@ typedef enum SageR3dQualityAdjust {
     SAGE_R3D_QUALITY_ADJ_RANGE = 1u << 0,         /* A value was clamped into its valid range */
     SAGE_R3D_QUALITY_ADJ_AO_UNAVAILABLE = 1u << 1, /* GTAO is not implemented yet: forced OFF */
     SAGE_R3D_QUALITY_ADJ_SSR_UNAVAILABLE = 1u << 2, /* SSR is not implemented yet: forced OFF */
-    SAGE_R3D_QUALITY_ADJ_FUTURE_TIER = 1u << 3,    /* An unlanded M24-M25 tier (or FSR 2) was requested */
+    SAGE_R3D_QUALITY_ADJ_FUTURE_TIER = 1u << 3,    /* An unlanded tier (FSR 2) was requested */
     SAGE_R3D_QUALITY_ADJ_TEMPORAL = 1u << 4        /* Upscaler/motion settings made consistent with temporal_aa */
 } SageR3dQualityAdjust;
 
@@ -409,7 +432,7 @@ typedef struct SageR3dQualityProfile {
      * sage_r3d_set_probe_volume(); OFF disables its contribution without
      * reallocating. */
     uint32_t probe_gi;
-    uint32_t decals; /* Reserved for M25. Must stay 0 (off). */
+    uint32_t decals; /* M25: SageR3dDecalTier */
 
     uint32_t motion_vectors; /* SageR3dMotionVectors (used only with temporal_aa) */
     float taa_sharpen;       /* 0..1 sharpening folded into the post pass after the resolve */
@@ -792,6 +815,94 @@ SageResult sage_r3d_submit_mesh_mat(SageRender3D* r3d,
                                     const SageTransform* transform,
                                     SageMaterialHandle mat_handle,
                                     int32_t cast_shadow);
+
+/* =========================================================================
+ * M25 Projected PBR Decals
+ *
+ * A decal is an oriented box that projects along its local -Y axis onto every
+ * opaque, cutout or SSS surface inside it. Decals are evaluated inside the
+ * forward PBR pass: each frame the renderer bins the submitted decals into a
+ * view-space cluster grid (SAGE_R3D_DECAL_CLUSTERS_*), and each fragment walks
+ * only its cluster's list, in ascending priority, blending albedo, tangent-space
+ * normal and roughness / metallic / AO before lighting. There is no G-buffer and
+ * no extra render pass. Decal art lives in one RGBA8 atlas of three pages
+ * (albedo + alpha, normal, ORM) with mips and gutters.
+ * =========================================================================*/
+
+/* Receiving layers. Items take the layers set with sage_r3d_set_submit_layers();
+ * a decal touches an item only when their masks intersect. */
+typedef enum SageR3dLayer {
+    SAGE_R3D_LAYER_WORLD = 1u << 0,     /* Static world geometry (default) */
+    SAGE_R3D_LAYER_DYNAMIC = 1u << 1,   /* Props and vehicles */
+    SAGE_R3D_LAYER_CHARACTER = 1u << 2, /* Characters: excluded by the default decal mask */
+    SAGE_R3D_LAYER_ALL = 0xFFu
+} SageR3dLayer;
+
+/* Surface attributes a decal writes. */
+typedef enum SageR3dDecalChannel {
+    SAGE_R3D_DECAL_ALBEDO = 1u << 0,
+    SAGE_R3D_DECAL_NORMAL = 1u << 1,    /* Needs an image with a normal page */
+    SAGE_R3D_DECAL_ROUGHNESS = 1u << 2, /* ORM green, else `roughness` */
+    SAGE_R3D_DECAL_METALLIC = 1u << 3,  /* ORM blue, else `metallic` */
+    SAGE_R3D_DECAL_AO = 1u << 4,        /* ORM red; needs an image with an ORM page */
+    SAGE_R3D_DECAL_ALL_CHANNELS = 0x1Fu
+} SageR3dDecalChannel;
+
+typedef uint32_t SageR3dDecalImage; /* Atlas region; 0 = none (solid tint) */
+
+typedef struct SageR3dDecal {
+    float position[3];       /* Box centre, world space */
+    float rotation_xyzw[4];  /* Box orientation; projects along local -Y */
+    float size[3];           /* Box extents: x = width, y = projection depth, z = length */
+    SageR3dDecalImage image; /* 0 = untextured */
+    float tint[3];           /* Linear multiplier on the albedo page (or the colour when untextured) */
+    float opacity;           /* 0..1, times the albedo page's alpha */
+    float roughness;         /* Used without an ORM page */
+    float metallic;          /* Used without an ORM page */
+    float normal_strength;   /* 0..1 weight of the normal page */
+    uint32_t channels;       /* SageR3dDecalChannel bits */
+    float angle_fade_start_deg; /* Surfaces tilted further than this from the decal's +Y start fading */
+    float angle_fade_end_deg;   /* ... and receive nothing beyond this */
+    float edge_fade;         /* 0..1 fraction of the projection depth faded at both ends */
+    int32_t priority;        /* Higher draws on top; kept first when a cluster overflows */
+    uint32_t layer_mask;     /* SageR3dLayer bits it may touch */
+} SageR3dDecal;
+
+/* Defaults: unit box, white tint, opacity 1, roughness 0.8, all channels, fade 60..80 deg,
+ * edge fade 0.25, priority 0, layers WORLD | DYNAMIC (never characters). */
+SageR3dDecal sage_r3d_decal_default(void);
+
+/* Adds an image to the decal atlas. `albedo_rgba8` (sRGB colour + alpha) is required;
+ * `normal_rgba8` (DirectX tangent normal, as material normal maps) and `orm_rgba8`
+ * (AO, roughness, metallic) are optional. Returns SAGE_ERR_LIMIT when the atlas has
+ * no room. Pixels are copied into the CPU atlas now and the atlas texture is re-uploaded
+ * by the next render; images live until sage_r3d_decal_images_clear(). */
+SageResult sage_r3d_decal_image_create_rgba8(SageRender3D* r3d,
+                                             uint32_t width,
+                                             uint32_t height,
+                                             const uint8_t* albedo_rgba8,
+                                             const uint8_t* normal_rgba8,
+                                             const uint8_t* orm_rgba8,
+                                             SageR3dDecalImage* out_image);
+/* Same from SAGETEX1 assets; each view needs its uncompressed RGBA8 variant (mip 0 is used). */
+SageResult sage_r3d_decal_image_create_from_assets(SageRender3D* r3d,
+                                                   const SageTextureAssetView* albedo,
+                                                   const SageTextureAssetView* normal,
+                                                   const SageTextureAssetView* orm,
+                                                   SageR3dDecalImage* out_image);
+void sage_r3d_decal_images_clear(SageRender3D* r3d);
+
+/* Fills a decal's surface terms from an authored material that carries
+ * SAGE_MAT_FLAG_DECAL (SAGEMTL1): base_color * base_weight -> tint, opacity,
+ * roughness, metallic, normal_scale -> normal_strength. Returns SAGE_ERR_ARGUMENT
+ * when the flag is missing. Geometry, image, fades, priority and layers are kept. */
+SageResult sage_r3d_decal_apply_material(const SageMaterialDesc* material, SageR3dDecal* io_decal);
+
+/* Submits a decal for this frame (after sage_r3d_begin_scene). Up to SAGE_R3D_MAX_DECALS. */
+SageResult sage_r3d_submit_decal(SageRender3D* r3d, const SageR3dDecal* decal);
+
+/* Layers given to items submitted after this call (reset to WORLD by sage_r3d_begin_scene). */
+void sage_r3d_set_submit_layers(SageRender3D* r3d, uint32_t layers);
 
 /* Immediate-mode 3D debug draw (rendered with depth test inside the PBR pass). */
 void sage_r3d_debug_line(SageRender3D* r3d,

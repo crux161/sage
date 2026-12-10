@@ -1295,7 +1295,7 @@ static void test_profile() {
     CHECK(sage_r3d_quality_validate(&bad, &out, &adj) == SAGE_OK);
     CHECK(out.probe_gi == (uint32_t)SAGE_R3D_PROBE_GI_DYNAMIC);
     CHECK((adj & SAGE_R3D_QUALITY_ADJ_RANGE) != 0u);
-    CHECK(SAGE_R3D_QUALITY_PROFILE_VERSION == 4u);
+    CHECK(SAGE_R3D_QUALITY_PROFILE_VERSION >= 4u);
 }
 
 int main(int argc, char** argv) {

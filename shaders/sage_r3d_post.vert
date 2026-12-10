@@ -16,6 +16,10 @@ layout(push_constant) uniform SagePostPush {
     float src_uv_y;
     float sharpen; /* M22: 0..1 neighbourhood-limited sharpening after the TAA resolve */
     float pad0;
+    float chromatic_aberration; /* M23 fields: GL links one block definition per program */
+    float film_grain;
+    float letterbox_aspect;
+    float frame_index;
 } pc;
 
 layout(location = 0) out vec2 v_uv;

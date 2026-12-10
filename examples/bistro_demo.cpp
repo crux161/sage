@@ -37,6 +37,11 @@
  *   --export-frames=N (default 48), --export-fps=24 and --accumulate=N
  *   (subframes averaged across the 180-degree shutter for reference motion
  *   blur and DoF). Combine with --no-taa for the accumulation reference.
+ *
+ * M25 projected decals:
+ *   --decals=N scatters N clustered PBR decals (area-weighted, on surfaces near
+ *   the camera presets) evaluated inside the forward pass; the benchmark report
+ *   prints the decal binning stats and render passes per frame.
  */
 #include "sage/sage_asset.h"
 #include "sage/sage_bistro_format.h"
@@ -85,6 +90,15 @@ struct BistroState {
     int32_t prepass_enabled;
     int32_t lights_enabled;
     int32_t glass_enabled;
+
+    /* M25 --decals=N: surface decals sampled at load time */
+    uint32_t decal_target;
+    SageR3dDecal* decals;
+    uint32_t decal_count;
+    uint32_t decal_seen;      /* Candidate triangles streamed through the reservoir */
+    SageR3dDecalImage decal_images[4];
+    double sum_decals_visible;
+    double sum_decal_entries;
 
     SagePlatform* platform;
     SageAssetManager* assets;
@@ -431,6 +445,138 @@ static void eval_cinematic_camera(const BistroState* st, float t, SageCamera3D* 
     out_cam->far_plane = 280.0f;
 }
 
+/* ---- M25 --decals=N ------------------------------------------------------ */
+static float decal_hash(uint32_t x, uint32_t y, uint32_t seed) {
+    uint32_t h = x * 0x8DA6B343u ^ y * 0xD8163841u ^ seed * 0xCB1AB31Fu;
+    h ^= h >> 13;
+    h *= 0x5BD1E995u;
+    h ^= h >> 15;
+    return (float)(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+}
+
+/* Four procedural decal looks: grime stain, painted arrow, crack, drain grate. */
+static void bistro_create_decal_images(BistroState* st) {
+    const uint32_t N = 128u;
+    uint8_t* alb = static_cast<uint8_t*>(sage_alloc(NULL, (size_t)N * N * 12u));
+    if (!alb) return;
+    uint8_t* nrm = alb + (size_t)N * N * 4u;
+    uint8_t* orm = alb + (size_t)N * N * 8u;
+    for (uint32_t kind = 0u; kind < 4u; ++kind) {
+        for (uint32_t y = 0u; y < N; ++y) {
+            for (uint32_t x = 0u; x < N; ++x) {
+                float u = ((float)x + 0.5f) / (float)N, v = ((float)y + 0.5f) / (float)N;
+                float du = u - 0.5f, dv = v - 0.5f, r = std::sqrt(du * du + dv * dv) * 2.0f;
+                float n = decal_hash(x / 8u, y / 8u, kind) * 0.6f + decal_hash(x / 3u, y / 3u, kind + 9u) * 0.4f;
+                float a = 0.0f, shade = 1.0f, rough = 0.8f, hx = 0.0f, hy = 0.0f;
+                if (kind == 0u) {        /* grime stain */
+                    a = std::fmax(0.0f, std::fmin(1.0f, (1.0f - r) * 2.2f - 0.4f + (n - 0.5f) * 0.8f));
+                    shade = 0.55f + 0.3f * n;
+                    rough = 0.95f;
+                } else if (kind == 1u) { /* painted arrow pointing +v */
+                    int head = (v > 0.55f) && (std::fabs(du) < (0.95f - v) * 0.9f);
+                    int shaft = (v <= 0.58f) && (v > 0.1f) && (std::fabs(du) < 0.12f);
+                    a = (head || shaft) ? (0.75f + 0.25f * n) : 0.0f;
+                    shade = 1.0f;
+                    rough = 0.45f;
+                } else if (kind == 2u) { /* crack */
+                    float path = 0.5f + 0.18f * std::sin(v * 17.0f) + 0.07f * std::sin(v * 41.0f + 1.3f);
+                    float d = std::fabs(u - path);
+                    a = d < 0.035f ? 1.0f : (d < 0.08f ? (0.08f - d) / 0.045f * 0.6f : 0.0f);
+                    shade = 0.25f;
+                    rough = 0.9f;
+                    hx = (u < path ? -1.0f : 1.0f) * (d < 0.06f ? 0.6f : 0.0f);
+                } else {                 /* drain grate */
+                    float gx = std::fabs(std::fmod(u * 8.0f, 1.0f) - 0.5f);
+                    int frame = (std::fabs(du) > 0.42f || std::fabs(dv) > 0.42f);
+                    a = (std::fabs(du) < 0.48f && std::fabs(dv) < 0.48f) ? 1.0f : 0.0f;
+                    shade = (frame || gx > 0.3f) ? 0.45f : 0.05f;
+                    rough = 0.55f;
+                    hx = (gx > 0.3f && !frame) ? (std::fmod(u * 8.0f, 1.0f) < 0.5f ? 0.7f : -0.7f) : 0.0f;
+                    hy = 0.0f;
+                }
+                size_t o = ((size_t)y * N + x) * 4u;
+                float nl = std::sqrt(hx * hx + hy * hy + 1.0f);
+                alb[o + 0] = alb[o + 1] = alb[o + 2] = (uint8_t)(std::fmin(1.0f, shade) * 255.0f);
+                alb[o + 3] = (uint8_t)(std::fmax(0.0f, std::fmin(1.0f, a)) * 255.0f);
+                nrm[o + 0] = (uint8_t)((hx / nl * 0.5f + 0.5f) * 255.0f);
+                nrm[o + 1] = (uint8_t)((-hy / nl * 0.5f + 0.5f) * 255.0f);
+                nrm[o + 2] = (uint8_t)((1.0f / nl * 0.5f + 0.5f) * 255.0f);
+                nrm[o + 3] = 255u;
+                orm[o + 0] = 255u;
+                orm[o + 1] = (uint8_t)(rough * 255.0f);
+                orm[o + 2] = 0u;
+                orm[o + 3] = 255u;
+            }
+        }
+        if (sage_r3d_decal_image_create_rgba8(st->r3d, N, N, alb, nrm, orm, &st->decal_images[kind]) != SAGE_OK) {
+            st->decal_images[kind] = 0u;
+        }
+    }
+    sage_free(NULL, alb);
+}
+
+/* Streams one mesh's triangles through an area-weighted reservoir of decal
+ * placements on surfaces within 30 m of a camera preset. */
+static void bistro_sample_decals(BistroState* st, const SageMeshVertex* verts, const uint32_t* indices,
+                                 uint32_t index_count) {
+    for (uint32_t t = 0u; t + 2u < index_count; t += 3u) {
+        const float* p0 = verts[indices[t]].position;
+        const float* p1 = verts[indices[t + 1u]].position;
+        const float* p2 = verts[indices[t + 2u]].position;
+        float e1[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
+        float e2[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
+        float n[3] = { e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] };
+        float nl = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        float area = 0.5f * nl;
+        if (area < 0.05f) continue;
+        float c[3] = { (p0[0] + p1[0] + p2[0]) / 3.0f, (p0[1] + p1[1] + p2[1]) / 3.0f, (p0[2] + p1[2] + p2[2]) / 3.0f };
+        int near_cam = 0;
+        for (uint32_t k = 0u; k < st->header.camera_count && !near_cam; ++k) {
+            const float* cp = st->header.cameras[k].position;
+            float dx = c[0] - cp[0], dy = c[1] - cp[1], dz = c[2] - cp[2];
+            near_cam = (dx * dx + dy * dy + dz * dz) < 30.0f * 30.0f;
+        }
+        if (!near_cam) continue;
+        /* Accept with probability ~ area, then reservoir-sample the accepted stream. */
+        if (next_rand01(&st->rng_state) > area / 2.0f) continue;
+        uint32_t slot = st->decal_seen < st->decal_target
+                            ? st->decal_seen
+                            : (uint32_t)(next_rand01(&st->rng_state) * (float)(st->decal_seen + 1u));
+        st->decal_seen++;
+        if (slot >= st->decal_target) continue;
+        n[0] /= nl; n[1] /= nl; n[2] /= nl;
+        SageR3dDecal d = sage_r3d_decal_default();
+        std::memcpy(d.position, c, sizeof(c));
+        /* Shortest arc +Y -> n, then a random yaw about the surface normal. */
+        float q_al[4];
+        if (n[1] < -0.9999f) {
+            q_al[0] = 1.0f; q_al[1] = 0.0f; q_al[2] = 0.0f; q_al[3] = 0.0f;
+        } else {
+            float w = 1.0f + n[1];
+            float ql = std::sqrt(n[2] * n[2] + n[0] * n[0] + w * w);
+            q_al[0] = n[2] / ql; q_al[1] = 0.0f; q_al[2] = -n[0] / ql; q_al[3] = w / ql;
+        }
+        float yaw = next_rand01(&st->rng_state) * 6.2831853f;
+        float qy[4] = { 0.0f, std::sin(0.5f * yaw), 0.0f, std::cos(0.5f * yaw) };
+        d.rotation_xyzw[0] = q_al[3] * qy[0] + q_al[0] * qy[3] + q_al[1] * qy[2] - q_al[2] * qy[1];
+        d.rotation_xyzw[1] = q_al[3] * qy[1] - q_al[0] * qy[2] + q_al[1] * qy[3] + q_al[2] * qy[0];
+        d.rotation_xyzw[2] = q_al[3] * qy[2] + q_al[0] * qy[1] - q_al[1] * qy[0] + q_al[2] * qy[3];
+        d.rotation_xyzw[3] = q_al[3] * qy[3] - q_al[0] * qy[0] - q_al[1] * qy[1] - q_al[2] * qy[2];
+        float sz = 0.5f + next_rand01(&st->rng_state) * 1.1f;
+        uint32_t kind = (uint32_t)(next_rand01(&st->rng_state) * 4.0f) & 3u;
+        d.size[0] = sz;
+        d.size[1] = 0.4f;
+        d.size[2] = kind == 2u ? sz * 1.8f : sz;
+        d.image = st->decal_images[kind];
+        static const float pal[4][3] = { {0.55f, 0.5f, 0.45f}, {0.95f, 0.92f, 0.85f}, {0.4f, 0.4f, 0.4f}, {0.6f, 0.6f, 0.62f} };
+        std::memcpy(d.tint, pal[kind], sizeof(pal[kind]));
+        d.opacity = 0.9f;
+        d.priority = (int32_t)kind;
+        st->decals[slot] = d;
+        if (slot + 1u > st->decal_count) st->decal_count = slot + 1u;
+    }
+}
+
 static SageResult load_bistro_scene(BistroState* st, SageApp* app, SageVfs* vfs) {
     uint64_t t0 = sage_platform_time_ns(st->platform);
     uint8_t* file_bytes = NULL;
@@ -677,6 +823,9 @@ static SageResult load_bistro_scene(BistroState* st, SageApp* app, SageVfs* vfs)
                 if (rt.mat.roughness > 0.14f) rt.mat.roughness = 0.10f;
             }
             rt.tri_count = me.index_count / 3u;
+            if (st->decals && !rt.is_glass && rt.mat.alpha_cutoff <= 0.01f) {
+                bistro_sample_decals(st, verts, indices, me.index_count);
+            }
 
             /* Fallback only if offline-baked SAGEPAK2 collider pack is absent */
             if (phys && world && !st->phys_prebaked && !st->bench_mode &&
@@ -816,6 +965,11 @@ static void submit_bistro_scene(BistroState* st, SageApp* app) {
                                    (st->shadows_enabled && rt.cast_shadow) ? 1 : 0);
     }
 
+    /* M25 --decals=N: clustered projected decals, evaluated inside the PBR pass */
+    for (uint32_t i = 0u; i < st->decal_count; ++i) {
+        (void)sage_r3d_submit_decal(st->r3d, &st->decals[i]);
+    }
+
     /* Submit falling rain streaks & cobblestone splashes from sage_vfx */
     if (st->vfx && st->m_unit_box != SAGE_R3D_INVALID_MESH && st->weather_mode >= 1) {
         sage_vfx_submit_render3d(st->vfx, sage_app_world(app), st->r3d, st->m_unit_box);
@@ -879,6 +1033,14 @@ static void bistro_export_frame(BistroState* st, SageApp* app) {
             std::fprintf(stderr, "export: readback failed\n");
             return;
         }
+        {   /* M25 benchmarks: exported frames are rendered and read back one by one,
+             * so they feed the same GPU-time accounting as the HUD path and
+             * --export-shot runs print a full benchmark report. */
+            SageRender3DStats xs;
+            sage_r3d_get_stats(st->r3d, &xs);
+            st->sum_gpu_ms += xs.gpu_time_ms;
+            st->frames_rendered++;
+        }
         for (size_t i = 0; i < px; ++i) {
             st->export_acc[i] += (float)st->export_px[i] / (float)acc;
         }
@@ -927,6 +1089,8 @@ extern "C" SageResult bistro_gpu_render(SageApp* app, SageGpuDevice*, int32_t w,
         sage_r3d_get_stats(st->r3d, &stats);
         st->sum_gpu_ms += stats.gpu_time_ms;
         st->sum_tris_drawn += (double)stats.triangles_drawn;
+        st->sum_decals_visible += (double)stats.decals_visible;
+        st->sum_decal_entries += (double)stats.decal_cluster_entries;
         st->sum_draw_calls += (double)stats.draw_calls;
         st->frames_rendered++;
     }
@@ -1306,6 +1470,12 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
     SageWaterConfig wcfg = sage_water_config_default();
     wcfg.enabled = 0;
     st->vfx = sage_vfx_create(&wcfg, NULL);
+    if (st->vfx && gpu) (void)sage_vfx_create_decal_images(st->vfx, st->r3d);
+    if (st->decal_target > 0u) {
+        if (st->decal_target > SAGE_R3D_MAX_DECALS) st->decal_target = SAGE_R3D_MAX_DECALS;
+        st->decals = static_cast<SageR3dDecal*>(sage_calloc(NULL, st->decal_target, sizeof(SageR3dDecal)));
+        if (gpu) bistro_create_decal_images(st);
+    }
 
     /* Load baked SAGEBST1 v2 Bistro geometry, BC5 normal maps, HDR IBL & Jolt colliders */
     SageResult lr = load_bistro_scene(st, app, vfs);
@@ -1313,6 +1483,10 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
 
     bistro_apply_quality(st);
     apply_camera_preset(st, 0);
+    if (st->decal_target > 0u) {
+        std::printf("Decals: %u placed on surfaces near the %u camera presets (%u candidates)\n",
+                    st->decal_count, st->header.camera_count, st->decal_seen);
+    }
 
     /* Create Jolt grounded character controller for Walk Mode (toggled with F) */
     if (sage_app_physics(app) && st->collider_mesh_count > 0u) {
@@ -1391,6 +1565,14 @@ extern "C" void bistro_shutdown(SageApp* app, void* ud) {
                     avg_tris / 1e6, mtris_per_sec, avg_draws);
         std::printf("  VRAM Used:      %.1f MiB / %.0f MiB budget\n",
                     vram_mb, (double)last_stats.vram_budget_bytes / (1024.0 * 1024.0));
+        std::printf("  Render Passes:  %u per frame\n", last_stats.render_passes);
+        if (st->decal_count > 0u) {
+            std::printf("  Decals:         %u submitted | %.1f visible/frame | %.0f cluster entries/frame | "
+                        "max %u per cluster, %u clusters overflowed (last frame)\n",
+                        last_stats.decals_submitted, st->sum_decals_visible / frames,
+                        st->sum_decal_entries / frames, last_stats.decal_max_per_cluster,
+                        last_stats.decal_clusters_overflowed);
+        }
         if (st->quality_preset >= 0) {
             std::printf("  Quality:        %u switches, %u reallocations, targets %.1f MiB\n",
                         last_stats.quality_switches, last_stats.quality_reallocations,
@@ -1439,6 +1621,7 @@ extern "C" void bistro_shutdown(SageApp* app, void* ud) {
     sage_material_lib_destroy(st->mat_lib);
     sage_free(NULL, st->meshes);
     sage_free(NULL, st->textures);
+    sage_free(NULL, st->decals);
     sage_r3d_destroy(st->r3d);
     sage_probe_volume_destroy(st->probe_volume);
     sage_sky_destroy(st->sky);
@@ -1469,6 +1652,7 @@ int main(int argc, char** argv) {
     int32_t prepass_enabled = -1; /* -1 = auto (TBDR HSR single-pass on Apple/Mali, pre-pass on IMR) */
     int32_t lights_enabled = 1;
     int32_t glass_enabled = 1;
+    uint32_t decal_target = 0u;
     int vsync_explicit = 0;
     int quality_preset = -1;
     float quality_cycle_s = 0.0f;
@@ -1575,6 +1759,8 @@ int main(int argc, char** argv) {
             export_fps = (float)std::atof(argv[i] + 13);
         } else if (std::strncmp(argv[i], "--accumulate=", 13) == 0) {
             export_accum = std::atoi(argv[i] + 13);
+        } else if (std::strncmp(argv[i], "--decals=", 9) == 0) {
+            decal_target = (uint32_t)std::atoi(argv[i] + 9);
         } else if (std::strncmp(argv[i], "--bench-seconds=", 16) == 0) {
             app_cfg.bench_seconds = std::atof(argv[i] + 16);
         } else if (std::strncmp(argv[i], "--backend=", 10) == 0) {
@@ -1658,6 +1844,7 @@ int main(int argc, char** argv) {
     state.prepass_enabled = prepass_enabled;
     state.lights_enabled = lights_enabled;
     state.glass_enabled = glass_enabled;
+    state.decal_target = decal_target;
     state.quality_preset = quality_preset;
     state.quality_cycle_s = quality_cycle_s;
     state.dynres_off = dynres_off;

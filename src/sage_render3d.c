@@ -14,6 +14,8 @@
 #define SAGE_R3D_MAX_BATCH_UBOS 768u
 #define SAGE_R3D_MAX_FRAME_MATERIALS 64u
 
+static void quat_rot_v3(const float q[4], const float v[3], float out[3]);
+
 /* =========================================================================
  * Pure-C99 3D Math & 6-Plane Frustum Culling
  * =========================================================================*/
@@ -260,6 +262,10 @@ typedef struct SageR3DFrameUbo {
     float probe_refl_min[4];    /* xyz = box min, w = 1 when a local probe is active */
     float probe_refl_max[4];    /* xyz = box max, w = intensity */
     float probe_refl_capture[4];/* xyz = capture position, w = box blend weight */
+    /* M25 clustered decals (matches the PBR shader). */
+    float decal_grid[4];   /* xyz = cluster counts, w = 1 when decals are evaluated this frame */
+    float decal_depth[4];  /* x = near, y = far, z = slices / ln(far/near), w = ln(near) */
+    float decal_layout[4]; /* x = cluster header texel, y = index list texel, z = data width, w = atlas pages */
 } SageR3DFrameUbo;
 
 typedef struct SageSkyGpuUbo {
@@ -627,6 +633,26 @@ struct SageRender3D {
     int32_t sky_alloc_w, sky_alloc_h;
     int32_t trans_alloc_w, trans_alloc_h;
 
+    /* M25 projected decals: per-frame submissions, CPU cluster binning into an
+     * RGBA32F data texture and a three-page RGBA8 atlas (albedo, normal, ORM). */
+    SageR3dDecal* decals;
+    uint32_t decal_count;
+    uint32_t submit_layers;
+    float* decal_data;              /* CPU copy of the data texture (RGBA32F) */
+    float* decal_data_prev;         /* Last uploaded contents (skip unchanged uploads) */
+    uint32_t decal_data_rows;       /* Rows allocated in decal_data / tex_decal_data */
+    uint32_t decal_data_prev_texels;
+    uint32_t* decal_scratch;        /* Sorting + per-cluster counters */
+    int32_t* decal_ranges;          /* Per visible decal cluster range (x0,x1,y0,y1,z0,z1) */
+    SageGpuTexture tex_decal_data;
+    SageGpuTexture tex_decal_atlas;
+    uint8_t* decal_atlas;           /* CPU mip 0: PAGE x 3*PAGE RGBA8 */
+    int decal_atlas_dirty;
+    uint32_t decal_image_count;
+    float decal_image_rect[SAGE_R3D_MAX_DECAL_IMAGES][4]; /* u0, v0, du, dv inside the albedo page */
+    uint8_t decal_image_pages[SAGE_R3D_MAX_DECAL_IMAGES]; /* bit 0 = normal page, bit 1 = ORM page */
+    uint32_t atlas_shelf_x, atlas_shelf_y, atlas_shelf_h;
+
     SageRender3DStats stats;
 };
 
@@ -759,6 +785,7 @@ SageSunLight3D sage_r3d_sun_default(void) {
 
 SagePostConfig3D sage_r3d_post_default(void) {
     SagePostConfig3D p;
+    memset(&p, 0, sizeof(p)); /* M23 lens fields (grain / CA / letterbox) default off, never stack garbage */
     p.tonemap = SAGE_TONEMAP_ACES;
     p.exposure = 1.05f;
     p.bloom_threshold = 1.15f;
@@ -1309,6 +1336,7 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
     memset(r3d, 0, sizeof(*r3d));
     r3d->allocator = alloc;
     r3d->frame_seed = -1;
+    r3d->submit_layers = SAGE_R3D_LAYER_WORLD;
     r3d->gpu = gpu;
     r3d->cfg = config ? *config : sage_r3d_config_default();
     if (r3d->cfg.shadow_map_size <= 0) r3d->cfg.shadow_map_size = 1024;
@@ -1722,8 +1750,9 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
     }
 
     /* Pipeline 2: Forward+ Opaque PBR (NO discard -> hardware Early-Z / Metal HSR / Mali FPK!)
-     * Bindings: UBOs 0 (frame), 1 (batch), 2 (M16 material table); Textures 3..14
-     * (11 core samplers + M24 probe SH/depth atlases and the local reflection probe). */
+     * Bindings: UBOs 0 (frame), 1 (batch), 2 (M16 material table); Textures 3..16
+     * (11 core samplers + M24 probe SH/depth atlases and the local reflection probe
+     * + M25 decal data and atlas: 14 sampled textures, within GLES/Metal's 16). */
     pd.vertex_shader = r3d->sh_pbr_vs;
     pd.fragment_shader = r3d->sh_pbr_fs;
     pd.render_pass = r3d->rp_hdr;
@@ -1734,7 +1763,7 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
     pd.color_write_disable = 0;
     pd.blend_enable = 0;
     pd.uniform_buffer_count = 3u;
-    pd.sampled_texture_count = 12u;
+    pd.sampled_texture_count = 14u;
     if (sage_gpu_graphics_pipeline_create(gpu, &pd, &r3d->pipe_pbr) != SAGE_OK) {
         sage_r3d_destroy(r3d);
         return NULL;
@@ -2124,6 +2153,8 @@ void sage_r3d_destroy(SageRender3D* r3d) {
         sage_gpu_texture_destroy(r3d->gpu, r3d->tex_probe_sh);
         sage_gpu_texture_destroy(r3d->gpu, r3d->tex_probe_depth);
         sage_gpu_texture_destroy(r3d->gpu, r3d->tex_refl_rad);
+        sage_gpu_texture_destroy(r3d->gpu, r3d->tex_decal_data);
+        sage_gpu_texture_destroy(r3d->gpu, r3d->tex_decal_atlas);
         sage_gpu_sampler_destroy(r3d->gpu, r3d->samp_linear);
         sage_gpu_sampler_destroy(r3d->gpu, r3d->samp_repeat);
         sage_gpu_sampler_destroy(r3d->gpu, r3d->samp_shadow);
@@ -2202,6 +2233,12 @@ void sage_r3d_destroy(SageRender3D* r3d) {
 
     sage_free(&alloc, r3d->items);
     sage_free(&alloc, r3d->debug_verts);
+    sage_free(&alloc, r3d->decals);
+    sage_free(&alloc, r3d->decal_data);
+    sage_free(&alloc, r3d->decal_data_prev);
+    sage_free(&alloc, r3d->decal_scratch);
+    sage_free(&alloc, r3d->decal_ranges);
+    sage_free(&alloc, r3d->decal_atlas);
     sage_free(&alloc, r3d);
 }
 
@@ -2671,6 +2708,9 @@ void sage_r3d_begin_scene(SageRender3D* r3d,
     r3d->stats.instances_culled = 0u;
     r3d->stats.triangles_drawn = 0u;
     r3d->stats.debug_lines = 0u;
+    r3d->decal_count = 0u;
+    r3d->stats.decals_submitted = 0u;
+    r3d->submit_layers = SAGE_R3D_LAYER_WORLD;
 
     aspect = (r3d->cfg.height > 0) ? ((float)r3d->cfg.width / (float)r3d->cfg.height) : (16.0f / 9.0f);
     sage_mat4_look_at(r3d->camera.position, r3d->camera.target, r3d->camera.up, &view);
@@ -2942,6 +2982,13 @@ static float r3d_probe_f16_sanitize(float v) {
     return v;
 }
 
+/* M25 pass accounting: every render pass sage_r3d_render() begins goes through here. */
+static SageResult r3d_begin_pass(SageRender3D* r3d, const SageGpuRenderPassBegin* rpb) {
+    SageResult res = sage_gpu_cmd_begin_render_pass(r3d->gpu, rpb);
+    if (res == SAGE_OK) r3d->stats.render_passes++;
+    return res;
+}
+
 static SageResult r3d_bind_probe_textures(SageRender3D* r3d) {
     SageGpuTexture sh = r3d->tex_probe_sh != SAGE_GPU_INVALID_HANDLE
                             ? r3d->tex_probe_sh : r3d->tex_white;
@@ -2956,6 +3003,580 @@ static SageResult r3d_bind_probe_textures(SageRender3D* r3d) {
         sage_gpu_cmd_bind_texture(r3d->gpu, 14u, refl, r3d->samp_linear) != SAGE_OK) {
         return SAGE_ERR_RENDER;
     }
+    /* M25: decal data (texelFetch, nearest) and atlas (trilinear, explicit gradients),
+     * bound with every PBR pipeline that binds the probe textures. */
+    if (sage_gpu_cmd_bind_texture(r3d->gpu, 15u,
+                                  r3d->tex_decal_data != SAGE_GPU_INVALID_HANDLE ? r3d->tex_decal_data : r3d->tex_white,
+                                  r3d->samp_shadow) != SAGE_OK ||
+        sage_gpu_cmd_bind_texture(r3d->gpu, 16u,
+                                  r3d->tex_decal_atlas != SAGE_GPU_INVALID_HANDLE ? r3d->tex_decal_atlas : r3d->tex_white,
+                                  r3d->samp_linear) != SAGE_OK) {
+        return SAGE_ERR_RENDER;
+    }
+    return SAGE_OK;
+}
+
+/* =========================================================================
+ * M25 Projected PBR Decals
+ *
+ * Per frame, visible decals are binned on the CPU into a view-space cluster
+ * grid (16 x 9 screen tiles x 24 logarithmic depth slices) and written into
+ * one RGBA32F data texture that the forward PBR shader reads with texelFetch:
+ *
+ *   [0, n*8)              decal records, 8 texels each:
+ *                           0..2  world -> unit-box rows (local in [-0.5, 0.5]^3)
+ *                           3     atlas rect (u0, v0, du, dv) in the albedo page
+ *                           4     tint rgb, opacity
+ *                           5     roughness, metallic, normal strength, flags
+ *                                 (channels bits 0..4, normal page 5, ORM page 6,
+ *                                  textured 7, layer mask bits 8..15)
+ *                           6     cos(fade start), cos(fade end), edge fade, 0
+ *                           7     reserved
+ *   [hdr, hdr + clusters) cluster headers (offset, count)
+ *   [list, ...)           packed decal indices, 4 per texel
+ *
+ * Each cluster list is stored highest priority first; the shader walks it
+ * backwards so higher priorities blend last. Overflowing clusters keep their
+ * SAGE_R3D_DECALS_PER_CLUSTER highest-priority decals.
+ * =========================================================================*/
+#define R3D_DECAL_TEXELS 8u
+#define R3D_DECAL_DATA_WIDTH 1024u
+#define R3D_DECAL_GUTTER 16u
+#define R3D_DECAL_CLUSTERS (SAGE_R3D_DECAL_CLUSTERS_X * SAGE_R3D_DECAL_CLUSTERS_Y * SAGE_R3D_DECAL_CLUSTERS_Z)
+#define R3D_DECAL_FLAG_HAS_NORMAL 32u
+#define R3D_DECAL_FLAG_HAS_ORM 64u
+#define R3D_DECAL_FLAG_TEXTURED 128u
+
+SageR3dDecal sage_r3d_decal_default(void) {
+    SageR3dDecal d;
+    memset(&d, 0, sizeof(d));
+    d.rotation_xyzw[3] = 1.0f;
+    d.size[0] = d.size[1] = d.size[2] = 1.0f;
+    d.tint[0] = d.tint[1] = d.tint[2] = 1.0f;
+    d.opacity = 1.0f;
+    d.roughness = 0.8f;
+    d.metallic = 0.0f;
+    d.normal_strength = 1.0f;
+    d.channels = SAGE_R3D_DECAL_ALL_CHANNELS;
+    d.angle_fade_start_deg = 60.0f;
+    d.angle_fade_end_deg = 80.0f;
+    d.edge_fade = 0.25f;
+    d.priority = 0;
+    d.layer_mask = SAGE_R3D_LAYER_WORLD | SAGE_R3D_LAYER_DYNAMIC;
+    return d;
+}
+
+void sage_r3d_set_submit_layers(SageRender3D* r3d, uint32_t layers) {
+    if (!r3d) return;
+    r3d->submit_layers = layers & 0xFFu;
+}
+
+static void r3d_decal_atlas_reset_pages(SageRender3D* r3d) {
+    const size_t page_px = (size_t)SAGE_R3D_DECAL_ATLAS_PAGE * (size_t)SAGE_R3D_DECAL_ATLAS_PAGE;
+    uint8_t* p = r3d->decal_atlas;
+    size_t i;
+    memset(p, 0, page_px * 4u); /* Albedo page: transparent */
+    for (i = 0u; i < page_px; ++i) { /* Normal page: flat +Z */
+        uint8_t* q = p + (page_px + i) * 4u;
+        q[0] = 128u; q[1] = 128u; q[2] = 255u; q[3] = 255u;
+    }
+    memset(p + page_px * 8u, 255, page_px * 4u); /* ORM page: AO 1, rough 1, metal 1 */
+}
+
+static void r3d_decal_blit_page(uint8_t* atlas, uint32_t page, uint32_t x, uint32_t y,
+                                uint32_t w, uint32_t h, const uint8_t* src) {
+    const uint32_t A = SAGE_R3D_DECAL_ATLAS_PAGE;
+    const uint32_t G = R3D_DECAL_GUTTER;
+    uint32_t dy, dx;
+    /* The image plus a G-pixel replicated border so filtered mips never read a neighbour. */
+    for (dy = 0u; dy < h + 2u * G; ++dy) {
+        int32_t sy = (int32_t)dy - (int32_t)G;
+        uint32_t ay = y - G + dy;
+        if (sy < 0) sy = 0;
+        if (sy >= (int32_t)h) sy = (int32_t)h - 1;
+        if (ay >= A) continue;
+        for (dx = 0u; dx < w + 2u * G; ++dx) {
+            int32_t sx = (int32_t)dx - (int32_t)G;
+            uint32_t ax = x - G + dx;
+            const uint8_t* s;
+            uint8_t* d;
+            if (sx < 0) sx = 0;
+            if (sx >= (int32_t)w) sx = (int32_t)w - 1;
+            if (ax >= A) continue;
+            s = src + ((size_t)sy * w + (size_t)sx) * 4u;
+            d = atlas + (((size_t)page * A + ay) * A + ax) * 4u;
+            d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
+        }
+    }
+}
+
+SageResult sage_r3d_decal_image_create_rgba8(SageRender3D* r3d,
+                                             uint32_t width,
+                                             uint32_t height,
+                                             const uint8_t* albedo_rgba8,
+                                             const uint8_t* normal_rgba8,
+                                             const uint8_t* orm_rgba8,
+                                             SageR3dDecalImage* out_image) {
+    const uint32_t A = SAGE_R3D_DECAL_ATLAS_PAGE;
+    const uint32_t G = R3D_DECAL_GUTTER;
+    uint32_t pw, ph, x, y, idx;
+    if (!r3d || width == 0u || height == 0u || !albedo_rgba8 || !out_image) return SAGE_ERR_ARGUMENT;
+    if (r3d->decal_image_count >= SAGE_R3D_MAX_DECAL_IMAGES) return SAGE_ERR_LIMIT;
+    pw = ((width + 15u) & ~15u) + 2u * G;
+    ph = ((height + 15u) & ~15u) + 2u * G;
+    if (pw > A || ph > A) return SAGE_ERR_LIMIT;
+    if (r3d->atlas_shelf_x + pw > A) {
+        r3d->atlas_shelf_y += r3d->atlas_shelf_h;
+        r3d->atlas_shelf_x = 0u;
+        r3d->atlas_shelf_h = 0u;
+    }
+    if (r3d->atlas_shelf_y + ph > A) return SAGE_ERR_LIMIT;
+    if (!r3d->decal_atlas) {
+        r3d->decal_atlas = (uint8_t*)sage_alloc(&r3d->allocator, (size_t)A * (size_t)A * 3u * 4u);
+        if (!r3d->decal_atlas) return SAGE_ERR_NOMEM;
+        r3d_decal_atlas_reset_pages(r3d);
+    }
+    x = r3d->atlas_shelf_x + G;
+    y = r3d->atlas_shelf_y + G;
+    r3d_decal_blit_page(r3d->decal_atlas, 0u, x, y, width, height, albedo_rgba8);
+    if (normal_rgba8) r3d_decal_blit_page(r3d->decal_atlas, 1u, x, y, width, height, normal_rgba8);
+    if (orm_rgba8) r3d_decal_blit_page(r3d->decal_atlas, 2u, x, y, width, height, orm_rgba8);
+    r3d->atlas_shelf_x += pw;
+    if (ph > r3d->atlas_shelf_h) r3d->atlas_shelf_h = ph;
+
+    idx = r3d->decal_image_count++;
+    r3d->decal_image_rect[idx][0] = (float)x / (float)A;
+    r3d->decal_image_rect[idx][1] = (float)y / (float)(3u * A);
+    r3d->decal_image_rect[idx][2] = (float)width / (float)A;
+    r3d->decal_image_rect[idx][3] = (float)height / (float)(3u * A);
+    r3d->decal_image_pages[idx] = (uint8_t)((normal_rgba8 ? 1u : 0u) | (orm_rgba8 ? 2u : 0u));
+    r3d->decal_atlas_dirty = 1;
+    *out_image = idx + 1u;
+    return SAGE_OK;
+}
+
+static SageResult r3d_decal_asset_rgba8(const SageTextureAssetView* v, uint32_t w, uint32_t h,
+                                        const uint8_t** out) {
+    size_t sz = 0u;
+    *out = NULL;
+    if (!v) return SAGE_OK;
+    if (v->mip_count == 0u || v->mips[0].width != w || v->mips[0].height != h) return SAGE_ERR_ARGUMENT;
+    /* Only the uncompressed variant can be repacked into the atlas: an ASTC/BCn-only
+     * SAGETEX1 has no RGBA8 mip and is rejected as unsupported. */
+    if (v->rgba_format != SAGE_GPU_FORMAT_RGBA8_UNORM ||
+        sage_asset_texture_get_mip(v, 0u, SAGE_GPU_FORMAT_RGBA8_UNORM, out, &sz) != SAGE_OK ||
+        sz < (size_t)w * (size_t)h * 4u) {
+        *out = NULL;
+        return SAGE_ERR_UNSUPPORTED;
+    }
+    return SAGE_OK;
+}
+
+SageResult sage_r3d_decal_image_create_from_assets(SageRender3D* r3d,
+                                                   const SageTextureAssetView* albedo,
+                                                   const SageTextureAssetView* normal,
+                                                   const SageTextureAssetView* orm,
+                                                   SageR3dDecalImage* out_image) {
+    const uint8_t *a = NULL, *n = NULL, *o = NULL;
+    uint32_t w, h;
+    SageResult res;
+    if (!r3d || !albedo || !out_image || albedo->mip_count == 0u) return SAGE_ERR_ARGUMENT;
+    w = albedo->mips[0].width;
+    h = albedo->mips[0].height;
+    if ((res = r3d_decal_asset_rgba8(albedo, w, h, &a)) != SAGE_OK) return res;
+    if ((res = r3d_decal_asset_rgba8(normal, w, h, &n)) != SAGE_OK) return res;
+    if ((res = r3d_decal_asset_rgba8(orm, w, h, &o)) != SAGE_OK) return res;
+    return sage_r3d_decal_image_create_rgba8(r3d, w, h, a, n, o, out_image);
+}
+
+void sage_r3d_decal_images_clear(SageRender3D* r3d) {
+    if (!r3d) return;
+    r3d->decal_image_count = 0u;
+    r3d->atlas_shelf_x = r3d->atlas_shelf_y = r3d->atlas_shelf_h = 0u;
+    if (r3d->decal_atlas) {
+        r3d_decal_atlas_reset_pages(r3d);
+        r3d->decal_atlas_dirty = 1;
+    }
+}
+
+SageResult sage_r3d_decal_apply_material(const SageMaterialDesc* material, SageR3dDecal* io_decal) {
+    SageMaterialDesc m;
+    if (!material || !io_decal || (material->shading_flags & SAGE_MAT_FLAG_DECAL) == 0u) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    m = *material;
+    sage_material_sanitize(&m);
+    io_decal->tint[0] = m.base_color[0] * m.base_weight;
+    io_decal->tint[1] = m.base_color[1] * m.base_weight;
+    io_decal->tint[2] = m.base_color[2] * m.base_weight;
+    io_decal->opacity = m.opacity;
+    io_decal->roughness = m.roughness;
+    io_decal->metallic = m.metallic;
+    io_decal->normal_strength = m.normal_scale < 0.0f ? 0.0f : (m.normal_scale > 1.0f ? 1.0f : m.normal_scale);
+    return SAGE_OK;
+}
+
+static int r3d_finite3(const float v[3]) {
+    return v[0] == v[0] && v[1] == v[1] && v[2] == v[2] &&
+           fabsf(v[0]) < 1e30f && fabsf(v[1]) < 1e30f && fabsf(v[2]) < 1e30f;
+}
+
+SageResult sage_r3d_submit_decal(SageRender3D* r3d, const SageR3dDecal* decal) {
+    if (!r3d || !decal) return SAGE_ERR_ARGUMENT;
+    if (!r3d_finite3(decal->position) || !r3d_finite3(decal->size) ||
+        !(decal->size[0] > 0.0f) || !(decal->size[1] > 0.0f) || !(decal->size[2] > 0.0f) ||
+        decal->image > r3d->decal_image_count) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    if (!r3d->decals) {
+        r3d->decals = (SageR3dDecal*)sage_alloc(&r3d->allocator, SAGE_R3D_MAX_DECALS * sizeof(SageR3dDecal));
+        if (!r3d->decals) return SAGE_ERR_NOMEM;
+    }
+    if (r3d->decal_count >= SAGE_R3D_MAX_DECALS) return SAGE_ERR_LIMIT;
+    r3d->decals[r3d->decal_count++] = *decal;
+    r3d->stats.decals_submitted++;
+    return SAGE_OK;
+}
+
+static void r3d_mat4_xform(const SageMat4* m, const float p[3], float out[4]) {
+    int r;
+    for (r = 0; r < 4; ++r) {
+        out[r] = m->m[r] * p[0] + m->m[4 + r] * p[1] + m->m[8 + r] * p[2] + m->m[12 + r];
+    }
+}
+
+static int32_t r3d_clampi(int32_t v, int32_t lo, int32_t hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static float r3d_clampf(float v, float lo, float hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static int r3d_decal_before(const SageR3dDecal* decals, uint32_t a, uint32_t b) {
+    if (decals[a].priority != decals[b].priority) return decals[a].priority < decals[b].priority;
+    return a < b;
+}
+
+/* Grows the CPU data buffers and GPU data texture to `rows` (rounded up to 8). */
+static SageResult r3d_decal_ensure_rows(SageRender3D* r3d, uint32_t rows, int* recreated) {
+    size_t floats;
+    float* nd;
+    float* np;
+    *recreated = 0;
+    if (rows <= r3d->decal_data_rows && r3d->decal_data) return SAGE_OK;
+    rows = (rows + 7u) & ~7u;
+    floats = (size_t)rows * R3D_DECAL_DATA_WIDTH * 4u;
+    nd = (float*)sage_alloc(&r3d->allocator, floats * sizeof(float));
+    np = (float*)sage_alloc(&r3d->allocator, floats * sizeof(float));
+    if (!nd || !np) {
+        sage_free(&r3d->allocator, nd);
+        sage_free(&r3d->allocator, np);
+        return SAGE_ERR_NOMEM;
+    }
+    memset(nd, 0, floats * sizeof(float));
+    memset(np, 0, floats * sizeof(float));
+    sage_free(&r3d->allocator, r3d->decal_data);
+    sage_free(&r3d->allocator, r3d->decal_data_prev);
+    r3d->decal_data = nd;
+    r3d->decal_data_prev = np;
+    r3d->decal_data_rows = rows;
+    r3d->decal_data_prev_texels = 0u;
+    if (r3d->tex_decal_data != SAGE_GPU_INVALID_HANDLE) {
+        sage_gpu_texture_destroy(r3d->gpu, r3d->tex_decal_data);
+        r3d->tex_decal_data = SAGE_GPU_INVALID_HANDLE;
+    }
+    {
+        SageGpuTextureDesc td;
+        memset(&td, 0, sizeof(td));
+        td.width = R3D_DECAL_DATA_WIDTH;
+        td.height = rows;
+        td.mip_levels = 1u;
+        td.format = SAGE_GPU_FORMAT_RGBA32_FLOAT;
+        td.usage = SAGE_GPU_TEXTURE_SAMPLED | SAGE_GPU_TEXTURE_TRANSFER_DST;
+        if (sage_gpu_texture_create(r3d->gpu, &td, &r3d->tex_decal_data) != SAGE_OK) {
+            r3d->tex_decal_data = SAGE_GPU_INVALID_HANDLE;
+            return SAGE_ERR_RENDER;
+        }
+    }
+    *recreated = 1;
+    return SAGE_OK;
+}
+
+static SageResult r3d_decal_upload_atlas(SageRender3D* r3d) {
+    const uint32_t A = SAGE_R3D_DECAL_ATLAS_PAGE;
+    size_t bytes = (size_t)A * (size_t)A * 3u * 4u;
+    if (!r3d->decal_atlas || !r3d->decal_atlas_dirty) return SAGE_OK;
+    if (r3d->tex_decal_atlas == SAGE_GPU_INVALID_HANDLE) {
+        SageGpuTextureDesc td;
+        memset(&td, 0, sizeof(td));
+        td.width = A;
+        td.height = 3u * A;
+        td.mip_levels = compute_mip_levels(A, 3u * A);
+        td.format = SAGE_GPU_FORMAT_RGBA8_UNORM;
+        td.usage = SAGE_GPU_TEXTURE_SAMPLED | SAGE_GPU_TEXTURE_TRANSFER_DST | SAGE_GPU_TEXTURE_TRANSFER_SRC;
+        if (sage_gpu_texture_create(r3d->gpu, &td, &r3d->tex_decal_atlas) != SAGE_OK) {
+            r3d->tex_decal_atlas = SAGE_GPU_INVALID_HANDLE;
+            return SAGE_ERR_RENDER;
+        }
+    }
+    /* Whole re-upload; the backend builds the box-filtered mip chain (16-pixel
+     * aligned images and gutters keep mips 1..4 from bleeding across images). */
+    if (sage_gpu_texture_upload(r3d->gpu, r3d->tex_decal_atlas, r3d->decal_atlas, bytes) != SAGE_OK) {
+        return SAGE_ERR_RENDER;
+    }
+    r3d->decal_atlas_dirty = 0;
+    r3d->stats.decal_upload_bytes += (uint64_t)bytes;
+    return SAGE_OK;
+}
+
+/* Culls, sorts and bins this frame's decals, uploads the data texture when it
+ * changed, and fills the frame UBO decal fields. Runs before any pass is
+ * recorded, so it adds no render pass. */
+static SageResult r3d_decal_prepare(SageRender3D* r3d, SageR3DFrameUbo* fubo) {
+    const uint32_t CX = SAGE_R3D_DECAL_CLUSTERS_X;
+    const uint32_t CY = SAGE_R3D_DECAL_CLUSTERS_Y;
+    const uint32_t CZ = SAGE_R3D_DECAL_CLUSTERS_Z;
+    const uint32_t NC = R3D_DECAL_CLUSTERS;
+    const uint32_t W = R3D_DECAL_DATA_WIDTH;
+    uint32_t n = r3d->decal_count;
+    uint32_t nvis = 0u, total = 0u, i, k, c;
+    uint32_t *order, *perm, *counts, *cursor;
+    float nearp, farp, lnn, slice_scale, mx, my;
+    uint32_t hdr_base, list_base, texels, rows;
+    int recreated = 0;
+    float* data;
+
+    r3d->stats.decals_visible = 0u;
+    r3d->stats.decal_cluster_entries = 0u;
+    r3d->stats.decal_clusters_overflowed = 0u;
+    r3d->stats.decal_max_per_cluster = 0u;
+    r3d->stats.decal_upload_bytes = 0u;
+    if (r3d->is_ink || r3d->q_active.decals == (uint32_t)SAGE_R3D_DECALS_OFF || n == 0u) return SAGE_OK;
+    if (r3d_decal_upload_atlas(r3d) != SAGE_OK) return SAGE_ERR_RENDER;
+
+    if (!r3d->decal_scratch) {
+        r3d->decal_scratch = (uint32_t*)sage_alloc(&r3d->allocator,
+                                                   (2u * SAGE_R3D_MAX_DECALS + 2u * NC) * sizeof(uint32_t));
+        r3d->decal_ranges = (int32_t*)sage_alloc(&r3d->allocator, SAGE_R3D_MAX_DECALS * 6u * sizeof(int32_t));
+        if (!r3d->decal_scratch || !r3d->decal_ranges) return SAGE_ERR_NOMEM;
+    }
+    order = r3d->decal_scratch;
+    perm = order + SAGE_R3D_MAX_DECALS;
+    counts = perm + SAGE_R3D_MAX_DECALS;
+    cursor = counts + NC;
+
+    nearp = r3d->camera.near_plane > 1e-4f ? r3d->camera.near_plane : 0.1f;
+    farp = r3d->camera.far_plane > nearp * 2.0f ? r3d->camera.far_plane : nearp * 2.0f;
+    lnn = logf(nearp);
+    slice_scale = (float)CZ / logf(farp / nearp);
+    /* One-pixel margin in NDC covers the TAA sub-pixel jitter. */
+    mx = 2.0f / (float)(r3d->render_w > 0 ? r3d->render_w : 960);
+    my = 2.0f / (float)(r3d->render_h > 0 ? r3d->render_h : 540);
+
+    /* 1. Cull against the camera frustum and project each box to a cluster range. */
+    for (i = 0u; i < n; ++i) {
+        const SageR3dDecal* d = &r3d->decals[i];
+        float q[4], ql, ax[3][3], h[3], mn[3], mxw[3];
+        float wmin = 1e30f, wmax = -1e30f, x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+        int crosses = 0, cidx, j;
+        int32_t* r;
+        static const float unit[3][3] = { {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f} };
+        ql = sqrtf(d->rotation_xyzw[0] * d->rotation_xyzw[0] + d->rotation_xyzw[1] * d->rotation_xyzw[1] +
+                   d->rotation_xyzw[2] * d->rotation_xyzw[2] + d->rotation_xyzw[3] * d->rotation_xyzw[3]);
+        if (!(ql > 1e-8f)) { q[0] = q[1] = q[2] = 0.0f; q[3] = 1.0f; ql = 1.0f; }
+        else { q[0] = d->rotation_xyzw[0] / ql; q[1] = d->rotation_xyzw[1] / ql; q[2] = d->rotation_xyzw[2] / ql; q[3] = d->rotation_xyzw[3] / ql; }
+        for (j = 0; j < 3; ++j) {
+            quat_rot_v3(q, unit[j], ax[j]);
+            h[j] = 0.5f * d->size[j];
+        }
+        for (j = 0; j < 3; ++j) {
+            float e = fabsf(ax[0][j]) * h[0] + fabsf(ax[1][j]) * h[1] + fabsf(ax[2][j]) * h[2];
+            mn[j] = d->position[j] - e;
+            mxw[j] = d->position[j] + e;
+        }
+        if (!sage_frustum_intersects_aabb(&r3d->frustum, mn, mxw)) continue;
+        for (cidx = 0; cidx < 8; ++cidx) {
+            float p[3], clip[4];
+            float sx = (cidx & 1) ? 1.0f : -1.0f;
+            float sy = (cidx & 2) ? 1.0f : -1.0f;
+            float sz = (cidx & 4) ? 1.0f : -1.0f;
+            for (j = 0; j < 3; ++j) {
+                p[j] = d->position[j] + sx * h[0] * ax[0][j] + sy * h[1] * ax[1][j] + sz * h[2] * ax[2][j];
+            }
+            r3d_mat4_xform(&r3d->view_proj, p, clip);
+            if (clip[3] < wmin) wmin = clip[3];
+            if (clip[3] > wmax) wmax = clip[3];
+            if (clip[3] < nearp * 0.999f) {
+                crosses = 1;
+            } else {
+                float nx = clip[0] / clip[3], ny = clip[1] / clip[3];
+                if (nx < x0) x0 = nx;
+                if (nx > x1) x1 = nx;
+                if (ny < y0) y0 = ny;
+                if (ny > y1) y1 = ny;
+            }
+        }
+        if (wmax < nearp) continue;
+        r = &r3d->decal_ranges[nvis * 6u];
+        if (crosses) {
+            r[0] = 0; r[1] = (int32_t)CX - 1;
+            r[2] = 0; r[3] = (int32_t)CY - 1;
+            wmin = nearp;
+        } else {
+            if (x1 < -1.0f || x0 > 1.0f || y1 < -1.0f || y0 > 1.0f) continue;
+            r[0] = r3d_clampi((int32_t)floorf(((x0 - mx) * 0.5f + 0.5f) * (float)CX), 0, (int32_t)CX - 1);
+            r[1] = r3d_clampi((int32_t)floorf(((x1 + mx) * 0.5f + 0.5f) * (float)CX), 0, (int32_t)CX - 1);
+            r[2] = r3d_clampi((int32_t)floorf(((y0 - my) * 0.5f + 0.5f) * (float)CY), 0, (int32_t)CY - 1);
+            r[3] = r3d_clampi((int32_t)floorf(((y1 + my) * 0.5f + 0.5f) * (float)CY), 0, (int32_t)CY - 1);
+        }
+        r[4] = r3d_clampi((int32_t)floorf((logf(fmaxf(wmin * 0.995f, nearp)) - lnn) * slice_scale), 0, (int32_t)CZ - 1);
+        r[5] = r3d_clampi((int32_t)floorf((logf(fmaxf(wmax * 1.005f, nearp)) - lnn) * slice_scale), 0, (int32_t)CZ - 1);
+        order[nvis] = i;
+        perm[nvis] = nvis;
+        nvis++;
+    }
+    r3d->stats.decals_visible = nvis;
+    if (nvis == 0u) return SAGE_OK;
+
+    /* 2. Ascending (priority, submission id): insertion sort is linear for the
+     * common already-ordered case. */
+    for (k = 1u; k < nvis; ++k) {
+        uint32_t key = perm[k];
+        uint32_t m = k;
+        while (m > 0u && r3d_decal_before(r3d->decals, order[key], order[perm[m - 1u]])) {
+            perm[m] = perm[m - 1u];
+            m--;
+        }
+        perm[m] = key;
+    }
+
+    /* 3. Count per cluster (highest priority first), cap, prefix sum. */
+    memset(counts, 0, NC * sizeof(uint32_t));
+    for (k = nvis; k-- > 0u;) {
+        const int32_t* r = &r3d->decal_ranges[perm[k] * 6u];
+        int32_t x, y, z;
+        for (z = r[4]; z <= r[5]; ++z)
+            for (y = r[2]; y <= r[3]; ++y)
+                for (x = r[0]; x <= r[1]; ++x)
+                    counts[((uint32_t)z * CY + (uint32_t)y) * CX + (uint32_t)x]++;
+    }
+    for (c = 0u; c < NC; ++c) {
+        uint32_t cnt = counts[c];
+        if (cnt > SAGE_R3D_DECALS_PER_CLUSTER) {
+            cnt = SAGE_R3D_DECALS_PER_CLUSTER;
+            r3d->stats.decal_clusters_overflowed++;
+        }
+        if (cnt > r3d->stats.decal_max_per_cluster) r3d->stats.decal_max_per_cluster = cnt;
+        counts[c] = cnt;
+        cursor[c] = total;
+        total += cnt;
+    }
+    r3d->stats.decal_cluster_entries = total;
+
+    /* 4. Pack records, headers and lists into the data texture. */
+    hdr_base = nvis * R3D_DECAL_TEXELS;
+    list_base = hdr_base + NC;
+    texels = list_base + (total + 3u) / 4u;
+    rows = (texels + W - 1u) / W;
+    if (r3d_decal_ensure_rows(r3d, rows, &recreated) != SAGE_OK) return SAGE_ERR_RENDER;
+    data = r3d->decal_data;
+    memset(data, 0, (size_t)texels * 4u * sizeof(float));
+    for (k = 0u; k < nvis; ++k) {
+        const SageR3dDecal* d = &r3d->decals[order[k]];
+        float* t = data + (size_t)k * R3D_DECAL_TEXELS * 4u;
+        float q[4], ql, ax[3][3];
+        float ca, cb;
+        uint32_t flags = d->channels & SAGE_R3D_DECAL_ALL_CHANNELS;
+        int j;
+        static const float unit[3][3] = { {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f} };
+        ql = sqrtf(d->rotation_xyzw[0] * d->rotation_xyzw[0] + d->rotation_xyzw[1] * d->rotation_xyzw[1] +
+                   d->rotation_xyzw[2] * d->rotation_xyzw[2] + d->rotation_xyzw[3] * d->rotation_xyzw[3]);
+        if (!(ql > 1e-8f)) { q[0] = q[1] = q[2] = 0.0f; q[3] = 1.0f; }
+        else { q[0] = d->rotation_xyzw[0] / ql; q[1] = d->rotation_xyzw[1] / ql; q[2] = d->rotation_xyzw[2] / ql; q[3] = d->rotation_xyzw[3] / ql; }
+        for (j = 0; j < 3; ++j) {
+            quat_rot_v3(q, unit[j], ax[j]);
+            t[j * 4 + 0] = ax[j][0] / d->size[j];
+            t[j * 4 + 1] = ax[j][1] / d->size[j];
+            t[j * 4 + 2] = ax[j][2] / d->size[j];
+            t[j * 4 + 3] = -(ax[j][0] * d->position[0] + ax[j][1] * d->position[1] + ax[j][2] * d->position[2]) / d->size[j];
+        }
+        if (d->image > 0u && d->image <= r3d->decal_image_count && r3d->tex_decal_atlas != SAGE_GPU_INVALID_HANDLE) {
+            uint32_t im = d->image - 1u;
+            t[12] = r3d->decal_image_rect[im][0];
+            t[13] = r3d->decal_image_rect[im][1];
+            t[14] = r3d->decal_image_rect[im][2];
+            t[15] = r3d->decal_image_rect[im][3];
+            flags |= R3D_DECAL_FLAG_TEXTURED;
+            if (r3d->decal_image_pages[im] & 1u) flags |= R3D_DECAL_FLAG_HAS_NORMAL;
+            if (r3d->decal_image_pages[im] & 2u) flags |= R3D_DECAL_FLAG_HAS_ORM;
+        }
+        t[16] = fmaxf(d->tint[0], 0.0f);
+        t[17] = fmaxf(d->tint[1], 0.0f);
+        t[18] = fmaxf(d->tint[2], 0.0f);
+        t[19] = r3d_clampf(d->opacity, 0.0f, 1.0f);
+        t[20] = r3d_clampf(d->roughness, 0.04f, 1.0f);
+        t[21] = r3d_clampf(d->metallic, 0.0f, 1.0f);
+        t[22] = r3d_clampf(d->normal_strength, 0.0f, 1.0f);
+        t[23] = (float)(flags | ((d->layer_mask & 0xFFu) << 8u));
+        ca = r3d_clampf(d->angle_fade_start_deg, 0.0f, 180.0f);
+        cb = r3d_clampf(d->angle_fade_end_deg, ca, 180.0f);
+        t[24] = cosf(ca * (SAGE_R3D_PI / 180.0f));
+        t[25] = cosf(cb * (SAGE_R3D_PI / 180.0f));
+        t[26] = r3d_clampf(d->edge_fade, 0.0f, 1.0f);
+        t[27] = 0.0f;
+    }
+    for (c = 0u; c < NC; ++c) {
+        float* hd = data + (size_t)(hdr_base + c) * 4u;
+        hd[0] = (float)cursor[c];
+        hd[1] = (float)counts[c];
+    }
+    for (k = nvis; k-- > 0u;) {
+        uint32_t v = perm[k];
+        const int32_t* r = &r3d->decal_ranges[v * 6u];
+        int32_t x, y, z;
+        for (z = r[4]; z <= r[5]; ++z) {
+            for (y = r[2]; y <= r[3]; ++y) {
+                for (x = r[0]; x <= r[1]; ++x) {
+                    uint32_t cl = ((uint32_t)z * CY + (uint32_t)y) * CX + (uint32_t)x;
+                    uint32_t off = (uint32_t)data[(size_t)(hdr_base + cl) * 4u];
+                    if (cursor[cl] < off + counts[cl]) {
+                        uint32_t e = cursor[cl]++;
+                        data[(size_t)(list_base + e / 4u) * 4u + (e & 3u)] = (float)v;
+                    }
+                }
+            }
+        }
+    }
+
+    /* 5. Upload only when the packed contents changed. */
+    if (recreated || texels != r3d->decal_data_prev_texels ||
+        memcmp(data, r3d->decal_data_prev, (size_t)texels * 4u * sizeof(float)) != 0) {
+        size_t bytes = (size_t)r3d->decal_data_rows * W * 4u * sizeof(float);
+        if (texels < r3d->decal_data_prev_texels) {
+            memset(data + (size_t)texels * 4u, 0,
+                   (size_t)(r3d->decal_data_prev_texels - texels) * 4u * sizeof(float));
+        }
+        if (sage_gpu_texture_upload(r3d->gpu, r3d->tex_decal_data, data, bytes) != SAGE_OK) {
+            return SAGE_ERR_RENDER;
+        }
+        memcpy(r3d->decal_data_prev, data, (size_t)texels * 4u * sizeof(float));
+        r3d->decal_data_prev_texels = texels;
+        r3d->stats.decal_upload_bytes += (uint64_t)bytes;
+    }
+
+    fubo->decal_grid[0] = (float)CX;
+    fubo->decal_grid[1] = (float)CY;
+    fubo->decal_grid[2] = (float)CZ;
+    fubo->decal_grid[3] = 1.0f;
+    fubo->decal_depth[0] = nearp;
+    fubo->decal_depth[1] = farp;
+    fubo->decal_depth[2] = slice_scale;
+    fubo->decal_depth[3] = lnn;
+    fubo->decal_layout[0] = (float)hdr_base;
+    fubo->decal_layout[1] = (float)list_base;
+    fubo->decal_layout[2] = (float)W;
+    fubo->decal_layout[3] = r3d->tex_decal_atlas != SAGE_GPU_INVALID_HANDLE ? 3.0f : 0.0f;
     return SAGE_OK;
 }
 
@@ -3334,7 +3955,7 @@ SageResult sage_r3d_submit_mesh(SageRender3D* r3d,
     it->gpu.scale_pad[0] = transform->scale[0];
     it->gpu.scale_pad[1] = transform->scale[1];
     it->gpu.scale_pad[2] = transform->scale[2];
-    it->gpu.scale_pad[3] = 0.0f;
+    it->gpu.scale_pad[3] = 0.0f; /* M25 receiving layers, set once the bucket is known */
     it->gpu.quat[0] = transform->rotation_xyzw[0];
     it->gpu.quat[1] = transform->rotation_xyzw[1];
     it->gpu.quat[2] = transform->rotation_xyzw[2];
@@ -3362,6 +3983,8 @@ SageResult sage_r3d_submit_mesh(SageRender3D* r3d,
         it->render_bucket = 0; /* Pure opaque (Early-Z / HSR) */
         it->gpu.metal_emis_ao[3] = 1.0f;
     }
+    /* M25: decals land on opaque and cutout surfaces only. */
+    it->gpu.scale_pad[3] = it->render_bucket <= 1 ? (float)r3d->submit_layers : 0.0f;
     return SAGE_OK;
 }
 
@@ -3468,7 +4091,7 @@ SageResult sage_r3d_submit_mesh_mat(SageRender3D* r3d,
     it->gpu.scale_pad[0] = transform->scale[0];
     it->gpu.scale_pad[1] = transform->scale[1];
     it->gpu.scale_pad[2] = transform->scale[2];
-    it->gpu.scale_pad[3] = 0.0f;
+    it->gpu.scale_pad[3] = 0.0f; /* M25 receiving layers, set once the bucket is known */
     it->gpu.quat[0] = transform->rotation_xyzw[0];
     it->gpu.quat[1] = transform->rotation_xyzw[1];
     it->gpu.quat[2] = transform->rotation_xyzw[2];
@@ -3501,6 +4124,9 @@ SageResult sage_r3d_submit_mesh_mat(SageRender3D* r3d,
     } else {
         it->gpu.metal_emis_ao[3] = 1.0f;
     }
+    /* M25: decals land on opaque, cutout and SSS surfaces only. */
+    it->gpu.scale_pad[3] = (bucket == SAGE_MAT_BUCKET_OPAQUE || bucket == SAGE_MAT_BUCKET_CUTOUT)
+                               ? (float)r3d->submit_layers : 0.0f;
     return SAGE_OK;
 }
 
@@ -4176,6 +4802,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
     r3d->stats.dof_active = 0;
     r3d->stats.motion_blur_active = 0;
     r3d->stats.dof_coc_scale_px = 0.0f;
+    r3d->stats.render_passes = 0u;
     r3d->stats.jitter_px[0] = r3d->jitter_px[0];
     r3d->stats.jitter_px[1] = r3d->jitter_px[1];
     out_tex = r3d->external_out_rgba8 ? r3d->external_out_rgba8 : r3d->tex_out_rgba8;
@@ -4195,7 +4822,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
             rpb.height = out_h;
             rpb.color_clears[0].color[3] = 1.0f;
             if ((!manage_frame || sage_gpu_frame_begin(r3d->gpu) == SAGE_OK) &&
-                sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) == SAGE_OK &&
+                r3d_begin_pass(r3d, &rpb) == SAGE_OK &&
                 sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_post) == SAGE_OK &&
                 sage_gpu_cmd_draw(r3d->gpu, 3u, 1u, 0u, 0u) == SAGE_OK) {
                 (void)sage_gpu_cmd_end_render_pass(r3d->gpu);
@@ -4478,6 +5105,10 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
         }
     }
 
+    /* M25: bin decals and upload their data before any pass is recorded. */
+    if (r3d_decal_prepare(r3d, &fubo) != SAGE_OK) {
+        return SAGE_ERR_RENDER;
+    }
     if (sage_gpu_buffer_upload(r3d->gpu, r3d->ubo_frame, 0u, &fubo, sizeof(fubo)) != SAGE_OK) {
         return SAGE_ERR_RENDER;
     }
@@ -4517,7 +5148,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
         rpb.color_textures[0] = r3d->tex_sky_quarter;
         rpb.width = qw;
         rpb.height = qh;
-        if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
+        if (r3d_begin_pass(r3d, &rpb) != SAGE_OK ||
             sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_sky_vol) != SAGE_OK ||
             sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_sky) != SAGE_OK ||
             sage_gpu_cmd_bind_texture(r3d->gpu, 1u, r3d->tex_noise_atlas, r3d->samp_repeat) != SAGE_OK ||
@@ -4545,7 +5176,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
         rpb.depth_clear.depth = 1.0f;
         rpb.width = far_draw;
         rpb.height = far_draw;
-        if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
+        if (r3d_begin_pass(r3d, &rpb) != SAGE_OK ||
             sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_shadow) != SAGE_OK ||
             sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame) != SAGE_OK ||
             draw_batched_meshes(r3d, 1, -1, -1) != SAGE_OK ||
@@ -4557,7 +5188,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
         rpb.width = near_draw;
         rpb.height = near_draw;
         if (r3d->q_active.shadow_cascades >= 2u &&
-            (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
+            (r3d_begin_pass(r3d, &rpb) != SAGE_OK ||
             sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_shadow) != SAGE_OK ||
             sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame_near) != SAGE_OK ||
             draw_batched_meshes(r3d, 2, -1, -1) != SAGE_OK ||
@@ -4663,7 +5294,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
         rpb.width = r3d->render_w;
         rpb.height = r3d->render_h;
 
-        if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK) {
+        if (r3d_begin_pass(r3d, &rpb) != SAGE_OK) {
             if (manage_frame) (void)sage_gpu_frame_end(r3d->gpu);
             return SAGE_ERR_RENDER;
         }
@@ -4814,7 +5445,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
             rpb.color_textures[0] = r3d->tex_sss_ping;
             rpb.width = r3d->render_w;
             rpb.height = r3d->render_h;
-            if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
+            if (r3d_begin_pass(r3d, &rpb) != SAGE_OK ||
                 sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_ssss) != SAGE_OK ||
                 sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_sss_h) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 1u, r3d->tex_hdr_color, r3d->samp_linear) != SAGE_OK ||
@@ -4828,7 +5459,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
 
             /* Pass 2I: Vertical Christensen-Burley separable blur (tex_sss_ping -> tex_hdr_color) */
             rpb.color_textures[0] = r3d->tex_hdr_color;
-            if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
+            if (r3d_begin_pass(r3d, &rpb) != SAGE_OK ||
                 sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_ssss) != SAGE_OK ||
                 sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_sss_v) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 1u, r3d->tex_sss_ping, r3d->samp_linear) != SAGE_OK ||
@@ -4848,7 +5479,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
             rpb.depth_texture = r3d->tex_hdr_depth_stored;
             rpb.width = r3d->render_w;
             rpb.height = r3d->render_h;
-            if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
+            if (r3d_begin_pass(r3d, &rpb) != SAGE_OK ||
                 sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_pbr_sss_spec) != SAGE_OK ||
                 sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame) != SAGE_OK ||
                 sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 2u, r3d->ubo_materials) != SAGE_OK ||
@@ -4924,7 +5555,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
             rpb.color_textures[0] = r3d->tex_trans_bg;
             rpb.width = bw;
             rpb.height = bh;
-            if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
+            if (r3d_begin_pass(r3d, &rpb) != SAGE_OK ||
                 sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_blur) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 0u, r3d->tex_hdr_color, r3d->samp_linear) != SAGE_OK ||
                 sage_gpu_cmd_push_constants(r3d->gpu, &bpc, sizeof(bpc)) != SAGE_OK ||
@@ -4942,7 +5573,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
             rpb.depth_texture = r3d->tex_hdr_depth_stored;
             rpb.width = r3d->render_w;
             rpb.height = r3d->render_h;
-            if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
+            if (r3d_begin_pass(r3d, &rpb) != SAGE_OK ||
                 sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_pbr_transmissive) != SAGE_OK ||
                 sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_frame) != SAGE_OK ||
                 sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 2u, r3d->ubo_materials) != SAGE_OK ||
@@ -5044,7 +5675,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
                 rpb.width = r3d->render_w;
                 rpb.height = r3d->render_h;
                 if (sage_gpu_buffer_upload(r3d->gpu, r3d->ubo_velocity, 0u, &vu, sizeof(vu)) != SAGE_OK ||
-                    sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
+                    r3d_begin_pass(r3d, &rpb) != SAGE_OK ||
                     sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_velocity) != SAGE_OK ||
                     sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_velocity) != SAGE_OK ||
                     draw_motion_items(r3d, &motion_drawn) != SAGE_OK ||
@@ -5085,7 +5716,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
             rpb.width = r3d->cfg.width;
             rpb.height = r3d->cfg.height;
             if (sage_gpu_buffer_upload(r3d->gpu, r3d->ubo_taa, 0u, &tu, sizeof(tu)) != SAGE_OK ||
-                sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
+                r3d_begin_pass(r3d, &rpb) != SAGE_OK ||
                 sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_taa) != SAGE_OK ||
                 sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_taa) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 1u, post_source, r3d->samp_linear) != SAGE_OK ||
@@ -5149,7 +5780,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
             rpb.width = r3d->cfg.width;
             rpb.height = r3d->cfg.height;
             if (sage_gpu_buffer_upload(r3d->gpu, r3d->ubo_mblur, 0u, &mu, sizeof(mu)) != SAGE_OK ||
-                sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
+                r3d_begin_pass(r3d, &rpb) != SAGE_OK ||
                 sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_mblur) != SAGE_OK ||
                 sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_mblur) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 1u, post_source, r3d->samp_linear) != SAGE_OK ||
@@ -5203,7 +5834,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
             rpb.width = dw;
             rpb.height = dh;
             if (sage_gpu_buffer_upload(r3d->gpu, r3d->ubo_dof, 0u, &du, sizeof(du)) != SAGE_OK ||
-                sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
+                r3d_begin_pass(r3d, &rpb) != SAGE_OK ||
                 sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_dof) != SAGE_OK ||
                 sage_gpu_cmd_bind_uniform_buffer(r3d->gpu, 0u, r3d->ubo_dof) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 1u, post_source, r3d->samp_linear) != SAGE_OK ||
@@ -5262,7 +5893,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
     ppc.letterbox_aspect = r3d->post.letterbox_aspect > 0.0f ? r3d->post.letterbox_aspect : 0.0f;
     ppc.frame_index = (float)((r3d->frame_seed >= 0 ? (uint32_t)r3d->frame_seed : r3d->frame_counter) & 1023u);
 
-    if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
+    if (r3d_begin_pass(r3d, &rpb) != SAGE_OK ||
         sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_post) != SAGE_OK ||
         sage_gpu_cmd_bind_texture(r3d->gpu, 0u, post_source, r3d->samp_linear) != SAGE_OK ||
         sage_gpu_cmd_bind_texture(r3d->gpu, 1u, r3d->tex_shadow, r3d->samp_shadow) != SAGE_OK ||

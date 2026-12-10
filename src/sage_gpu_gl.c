@@ -73,6 +73,7 @@ enum {
     GL_TEXTURE_MAX_ANISOTROPY_EXT = 0x84FE,
     GL_DEPTH_STENCIL = 0x84F9,
     GL_RGBA16F = 0x881A,
+    GL_RGBA32F = 0x8814,
     GL_ARRAY_BUFFER = 0x8892,
     GL_ELEMENT_ARRAY_BUFFER = 0x8893,
     GL_STATIC_DRAW = 0x88E4,
@@ -551,6 +552,8 @@ static SageResult gl_texture_create(void* impl, const SageGpuTextureDesc* desc, 
             internal_fmt = GL_RGBA8; fmt = GL_RGBA; type = GL_UNSIGNED_BYTE; break;
         case SAGE_GPU_FORMAT_RGBA16_FLOAT:
             internal_fmt = GL_RGBA16F; fmt = GL_RGBA; type = GL_FLOAT; break;
+        case SAGE_GPU_FORMAT_RGBA32_FLOAT:
+            internal_fmt = GL_RGBA32F; fmt = GL_RGBA; type = GL_FLOAT; break;
         case SAGE_GPU_FORMAT_D24_UNORM_S8_UINT:
             internal_fmt = GL_DEPTH24_STENCIL8; fmt = GL_DEPTH_STENCIL; type = GL_UNSIGNED_INT; is_depth = 1; break;
         case SAGE_GPU_FORMAT_D32_FLOAT:
@@ -601,7 +604,14 @@ static SageResult gl_texture_upload(void* impl, SageGpuTexture handle, const voi
     if (!t || !data || t->is_depth) return SAGE_ERR_ARGUMENT;
     gl->fpBindTexture(GL_TEXTURE_2D, t->id);
     gl->fpPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    if (t->format == SAGE_GPU_FORMAT_RGBA16_FLOAT) {
+    if (t->format == SAGE_GPU_FORMAT_RGBA32_FLOAT) {
+        if (size < (size_t)t->width * t->height * 16u) {
+            gl->fpBindTexture(GL_TEXTURE_2D, 0u);
+            return SAGE_ERR_ARGUMENT;
+        }
+        gl->fpTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, (GLsizei)t->width, (GLsizei)t->height,
+                         0, GL_RGBA, GL_FLOAT, data);
+    } else if (t->format == SAGE_GPU_FORMAT_RGBA16_FLOAT) {
         if (size < (size_t)t->width * t->height * 8u) {
             gl->fpBindTexture(GL_TEXTURE_2D, 0u);
             return SAGE_ERR_ARGUMENT;
@@ -640,7 +650,14 @@ static SageResult gl_texture_upload_mip(void* impl,
     }
     gl->fpBindTexture(GL_TEXTURE_2D, t->id);
     gl->fpPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    if (t->format == SAGE_GPU_FORMAT_RGBA16_FLOAT) {
+    if (t->format == SAGE_GPU_FORMAT_RGBA32_FLOAT) {
+        if (size < (size_t)mw * (size_t)mh * 16u) {
+            gl->fpBindTexture(GL_TEXTURE_2D, 0u);
+            return SAGE_ERR_ARGUMENT;
+        }
+        gl->fpTexImage2D(GL_TEXTURE_2D, (GLint)mip_level, GL_RGBA32F, (GLsizei)mw, (GLsizei)mh,
+                         0, GL_RGBA, GL_FLOAT, data);
+    } else if (t->format == SAGE_GPU_FORMAT_RGBA16_FLOAT) {
         if (size < (size_t)mw * (size_t)mh * 8u) {
             gl->fpBindTexture(GL_TEXTURE_2D, 0u);
             return SAGE_ERR_ARGUMENT;

@@ -66,7 +66,7 @@ typedef enum SageDecalKind {
 typedef struct SageVfxDecal {
     int32_t active;
     SageDecalKind kind;
-    float pos[3];
+    float pos[3];          /* Surface point; the projection box is centred here */
     float yaw_rad;
     float size_xz[2];
     float color_rgba[4];
@@ -209,11 +209,26 @@ void sage_vfx_update(SageVfxWorld* vfx,
                      const SageSky* sky,
                      float dt_seconds);
 
-/* Submits animated water tiles, projected decals, intact/fractured shards & particles to Render3D */
+/* Submits animated water tiles, projected decals, intact/fractured shards & particles to Render3D.
+ * M25: decals are submitted as clustered projected decals (sage_r3d_submit_decal), so they
+ * conform to the receiving surface instead of drawing as flat unit_box quads; the box mesh
+ * is still used for water tiles, shards and particles. */
 void sage_vfx_submit_render3d(const SageVfxWorld* vfx,
                               const SageWorld* ecs,
                               SageRender3D* r3d,
                               SageMesh3D unit_box_mesh);
+
+/* M25: bakes procedural skid / impact / puddle art (albedo + alpha, tangent normal, ORM)
+ * into `r3d`'s decal atlas. Optional: without it, decals still project, untextured.
+ * Call again after sage_r3d_decal_images_clear() or for another renderer. */
+SageResult sage_vfx_create_decal_images(SageVfxWorld* vfx, SageRender3D* r3d);
+
+/* M25: the projected decal that decal slot `index` (0..SAGE_VFX_MAX_DECALS-1) submits
+ * to `r3d`. Returns 0 when the slot is inactive. */
+int32_t sage_vfx_decal_to_r3d(const SageVfxWorld* vfx,
+                              const SageRender3D* r3d,
+                              uint32_t index,
+                              SageR3dDecal* out_decal);
 
 const SageFractureProp* sage_vfx_prop_at(const SageVfxWorld* vfx, uint32_t index);
 uint32_t sage_vfx_prop_count(const SageVfxWorld* vfx);

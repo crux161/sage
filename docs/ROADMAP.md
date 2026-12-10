@@ -144,7 +144,7 @@ pins down concrete requirements that shape M1–M4:
 | AI, Navigation & Population (`sage_ai`) | **M10 scoped implementation complete** — navigation, utility behavior and ambient population; production-scale upgrades in M49 |
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` rendering and the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
-| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25–M30 planned** |
+| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26–M30 planned** |
 | Production capability & shipping qualification | **M31–M60 planned** — assessed below; no engine-wide parity claim |
 
 ## RAGE feature map
@@ -791,7 +791,7 @@ plugs it into the M21 profile; nothing is mandatory on KUMO.
 | **M22** | Motion vectors, TAA & temporal upscaling | Largest win for both speed (render below output res on Mali) and polish; feeds M23 and RT denoising |
 | **M23** | Physical camera, depth of field, motion blur & offline shot export | Cinematic look for `sage_seq` cut-scenes |
 | **M24** ✅ | Baked probe GI & local reflection probes (+ desktop dynamic tier) — `SAGEPRB1` | Interiors stop looking flat under IBL-only lighting |
-| **M25** | Projected PBR decals | Authored surface detail without extra geometry or a G-buffer |
+| **M25** ✅ | Projected PBR decals | Authored surface detail without extra geometry or a G-buffer |
 
 Further upgrades are scheduled below: virtualized geometry/textures in M45,
 volumetric local lighting in M46, hair/cloth shading in M47 and simulation in M48.
@@ -811,8 +811,9 @@ volumetric local lighting in M46, hair/cloth shading in M47 and simulation in M4
 
       GTAO and SSR fields are reserved and forced off with an explicit adjust bit,
       because neither exists in raster yet (see the correction above). The M22–M25
-      fields (TAA, upscaler, DoF, motion blur, probe GI, decals) are likewise
-      reserved and forced off. `sage_r3d_quality_validate()` clamps every field and
+      fields (TAA, upscaler, DoF, motion blur, probe GI, decals) were reserved and
+      forced off at M21 and are live as of their own milestones, each clamping to
+      its tier range. `sage_r3d_quality_validate()` clamps every field and
       reports what it changed. Without a profile, the renderer derives a `CUSTOM`
       profile from `SageRender3DConfig`, so existing hosts render as before.
 - [x] **Presets:**
@@ -1234,21 +1235,82 @@ Reproduce the Bistro brick with `scripts/bake_bistro_probes.sh <sage_pack>
    grazing angles on thin walls may still over- or under-occlude. The wall test covers
    a 1 m solid wall, not sub-probe-thickness geometry.
 
-#### M25 — Projected PBR Decals
+#### M25 — Projected PBR Decals ✅ (2026-12-10)
 
-- [ ] **Clustered decals:** box-projected decals evaluated inside the
-      Forward+ pass from per-cluster decal lists (reusing the light clusters),
-      sampling a `SAGETEX1` atlas of albedo / normal / ORM with angle fade,
-      priority sorting and a layer mask (e.g. never on characters). No G-buffer
-      and no extra pass on Mali.
-- [ ] **Migrate `sage_vfx` decals:** skid, impact and puddle decals move from
-      flat `unit_box` quads to this path.
-- [ ] **Authored decals:** a `SAGEMTL1` decal flag so decals can be authored
-      as materials (SAGE-Lab E5).
+- [x] **Clustered decals:** box-projected decals evaluated inside the
+      Forward+ pass from per-cluster decal lists. Each frame the renderer culls
+      up to 1024 submitted `SageR3dDecal` boxes against the camera frustum,
+      bins them on the CPU into a 16×9×24 view-space cluster grid and packs
+      records, cluster headers and index lists into one RGBA32F data texture
+      read with `texelFetch` — no G-buffer and no extra render pass on any
+      backend. Art lives in a 1024² × 3-page RGBA8 atlas (albedo+alpha, tangent
+      normal, ORM) with mips, 16-texel gutters and shelf packing, fed from raw
+      RGBA8 or the uncompressed RGBA8 variant of a `SAGETEX1` asset. Blending
+      covers albedo, tangent normal (re-oriented onto the receiving surface),
+      roughness, metallic and AO, with angle fade against the geometric normal,
+      projection edge fade, ascending-priority compositing, a 32-decal cluster
+      cap that keeps the highest priorities, and a layer mask (WORLD + DYNAMIC
+      by default, never CHARACTER). Profile version 5 adds the decal tier;
+      every M21 preset defaults to `CLUSTERED`. Stats report submitted /
+      visible / cluster entries / overflow / upload bytes / render passes.
+- [x] **Migrate `sage_vfx` decals:** skid, impact and puddle decals now submit
+      through `sage_r3d_submit_decal` instead of flat `unit_box` quads, so they
+      conform to the receiving surface; `sage_vfx_create_decal_images()` bakes
+      procedural albedo / normal / ORM art into the renderer atlas (the sandbox
+      demo calls it) and `sage_vfx_decal_to_r3d()` exposes the conversion.
+- [x] **Authored decals:** SAGEMTL1 gains `SAGE_MAT_FLAG_DECAL`; a `.mat.ini`
+      `decal = true` survives the pack round trip, and
+      `sage_r3d_decal_apply_material()` maps base colour × weight, opacity,
+      roughness, metallic and normal scale onto a decal, rejecting materials
+      without the flag.
 
 **Exit:** 512 decals in Bistro render with no added render pass; the
 measured cost is recorded under each M21 profile; and `sage_vfx` decals
 conform to surface curvature.
+
+**M25 evidence (Apple M4 Pro, MoltenVK + GL 4.1; 2026-12-10):** `sage_m25_test`
+passes within the **49/49 CTest** suite; GL renders the same checks as Vulkan and
+`sage_sdk_smoke_test` passes against the regenerated SDK zip. Fixing the M25 test's
+unexplained per-pixel noise also fixed a pre-existing M23 defect: `sage_r3d_post_default()`
+left the lens fields (`chromatic_aberration`, `film_grain`, `letterbox_aspect`)
+uninitialized, so a post config from the default helper could add stack-garbage film
+grain; it now zeroes the struct.
+
+| Check | Result |
+| --- | --- |
+| Plane decal: colour, untouched outside, tier OFF == no decal | centre rgb **0.608 / 0.106 / 0.141**; outside diff 0.0000; OFF vs none MAE **0.00000** |
+| Sphere decal vs analytic ray-sphere × box mask | IoU **0.995** (precision 0.998) |
+| `sage_vfx` impact decal on a sphere | IoU **0.997** (hard fades), **0.991** with its own soft fades |
+| Layer mask | character top 0.000 (default mask), 0.859 with `LAYER_ALL`; floor 0.863 |
+| Angle fade | top 0.859, vertical front face 0.000; a widened fade reaches the face |
+| Priority | higher priority wins in both submission orders |
+| Cluster overflow (40 stacked decals) | 32/cluster kept, 60 clusters overflowed, top-priority decal wins |
+| Textured alpha + UV orientation | transparent half diff 0.000, opaque half 0.867 |
+| Normal page | MAE inside 0.1686, outside 0.0000; `normal_strength = 0` → 0.00000 |
+| Upload only when the data changes | 0 bytes unchanged, >0 after moving a decal |
+| 512 decals add no render pass (320×240 scene) | **2 / 2** passes; 475 visible, 2,178 cluster entries, max 32/cluster |
+| GPU cost of 512 decals, 1280×720, p10 of 14 interleaved rounds | **kumo_g610 +0.39 ms (3/3 passes) · desktop +0.70 ms (4/4) · cinematic +0.74 ms (4/4) · authoring +0.90 ms (2/2)** |
+| Bistro exterior, 512 decals, 1280×720 export tour (144 frames, median of 3 interleaved rounds) | **7 / 7** render passes; GPU **+0.22 ms (kumo_g610) · +0.27 ms (desktop) · +0.13 ms (cinematic) · +0.29 ms (authoring)**; free-running tour: 512 placed, 175.9 visible/frame avg, max 17/cluster, 0 clusters overflowed |
+
+Reproduce the Bistro numbers with `scripts/bistro_bake.sh` and
+`sage_bistro_demo --decals=N` (the demo prints the decal stats and pass count in its
+benchmark report); `--quality=<preset> --no-dynres --export-shot=<dir> --export-frames=144`
+runs the deterministic per-profile benchmark above, and `sage_m25_test` prints the
+synthetic per-profile cost table.
+
+**Gaps found and recorded:**
+1. Decal binning is CPU-side (up to 1024 submitted per frame, 32 kept per
+   cluster); denser decal fields will want GPU binning or a larger cap.
+2. The atlas is uncompressed RGBA8 with mips (12 MiB at 1024² × 3 pages) and is
+   re-uploaded whole when images change; cooked ASTC/BC7 decal atlas residency
+   is future work.
+3. Decals apply to opaque, cutout and SSS receivers; the transmission (BTDF)
+   variant skips them and translucent surfaces do not receive decals.
+4. The decal path is verified on Vulkan (MoltenVK) and GL 4.1, not on Mali
+   hardware; RGBA32F `texelFetch` relies on `highp sampler2D` in the ESSL 3.10
+   variant, and the KUMO cross-build covers compilation, not a hardware run.
+5. Shipped demos scatter procedural decal art; no authored decal texture pack
+   is cooked yet.
 
 ---
 

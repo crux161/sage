@@ -31,6 +31,9 @@ struct SageVfxWorld {
 
     SageVfxDecal decals[SAGE_VFX_MAX_DECALS];
     uint32_t decal_cursor;
+    /* M25 procedural decal art in a renderer's atlas (index = SageDecalKind). */
+    const SageRender3D* decal_image_owner;
+    SageR3dDecalImage decal_images[4];
 
     SageFractureProp props[SAGE_VFX_MAX_FRACTURE_PROPS];
     uint32_t next_prop_id;
@@ -316,7 +319,7 @@ void sage_vfx_add_decal(SageVfxWorld* vfx,
     d->active = 1;
     d->kind = kind;
     d->pos[0] = pos[0];
-    d->pos[1] = pos[1] + 0.035f;
+    d->pos[1] = pos[1];
     d->pos[2] = pos[2];
     d->yaw_rad = yaw_rad;
     d->size_xz[0] = width_m > 0.05f ? width_m : 0.35f;
@@ -756,21 +759,13 @@ void sage_vfx_submit_render3d(const SageVfxWorld* vfx,
         }
     }
 
-    /* 2. Projected Surface Decals (skid marks, impact craters, puddles) */
+    /* 2. Projected Surface Decals (skid marks, impact craters, puddles): M25
+     * clustered box-projected decals that follow the receiving surface. */
     for (uint32_t i = 0u; i < SAGE_VFX_MAX_DECALS; ++i) {
-        const SageVfxDecal* d = &vfx->decals[i];
-        if (!d->active) continue;
-        SageTransform tf;
-        sage_transform_identity(&tf);
-        tf.position_m[0] = d->pos[0]; tf.position_m[1] = d->pos[1]; tf.position_m[2] = d->pos[2];
-        tf.scale[0] = d->size_xz[0]; tf.scale[1] = 0.02f; tf.scale[2] = d->size_xz[1];
-        float half = 0.5f * d->yaw_rad;
-        tf.rotation_xyzw[1] = sinf(half); tf.rotation_xyzw[3] = cosf(half);
-        SageMaterial3D mat = sage_r3d_material_default();
-        memcpy(mat.base_color, d->color_rgba, sizeof(float) * 3u);
-        mat.metallic = (d->kind == SAGE_DECAL_PUDDLE) ? 0.35f : 0.0f;
-        mat.roughness = (d->kind == SAGE_DECAL_PUDDLE) ? 0.10f : 0.88f;
-        (void)sage_r3d_submit_mesh(r3d, unit_box_mesh, &tf, &mat, 0);
+        SageR3dDecal rd;
+        if (sage_vfx_decal_to_r3d(vfx, r3d, i, &rd)) {
+            (void)sage_r3d_submit_decal(r3d, &rd);
+        }
     }
 
     /* 3. Intact & Pre-Fractured Rigid-Body Destruction Shards */
@@ -831,6 +826,174 @@ void sage_vfx_submit_render3d(const SageVfxWorld* vfx,
         (void)sage_r3d_submit_mesh(r3d, unit_box_mesh, &tf, &mat, 0);
         drawn++;
     }
+}
+
+/* =========================================================================
+ * M25 Projected Decal Art & Submission
+ * =========================================================================*/
+#define VFX_DECAL_ART 128u
+
+static float vfx_hash2(int32_t x, int32_t y, uint32_t seed) {
+    uint32_t h = (uint32_t)x * 0x8DA6B343u ^ (uint32_t)y * 0xD8163841u ^ seed * 0xCB1AB31Fu;
+    h ^= h >> 13;
+    h *= 0x5BD1E995u;
+    h ^= h >> 15;
+    return (float)(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+}
+
+/* Tileable-free value noise in [0,1] at frequency `f` over the unit square. */
+static float vfx_vnoise(float u, float v, float f, uint32_t seed) {
+    float x = u * f, y = v * f;
+    int32_t ix = (int32_t)floorf(x), iy = (int32_t)floorf(y);
+    float fx = x - (float)ix, fy = y - (float)iy;
+    float sx = fx * fx * (3.0f - 2.0f * fx), sy = fy * fy * (3.0f - 2.0f * fy);
+    float a = vfx_hash2(ix, iy, seed), b = vfx_hash2(ix + 1, iy, seed);
+    float c = vfx_hash2(ix, iy + 1, seed), d = vfx_hash2(ix + 1, iy + 1, seed);
+    return (a + (b - a) * sx) + ((c + (d - c) * sx) - (a + (b - a) * sx)) * sy;
+}
+
+static float vfx_smooth(float e0, float e1, float x) {
+    float t = vfx_clampf((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static uint8_t vfx_u8(float v) {
+    return (uint8_t)(vfx_clampf(v, 0.0f, 1.0f) * 255.0f + 0.5f);
+}
+
+/* Height field of each kind in decal UV space (u across, v along). */
+static float vfx_decal_height(SageDecalKind kind, float u, float v) {
+    if (kind == SAGE_DECAL_SKID) {
+        /* Tread grooves along the skid. */
+        return 0.5f + 0.5f * cosf(u * 2.0f * (float)M_PI * 6.0f);
+    }
+    if (kind == SAGE_DECAL_IMPACT) {
+        float du = u - 0.5f, dv = v - 0.5f;
+        float r = sqrtf(du * du + dv * dv) * 2.0f;
+        float bowl = r < 0.7f ? -(1.0f - (r / 0.7f) * (r / 0.7f)) : 0.0f;
+        float rim = expf(-((r - 0.72f) * (r - 0.72f)) / 0.006f) * 0.35f;
+        return bowl + rim + 0.08f * vfx_vnoise(u, v, 16.0f, 7u);
+    }
+    return 0.03f * vfx_vnoise(u, v, 24.0f, 11u);
+}
+
+static void vfx_decal_texel(SageDecalKind kind, float u, float v,
+                            uint8_t alb[4], uint8_t nrm[4], uint8_t orm[4]) {
+    const float e = 1.0f / (float)VFX_DECAL_ART;
+    float n1 = vfx_vnoise(u, v, 8.0f, 3u), n2 = vfx_vnoise(u, v, 23.0f, 5u);
+    float a, shade, ao = 1.0f, rough, depth;
+    float hu = (vfx_decal_height(kind, u + e, v) - vfx_decal_height(kind, u - e, v)) / (2.0f * e);
+    float hv = (vfx_decal_height(kind, u, v + e) - vfx_decal_height(kind, u, v - e)) / (2.0f * e);
+    float nx, ny, nz, nl;
+    if (kind == SAGE_DECAL_SKID) {
+        float across = vfx_smooth(0.0f, 0.18f, u) * vfx_smooth(1.0f, 0.82f, u);
+        float ends = vfx_smooth(0.0f, 0.12f, v) * vfx_smooth(1.0f, 0.88f, v);
+        a = across * ends * (0.55f + 0.45f * n1) * (0.75f + 0.25f * vfx_decal_height(kind, u, v));
+        shade = 0.80f + 0.20f * n2;
+        rough = 0.86f;
+        depth = 0.010f;
+    } else if (kind == SAGE_DECAL_IMPACT) {
+        float du = u - 0.5f, dv = v - 0.5f;
+        float r = sqrtf(du * du + dv * dv) * 2.0f + (n1 - 0.5f) * 0.25f;
+        a = vfx_smooth(1.0f, 0.62f, r);
+        shade = 0.55f + 0.45f * vfx_smooth(0.0f, 0.9f, r) * (0.8f + 0.2f * n2);
+        ao = 0.55f + 0.45f * vfx_smooth(0.0f, 0.75f, r);
+        rough = 0.95f;
+        depth = 0.060f;
+    } else {
+        float du = u - 0.5f, dv = v - 0.5f;
+        float r = sqrtf(du * du + dv * dv) * 2.0f + (n1 - 0.5f) * 0.45f + (n2 - 0.5f) * 0.12f;
+        a = vfx_smooth(0.92f, 0.62f, r);
+        shade = 0.85f + 0.15f * n2;
+        rough = 0.06f + 0.06f * n2;
+        depth = 0.004f;
+    }
+    /* Tangent normal (T = +u, B = +v) from the height field, DirectX green as materials. */
+    nx = -hu * depth * (float)VFX_DECAL_ART * 0.25f;
+    ny = -hv * depth * (float)VFX_DECAL_ART * 0.25f;
+    nz = 1.0f;
+    nl = sqrtf(nx * nx + ny * ny + nz * nz);
+    nx /= nl; ny /= nl; nz /= nl;
+    alb[0] = alb[1] = alb[2] = vfx_u8(shade);
+    alb[3] = vfx_u8(a);
+    nrm[0] = vfx_u8(nx * 0.5f + 0.5f);
+    nrm[1] = vfx_u8(-ny * 0.5f + 0.5f);
+    nrm[2] = vfx_u8(nz * 0.5f + 0.5f);
+    nrm[3] = 255u;
+    orm[0] = vfx_u8(ao);
+    orm[1] = vfx_u8(rough);
+    orm[2] = 0u;
+    orm[3] = 255u;
+}
+
+SageResult sage_vfx_create_decal_images(SageVfxWorld* vfx, SageRender3D* r3d) {
+    const uint32_t N = VFX_DECAL_ART;
+    uint8_t* buf;
+    SageResult res = SAGE_OK;
+    if (!vfx || !r3d) return SAGE_ERR_ARGUMENT;
+    buf = (uint8_t*)sage_alloc(&vfx->allocator, (size_t)N * N * 4u * 3u);
+    if (!buf) return SAGE_ERR_NOMEM;
+    vfx->decal_image_owner = NULL;
+    memset(vfx->decal_images, 0, sizeof(vfx->decal_images));
+    for (uint32_t k = (uint32_t)SAGE_DECAL_SKID; k <= (uint32_t)SAGE_DECAL_PUDDLE && res == SAGE_OK; ++k) {
+        uint8_t* alb = buf;
+        uint8_t* nrm = buf + (size_t)N * N * 4u;
+        uint8_t* orm = buf + (size_t)N * N * 8u;
+        for (uint32_t y = 0u; y < N; ++y) {
+            for (uint32_t x = 0u; x < N; ++x) {
+                size_t o = ((size_t)y * N + x) * 4u;
+                vfx_decal_texel((SageDecalKind)k, ((float)x + 0.5f) / (float)N, ((float)y + 0.5f) / (float)N,
+                                alb + o, nrm + o, orm + o);
+            }
+        }
+        res = sage_r3d_decal_image_create_rgba8(r3d, N, N, alb, nrm, orm, &vfx->decal_images[k]);
+    }
+    sage_free(&vfx->allocator, buf);
+    if (res == SAGE_OK) vfx->decal_image_owner = r3d;
+    return res;
+}
+
+int32_t sage_vfx_decal_to_r3d(const SageVfxWorld* vfx,
+                              const SageRender3D* r3d,
+                              uint32_t index,
+                              SageR3dDecal* out_decal) {
+    const SageVfxDecal* d;
+    SageR3dDecal rd;
+    float half, life, longest;
+    if (!vfx || !out_decal || index >= SAGE_VFX_MAX_DECALS) return 0;
+    d = &vfx->decals[index];
+    if (!d->active) return 0;
+    rd = sage_r3d_decal_default();
+    rd.position[0] = d->pos[0];
+    rd.position[1] = d->pos[1];
+    rd.position[2] = d->pos[2];
+    half = 0.5f * d->yaw_rad;
+    rd.rotation_xyzw[0] = 0.0f;
+    rd.rotation_xyzw[1] = sinf(half);
+    rd.rotation_xyzw[2] = 0.0f;
+    rd.rotation_xyzw[3] = cosf(half);
+    longest = d->size_xz[0] > d->size_xz[1] ? d->size_xz[0] : d->size_xz[1];
+    rd.size[0] = d->size_xz[0];
+    rd.size[1] = longest * 0.6f > 1.0f ? longest * 0.6f : 1.0f; /* Projection depth */
+    rd.size[2] = d->size_xz[1];
+    rd.tint[0] = d->color_rgba[0];
+    rd.tint[1] = d->color_rgba[1];
+    rd.tint[2] = d->color_rgba[2];
+    /* Fade out over the last quarter of the lifetime. */
+    life = d->ttl_s > 1e-3f ? (d->ttl_s - d->age_s) / (0.25f * d->ttl_s) : 1.0f;
+    rd.opacity = d->color_rgba[3] * vfx_clampf(life, 0.0f, 1.0f);
+    rd.metallic = 0.0f;
+    rd.roughness = (d->kind == SAGE_DECAL_PUDDLE) ? 0.08f : 0.88f;
+    rd.priority = (int32_t)d->kind; /* Impacts over skids over puddles */
+    rd.channels = SAGE_R3D_DECAL_ALBEDO | SAGE_R3D_DECAL_ROUGHNESS;
+    if (r3d && vfx->decal_image_owner == r3d && (uint32_t)d->kind < 4u &&
+        vfx->decal_images[d->kind] != 0u) {
+        rd.image = vfx->decal_images[d->kind];
+        if (d->kind != SAGE_DECAL_PUDDLE) rd.channels |= SAGE_R3D_DECAL_NORMAL | SAGE_R3D_DECAL_AO;
+        rd.normal_strength = 1.0f;
+    }
+    *out_decal = rd;
+    return 1;
 }
 
 const SageFractureProp* sage_vfx_prop_at(const SageVfxWorld* vfx, uint32_t index) {

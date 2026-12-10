@@ -432,7 +432,7 @@ static void test_profile() {
     SageR3dQualityProfile desk = preset(SAGE_R3D_QUALITY_DESKTOP);
     SageR3dQualityProfile cine = preset(SAGE_R3D_QUALITY_CINEMATIC);
     SageR3dQualityProfile auth = preset(SAGE_R3D_QUALITY_AUTHORING);
-    CHECK(kumo.version == SAGE_R3D_QUALITY_PROFILE_VERSION && SAGE_R3D_QUALITY_PROFILE_VERSION == 4u);
+    CHECK(kumo.version == SAGE_R3D_QUALITY_PROFILE_VERSION && SAGE_R3D_QUALITY_PROFILE_VERSION >= 4u);
     CHECK(kumo.depth_of_field == SAGE_R3D_RES_OFF && kumo.motion_blur == 0u);
     CHECK(desk.depth_of_field == SAGE_R3D_RES_HALF && desk.motion_blur == 1u);
     CHECK(cine.depth_of_field == SAGE_R3D_RES_FULL && cine.motion_blur == 1u);

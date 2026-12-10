@@ -1552,6 +1552,7 @@ static int32_t map_vk_format(SageGpuFormat fmt) {
         case SAGE_GPU_FORMAT_RGBA8_UNORM:     return VK_FORMAT_R8G8B8A8_UNORM;
         case SAGE_GPU_FORMAT_BGRA8_UNORM:     return VK_FORMAT_B8G8R8A8_UNORM;
         case SAGE_GPU_FORMAT_RGBA16_FLOAT:    return VK_FORMAT_R16G16B16A16_SFLOAT;
+        case SAGE_GPU_FORMAT_RGBA32_FLOAT:    return VK_FORMAT_R32G32B32A32_SFLOAT;
         case SAGE_GPU_FORMAT_D24_UNORM_S8_UINT: return VK_FORMAT_D24_UNORM_S8_UINT;
         case SAGE_GPU_FORMAT_D32_FLOAT:       return VK_FORMAT_D32_SFLOAT;
         case SAGE_GPU_FORMAT_ASTC_4x4_UNORM:  return VK_FORMAT_ASTC_4x4_UNORM_BLOCK;
@@ -5050,7 +5051,7 @@ void* sage_gpu_vk_create(const SageGpuDeviceConfig* config, const SageGpuBackend
         pool_sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         pool_sizes[1].descriptorCount = 1024u * dscale;
         pool_sizes[2].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        pool_sizes[2].descriptorCount = 6144u * dscale;
+        pool_sizes[2].descriptorCount = 7168u * dscale; /* M25: PBR sets carry 14 samplers */
         if (vk->has_ray_query) {
             pool_sizes[3].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
             pool_sizes[3].descriptorCount = 64u * dscale;

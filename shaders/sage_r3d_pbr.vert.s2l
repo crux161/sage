@@ -26,11 +26,26 @@ struct PointLight {
     vec4 ibl_params;
     vec4 quality0;
     vec4 quality1;
+    /* GL links one SageUbo0 definition per program: keep in step with the fragment stage. */
+    vec4 probe_grid;
+    vec4 probe_origin;
+    vec4 probe_spacing;
+    vec4 probe_sky_scale;
+    vec4 probe_sun_scale;
+    vec4 probe_sun_rot0;
+    vec4 probe_sun_rot1;
+    vec4 probe_sun_rot2;
+    vec4 probe_refl_min;
+    vec4 probe_refl_max;
+    vec4 probe_refl_capture;
+    vec4 decal_grid;
+    vec4 decal_depth;
+    vec4 decal_layout;
 } frame;
 
 struct InstanceData {
     vec4 pos_pad;      /* xyz = position, w = gpu_mat_slot (0 = legacy SageMaterial3D, 1..64 = M16 table) */
-    vec4 scale_pad;
+    vec4 scale_pad;    /* xyz = scale, w = M25 receiving layer bits */
     vec4 quat;
     vec4 albedo_rough;
     vec4 metal_emis_ao;
@@ -48,6 +63,7 @@ struct InstanceData {
 @s2l_out(5, vec2, v_uv)
 @s2l_out(6, vec4, v_clip_pos)
 @s2l_flat_out(7, float, v_mat_index)
+@s2l_flat_out(8, float, v_layers)      /* M25: receiving layer bits (SageR3dLayer) */
 
 vec3 quat_rot(vec4 q, vec3 v) {
     vec3 t = 2.0 * cross(q.xyz, v);
@@ -71,5 +87,6 @@ void main() {
     vec4 clip = frame.view_proj * vec4(wp, 1.0);
     v_clip_pos = clip;
     v_mat_index = d.pos_pad.w;
+    v_layers = d.scale_pad.w;
     gl_Position = clip;
 }

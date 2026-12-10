@@ -97,7 +97,8 @@ typedef enum SageMaterialShadingFlags {
     SAGE_MAT_FLAG_THIN_WALLED  = 1u << 1, /* Leaves, paper, soap films, single-pane glass */
     SAGE_MAT_FLAG_ALPHA_CUTOUT = 1u << 2, /* Alpha test using alpha_cutoff */
     SAGE_MAT_FLAG_UNLIT        = 1u << 3, /* Emit base_color + emissive without BSDF */
-    SAGE_MAT_FLAG_MULTISCATTER = 1u << 4  /* Kulla-Conty GGX energy compensation (default ON) */
+    SAGE_MAT_FLAG_MULTISCATTER = 1u << 4, /* Kulla-Conty GGX energy compensation (default ON) */
+    SAGE_MAT_FLAG_DECAL        = 1u << 5  /* M25: authored projected decal (sage_r3d_decal_apply_material) */
 } SageMaterialShadingFlags;
 
 /* Coarse render-pass bucket matching sage_render3d pipeline splits. */

@@ -30,7 +30,7 @@ extern "C" {
 #define SAGE_GPU_MAX_COLOR_ATTACHMENTS 4u
 #define SAGE_GPU_MAX_SUBPASSES 4u
 #define SAGE_GPU_MAX_PUSH_CONSTANT_BYTES 128u
-#define SAGE_GPU_MAX_BINDINGS 16u
+#define SAGE_GPU_MAX_BINDINGS 20u /* M25: the PBR pipeline uses 17 (3 UBOs + 14 textures) */
 #define SAGE_GPU_MAX_VERTEX_ATTRIBUTES 8u
 
 typedef enum SageGpuBudgetProfile {
@@ -68,7 +68,8 @@ typedef enum SageGpuFormat {
     SAGE_GPU_FORMAT_BC1_UNORM = 9,
     SAGE_GPU_FORMAT_BC3_UNORM = 10,
     SAGE_GPU_FORMAT_BC5_UNORM = 11,
-    SAGE_GPU_FORMAT_BC7_UNORM = 12
+    SAGE_GPU_FORMAT_BC7_UNORM = 12,
+    SAGE_GPU_FORMAT_RGBA32_FLOAT = 13 /* M25: sampled data textures (texelFetch only; not filterable on Mali/GLES) */
 } SageGpuFormat;
 
 typedef enum SageGpuBufferUsage {

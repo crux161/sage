@@ -68,6 +68,7 @@ SageResult sage_r3d_quality_preset(SageR3dQualityPreset preset, SageR3dQualityPr
         p.motion_vectors = SAGE_R3D_MOTION_CAMERA;
         p.taa_sharpen = 0.25f;
         p.probe_gi = (uint32_t)SAGE_R3D_PROBE_GI_STATIC;
+        p.decals = (uint32_t)SAGE_R3D_DECALS_CLUSTERED; /* In-pass: no extra pass on Mali */
         p.render_scale = 0.67f;
         p.dynamic_resolution = 1u;
         p.dynres_min_scale = 0.5f;
@@ -86,6 +87,7 @@ SageResult sage_r3d_quality_preset(SageR3dQualityPreset preset, SageR3dQualityPr
         p.depth_of_field = SAGE_R3D_RES_HALF;
         p.motion_blur = 1u;
         p.probe_gi = (uint32_t)SAGE_R3D_PROBE_GI_DYNAMIC;
+        p.decals = (uint32_t)SAGE_R3D_DECALS_CLUSTERED;
         p.dynamic_resolution = 1u;
         p.dynres_min_scale = 0.67f;
         p.dynres_max_scale = 1.0f;
@@ -108,6 +110,7 @@ SageResult sage_r3d_quality_preset(SageR3dQualityPreset preset, SageR3dQualityPr
         p.depth_of_field = SAGE_R3D_RES_FULL;
         p.motion_blur = 1u;
         p.probe_gi = (uint32_t)SAGE_R3D_PROBE_GI_DYNAMIC;
+        p.decals = (uint32_t)SAGE_R3D_DECALS_CLUSTERED;
         break;
     case SAGE_R3D_QUALITY_AUTHORING:
         /* SAGE-Lab previews: desktop tiers, fixed resolution and no temporal
@@ -115,6 +118,7 @@ SageResult sage_r3d_quality_preset(SageR3dQualityPreset preset, SageR3dQualityPr
         p = q_base(preset, "authoring");
         p.vram_budget_bytes = 2048ull * 1024ull * 1024ull;
         p.probe_gi = (uint32_t)SAGE_R3D_PROBE_GI_STATIC;
+        p.decals = (uint32_t)SAGE_R3D_DECALS_CLUSTERED;
         break;
     default:
         return SAGE_ERR_ARGUMENT;
@@ -245,7 +249,7 @@ SageResult sage_r3d_quality_validate(const SageR3dQualityProfile* in,
         adj |= SAGE_R3D_QUALITY_ADJ_TEMPORAL;
     }
     p.probe_gi = q_clamp_u(p.probe_gi, 0u, (uint32_t)SAGE_R3D_PROBE_GI_DYNAMIC, &adj);
-    q_force_off(&p.decals, SAGE_R3D_QUALITY_ADJ_FUTURE_TIER, &adj);
+    p.decals = q_clamp_u(p.decals, 0u, (uint32_t)SAGE_R3D_DECALS_CLUSTERED, &adj);
     if (p.reserved0 != 0u) {
         p.reserved0 = 0u;
         adj |= SAGE_R3D_QUALITY_ADJ_RANGE;

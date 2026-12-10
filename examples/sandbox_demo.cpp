@@ -482,6 +482,7 @@ extern "C" SageResult sb_init(SageApp* app, void* ud) {
     SageWaterConfig wcfg = sage_water_config_default();
     st->vfx = sage_vfx_create(&wcfg, NULL);
     if (r3d_gpu) (void)sage_vfx_init_compute(st->vfx, r3d_gpu, &st->sh_vfx_comp);
+    if (st->r3d) (void)sage_vfx_create_decal_images(st->vfx, st->r3d); /* M25 skid/impact/puddle art */
 
     for (int i = 0; i < 3; ++i) {
         SageFracturePropDesc pd = {};

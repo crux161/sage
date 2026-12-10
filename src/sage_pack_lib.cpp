@@ -2278,6 +2278,7 @@ static bool pack_material_ini(const std::string& ini_path,
         else if (k == "alpha_cutout") { if (parse_bool_str(v)) m.shading_flags |= SAGE_MAT_FLAG_ALPHA_CUTOUT; else m.shading_flags &= ~SAGE_MAT_FLAG_ALPHA_CUTOUT; }
         else if (k == "unlit") { if (parse_bool_str(v)) m.shading_flags |= SAGE_MAT_FLAG_UNLIT; else m.shading_flags &= ~SAGE_MAT_FLAG_UNLIT; }
         else if (k == "multiscatter") { if (parse_bool_str(v)) m.shading_flags |= SAGE_MAT_FLAG_MULTISCATTER; else m.shading_flags &= ~SAGE_MAT_FLAG_MULTISCATTER; }
+        else if (k == "decal") { if (parse_bool_str(v)) m.shading_flags |= SAGE_MAT_FLAG_DECAL; else m.shading_flags &= ~SAGE_MAT_FLAG_DECAL; }
         else if (k == "albedo_tex") { m.albedo_tex = uval(); }
         else if (k == "orm_tex") { m.orm_tex = uval(); }
         else if (k == "normal_tex") { m.normal_tex = uval(); }
@@ -2536,6 +2537,7 @@ static bool transpile_s2l_string(const std::string& s2l_src,
         out_glsl += "#version 310 es\n";
         out_glsl += "precision highp float;\n";
         out_glsl += "precision highp int;\n";
+        out_glsl += "precision highp sampler2D;\n"; /* M24/M25 float data textures via texelFetch */
         out_glsl += "#define S2L_ESSL310 1\n";
         out_glsl += "#define S2L_INSTANCE_ID gl_InstanceID\n";
         out_glsl += "#define S2L_VERTEX_ID gl_VertexID\n";
