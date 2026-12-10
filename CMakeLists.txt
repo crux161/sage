@@ -519,6 +519,13 @@ target_compile_features(sage_fluid_render PUBLIC c_std_99)
 set_target_properties(sage_fluid_render PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_fluid_render PUBLIC sage_fluid sage_volume sage_gpu sage_material)
 
+# M26: incompressible flow CPU reference (staggered MAC, Chorin projection).
+add_library(sage_flow STATIC src/sage_flow.c)
+target_include_directories(sage_flow PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_compile_features(sage_flow PUBLIC c_std_99)
+set_target_properties(sage_flow PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_flow PUBLIC sage_platform)
+
 add_library(sage_seq STATIC src/sage_seq.c)
 target_include_directories(sage_seq
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
@@ -1620,6 +1627,12 @@ if(SAGE_BUILD_TESTS)
                      "${CMAKE_CURRENT_BINARY_DIR}"
                      "demo.sagepack")
 
+        add_executable(sage_m26_test tests/sage_m26_test.cpp)
+        target_compile_features(sage_m26_test PRIVATE cxx_std_17)
+        target_link_libraries(sage_m26_test PRIVATE sage_flow sage_fluid)
+        add_test(NAME sage_m26_test COMMAND sage_m26_test)
+        set_tests_properties(sage_m26_test PROPERTIES TIMEOUT 300)
+
         add_executable(sage_fluid_mesh_test tests/sage_fluid_mesh_test.cpp)
         target_compile_features(sage_fluid_mesh_test PRIVATE cxx_std_17)
         sage_apply_cxx_portability(sage_fluid_mesh_test)
@@ -1715,7 +1728,7 @@ set(SAGE_RUNTIME_CORE_TARGETS
     sage_ecs sage_jobs sage_profile sage_renderer sage_gpu sage_phys
     sage_audio sage_platform sage_material sage_asset sage_sky sage_render3d
     sage_vehicle sage_anim sage_radio sage_rt sage_rt_metal sage_stream
-    sage_ai sage_script sage_ui sage_seq sage_vfx sage_fluid sage_fluid_render sage_volume
+    sage_ai sage_script sage_ui sage_seq sage_vfx sage_fluid sage_fluid_render sage_volume sage_flow
     sage_replay sage_player_main sage_probe
 )
 
@@ -1853,6 +1866,7 @@ set(SAGE_PUBLIC_HEADERS
     include/sage/sage_volume.h
     include/sage/sage_volume_pack.h
     include/sage/sage_fluid.h
+    include/sage/sage_flow.h
     include/sage/sage_fluid_render.h
     include/sage/sage_vfx.h
 )

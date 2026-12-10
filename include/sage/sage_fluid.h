@@ -8,7 +8,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define SAGE_FLUID_ABI_VERSION 2u
+#define SAGE_FLUID_ABI_VERSION 3u /* 3 = M26 diagnostics: adaptive substepping + PBF stats */
 #define SAGE_FLUID_DIAGNOSTIC_DENSITY 1u
 #define SAGE_FLUID_DIAGNOSTIC_CFL 2u
 #define SAGE_FLUID_MEMORY_LIMIT (8u * 1024u * 1024u)
@@ -66,7 +66,12 @@ typedef struct SageFluidConfig {
     SageGpuDevice *gpu;              /* Borrowed Vulkan device for SAGE_FLUID_VK_PBF. */
     uint32_t gpu_sdf_voxel_capacity; /* Shared collider upload capacity, default 512000. */
     /* Sparse Eulerian gas tuning (SAGE_FLUID_CPU_GAS). Zero gas_dimensions derives
-     * the grid from bounds and spacing_m (each edge clamped to 8..64 cells). */
+     * the grid from bounds and spacing_m (each edge clamped to 8..64 cells).
+     * Field placement (M26 contract): the gas backend is COLLOCATED - velocity,
+     * density and temperature live at cell centers on an 8^3 block-masked grid,
+     * with a Jacobi pressure projection. It is documented as collocated and is
+     * not relabeled staggered; `sage_flow` is the staggered MAC reference the
+     * M26 physical fixtures measure. */
     uint32_t gas_dimensions[3];
     float gas_ambient_temperature_k;   /* Default 293.15 K. */
     float gas_buoyancy;                /* Temperature forcing scale, default 1.0. */
@@ -74,6 +79,11 @@ typedef struct SageFluidConfig {
     float gas_dissipation_per_second;  /* Density half-life forcing, default 0.35. */
     float gas_emission_density;        /* Emitter source rate, default 8.0 /s. */
     float gas_emitter_radius_m;        /* Gaussian emitter radius, default 0.25 m. */
+    /* M26: bounded adaptive substepping for particle backends. 1 (default) splits
+     * each fixed step internally so fast particles travel <= 0.8 * spacing per
+     * substep, within max_substeps; 0 keeps the legacy fixed-dt deterministic
+     * path where only the per-particle speed clamp bounds travel. */
+    int32_t adaptive_substeps;
 } SageFluidConfig;
 typedef struct SageFluidStats {
     SageFluidBackend backend;
@@ -87,6 +97,15 @@ typedef struct SageFluidStats {
     /* Gas diagnostics (zero for particle backends). */
     uint32_t active_blocks, active_cells;
     float max_temperature_k, max_speed_mps;
+    /* M26 PBF diagnostics (zero for gas backends). Density errors are
+     * |density/rest - 1| percentiles over the last solved step; the momentum
+     * exchange is the cumulative impulse the solver applied to colliders (N s). */
+    float density_error_p50, density_error_p95, density_error_max; /* |err| percentiles/max */
+    float displaced_volume_m3;        /* count * spacing^dimensions */
+    float momentum_exchange_ns[3];
+    uint64_t substeps_total;          /* Cumulative physics substeps (adaptive or fixed) */
+    uint64_t substep_limit_hits;      /* Advances where the bound clamped the substep count */
+    double clamped_interval_seconds;  /* Time simulated under the per-particle speed clamp */
 } SageFluidStats;
 typedef struct SageFluidGasInfo {
     uint32_t dimensions[3], active_blocks;

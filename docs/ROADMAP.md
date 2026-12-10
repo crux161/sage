@@ -1316,7 +1316,7 @@ synthetic per-profile cost table.
 
 ### M26–M30 — Fluid Numerics, Hybrid Liquids & Surface-Water Upgrades
 
-**Status: planned, 2026-12-08.** These milestones upgrade M20's fluid systems and
+**Status: M26 done (2026-12-10); M27–M30 planned, 2026-12-08.** These milestones upgrade M20's fluid systems and
 cover the numerical methods that its original scope did not specify. They do
 **not** defer M20's existing exits: the portable CPU/Vulkan liquid solver,
 material-aware liquid rendering, sparse Eulerian fire/smoke with thermal
@@ -1371,39 +1371,54 @@ and consumes M26's field contracts. M21 quality profiles select available
 runtime options. S4 reflection and S5 lifecycle/checkpoints expose the controls
 through the SDK, without introducing an engine dependency on SAGE-Lab.
 
-#### M26 — Incompressible Flow Reference & Numerical Contracts
+#### M26 — Incompressible Flow Reference & Numerical Contracts ✅ (2026-12-10)
 
-- [ ] Implement a pure-C99 CPU reference for incompressible Navier–Stokes flow,
-      initially constant-density and with explicit viscosity. Document units,
-      gravity, boundary conditions, and the low-Mach/Boussinesq assumptions used
-      for temperature-driven smoke. Combustion expansion, where enabled, must
-      expose its nonzero divergence target rather than claim strict zero divergence.
-- [ ] Use a staggered **MAC grid**: face-centered velocity, cell-centered
-      pressure and transported scalars. Document the actual placement of every
-      field in each production backend, including any collocated representation.
-      Validate compatible discrete divergence/gradient operators and suppression
-      of checkerboard pressure modes; a collocated backend must meet the same
-      physical tests, not be relabeled as staggered.
-- [ ] Implement **operator splitting / Chorin projection**: transport, external
-      forces and viscosity, pressure solution, then velocity correction. Specify
-      pressure gauges, solid normal velocity, free-surface/inflow/outflow
-      conditions, disconnected domains, and solvability for closed Neumann regions.
-- [ ] Provide **semi-Lagrangian advection** with trilinear interpolation and
-      **RK2 midpoint** backtracing. Define ghost-cell/extrapolation rules at
-      sparse-block and solid boundaries. Add a limited higher-order correction
-      only with overshoot and positivity tests. Report whole-step splitting
-      order separately from RK2 trajectory order.
-- [ ] Add grid **pressure Poisson** assembly/operator application and an
-      **iterative Jacobi** reference. Expose normalized pressure residual,
-      divergence error, iteration count, and explicit nonconvergence status.
-- [ ] Validate **thermal buoyancy**, cooling and **vorticity confinement** against
-      M20's integrated gas backend. Expose physical forcing separately from
-      artistic enhancement; confinement disabled must give a useful baseline.
-- [ ] Upgrade PBF diagnostics: density error distributions, displaced volume,
-      momentum exchange, viscosity/surface-tension calibration and timestep
-      sensitivity. Add bounded adaptive substepping so stable high-speed motion
-      does not depend solely on silently damping velocity; report every clamp
-      and dropped interval. Keep the fixed-step deterministic mode available.
+- [x] **`sage_flow` CPU reference:** a pure-C99, single-threaded, heap-only
+      incompressible Navier–Stokes reference ([sage_flow.h](../include/sage/sage_flow.h),
+      [sage_flow.c](../src/sage_flow.c)): constant density, explicit viscosity,
+      SI units, gravity, closed-wall/periodic boundaries, and documented
+      low-Mach/Boussinesq assumptions for temperature-driven flow. Combustion
+      expansion is explicitly out of scope: a backend that enables it must expose
+      its nonzero divergence target instead of claiming strict zero divergence.
+- [x] **Staggered MAC grid:** face-centered u/v/w and cell-centered pressure
+      (p/ρ), density and temperature with the literal index layout documented in
+      the header. Wall mode closes the domain faces (zero normal velocity,
+      free-slip tangential, Neumann pressure); periodic axes wrap and use the
+      mean-removed divergence compatibility; solid cells close all six faces;
+      scalar ghost values clamp to the nearest fluid cell and closed faces carry
+      zero velocity for vector taps. The M20 gas backend is documented as
+      **collocated** (cell-centered interleaved velocities on an 8³ block-masked
+      grid) and is measured through the same forcing fixtures; the MAC reference
+      is the staggered contract, and no backend is relabeled.
+- [x] **Chorin operator splitting:** transport → external forces and viscosity →
+      pressure solve → velocity correction → boundary enforcement, with the
+      pressure gauge (zero-mean on closed all-Neumann domains), solid normal
+      velocity, and closed-domain solvability specified. Disconnected fluid
+      regions are supported through the global mean gauge; per-island gauges are
+      the M27 portfolio's concern.
+- [x] **Advection:** semi-Lagrangian trilinear transport, an RK2 midpoint
+      backtrace, and an RK2-limited MacCormack correction clamped to the source
+      neighborhood min/max (positivity/overshoot), with ghost/extrapolation
+      rules documented. Whole-step splitting order is reported separately from
+      the isolated RK2 trajectory order.
+- [x] **Pressure Poisson:** public operator application (open-face 7-point
+      stencil) and a reference iterative Jacobi solve, implemented as damped
+      Jacobi (ω = 2/3: undamped Jacobi leaves the checkerboard mode at
+      eigenvalue −1 on any bipartite grid) in double precision so the relative
+      residual is not floored by float storage. Reports the gauge-corrected
+      normalized residual, iteration count and explicit nonconvergence.
+- [x] **Thermal forcing vs artistic confinement:** Boussinesq buoyancy, cooling
+      and vorticity confinement are separate controls; confinement 0 is the
+      useful physical baseline, measured against M20's integrated gas backend
+      below.
+- [x] **PBF diagnostics upgrade:** |density/rest − 1| percentile and max
+      histogram, displaced volume, cumulative collider momentum exchange,
+      viscosity/surface-tension calibration fixtures and dt/2 timestep
+      sensitivity, plus bounded adaptive substepping (per-substep travel
+      ≤ 0.8 × spacing within `max_substeps`) with substep, limit-hit, clamp-time
+      and dropped-interval reporting. The legacy fixed-step path remains and is
+      bit-identically deterministic; `SageFluidStats`/config grew additively
+      (ABI version 3).
 
 **Exit:** checked-in analytic/manufactured fields and obstacle fixtures exercise
 32²/64²/128² and 16³/32³/64³ resolutions. Projection reduces nonzero divergence
@@ -1414,7 +1429,46 @@ isolated smooth-field test with interpolation error controlled. Record full
 solver convergence, Taylor–Green vortex decay, rotating-scalar diffusion,
 hydrostatic rest, moving-wall leakage and heated-plume behavior. No fabricated
 precision parity: CPU/GPU comparison tolerances and units are part of each test.
-These are acceptance targets, not measurements already achieved.
+
+**M26 evidence (`sage_m26_test`, Apple M4 Pro; 2026-12-10):** all sections pass in
+~52 s within the full CTest suite.
+
+| Check | Result |
+| --- | --- |
+| Operator contract (16×12×8 grid with a solid block) | max &#124;div(grad p) + A p&#124; = **3.8e-6**; checkerboard pressure is **not** a null mode (&#124;A p&#124;·dx² = 12·&#124;p&#124;) |
+| Projection 32²/64²/128² | pre → post 9.6e-2 → **9.0e-6** (10,728×), 4.9e-2 → **4.7e-6** (10,292×), 2.5e-2 → **2.5e-6** (9,626×); Jacobi 544 / 2,160 / 8,608 iterations at residual ≈ 1e-4 |
+| 3D fixtures 16³/32³/64³ | divergence-free field div0 ≤ 2e-7 1/s; discrete-curl error **0.232 / 0.108 / 0.052** (≈2nd order); projection ≥ 1,004× with post-divergence 4.1e-5 / 2.6e-5 / **1.5e-5** 1/s |
+| RK2 trajectory order (solid rotation, analytic field) | error 6.67e-6 → **1.52e-6 on dt/2 (4.39×)**; forward Euler 3.13e-3 → 1.56e-3 (2.00×) |
+| Taylor–Green vortex decay (ν = 0.05, t ≈ 1) | KE-ratio error **7.4% / 3.9% / 2.0%** at 32²/64²/128² |
+| Rotating-scalar diffusion | peak retained **16.5% / 25.6% / 40.2%** at 32²/64²/128² (monotone) |
+| Limited MacCormack bounds (0/1 data) | **[0.0876, 0.9124]** — positive, no overshoot |
+| Hydrostatic rest | max speed **2.9e-8 m/s**, Δp 14.715 = gH exactly |
+| Moving-lid cavity (leakage) | boundary normal flux **0.0**, total divergence 1e-10 m³/s, post-divergence **1.9e-6 1/s** (3,592 iterations, converged) |
+| Static obstacle | solid-face flux **0.0**, total divergence −5.7e-11 |
+| Pressure reference, 16³ manufactured field | residual **8.9e-7** in 712 iterations (converged); a 40-iteration cap reports 2.5e-1 **nonconverged** |
+| Heated plume (reference) | rise **1.161 m** with buoyancy vs **0.000 m** without; confinement curl 5.63 vs 2.52 physical baseline |
+| M20 gas cross-validation (`SAGE_FLUID_CPU_GAS`) | hot centroid **0.510 m** with buoyancy vs 0.269 m without; confinement vmax 0.56 vs 1.20 baseline (recorded, not tuned) |
+| PBF diagnostics | density-error p50 0.58 / p95 0.80 / max 0.80 (compacted column); displaced volume **0.2621 m³** = count·h³; collider momentum **−35,078 N·s** in stats matches the reaction sum exactly |
+| PBF adaptive substepping | 40 m/s particle travels **0.064 m** (legacy clamp) vs **0.512 m** (8 substeps, 1 limit hit); drop reporting 0.95 s at `max_substeps` 2; fixed-step reruns bit-identical |
+| PBF calibration | shear spread 0.484 → 0.417 m/s at η = 20 Pa·s; droplet RMS radius 0.2557 → 0.2532 m at σ = 1 N/m; dt vs dt/2 settled mean y identical (−0.4796 m) |
+
+**Gaps found and recorded:**
+1. The damped-Jacobi reference is O(N²) iterations; it meets the fixtures but is
+   not a production pressure solver. Scalability (red-black Gauss–Seidel, SOR,
+   FFT backends) is M27's portfolio.
+2. The collocated M20 gas backend keeps its own Jacobi projection; checkerboard
+   pressure is a property of collocated central differences, documented here and
+   bounded by the same buoyancy/confinement measurements — future backends must
+   meet the collocated physical tests rather than being relabeled staggered.
+3. Reference boundary conditions cover closed free-slip walls and periodicity;
+   inflow/outflow and free surfaces are specified in the contract but not yet
+   implemented as reference conditions.
+4. Disconnected fluid regions share the global mean pressure gauge (per-island
+   gauges belong to the M27 solver portfolio).
+5. Combustion/expansion is a documented divergence target only; the reference is
+   single-phase incompressible.
+6. Adaptive substepping is bounded by `max_substeps`; beyond that bound the
+   per-particle speed clamp still applies and every clamp is counted and timed.
 
 #### M27 — Pressure Solver Portfolio & Scalable Projection
 
@@ -1605,7 +1659,7 @@ not claims that Lab already implements them.
 | Area | SAGE baseline / material gap | Existing and new owners |
 | --- | --- | --- |
 | Rendering | PBR/SSS/RT and individual reference tests exist. Temporal reconstruction, comprehensive GI, large-scene lighting and performance qualification remain | M21–M25; M33, M45–M47 |
-| Fluids | M20 portable PBF liquid, sparse gas, depth-aware liquid/volume rendering and the three-tier demo are complete; an NVIDIA NvFlow adapter remains optional | M20; M26–M30; M42 |
+| Fluids | M20 portable PBF liquid, sparse gas, depth-aware liquid/volume rendering and the three-tier demo are complete; an NVIDIA NvFlow adapter remains optional. **M26 Done** — incompressible-flow CPU reference and numerical contracts (`sage_flow` staggered MAC, Chorin projection, RK2 transport, damped-Jacobi pressure) plus PBF diagnostics/adaptive substepping | M20; M26–M30; M42 |
 | Runtime scheduling | ECS is single-thread owned; current jobs API permits one owning batch per pool. No general dependency scheduler is established | M32 |
 | Scene identity and authoring | S3 landed persistent GUIDs, hierarchy, labels/asset refs and self-describing SAGEBIN1 scenes; S4 landed reflective META schemas, validation and a mutable editor; S5 landed deterministic tick snapshots, replay scrubbing, PIE play/pause/step and hot-reload hooks. Full lifecycle polish continues in M35/M53 | M35, M53 |
 | Content pipeline | Typed packs, import and incremental packing exist; shared build caches, robust reimport and distributed cooking need production workflows | S2; M34 |

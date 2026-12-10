@@ -20,6 +20,7 @@ typedef struct Pbf {
     uint32_t *heads, *next;
     int32_t *cells;
     float h, mass, poly, spiky;
+    float step_dt; /* Substeps may be shorter than fixed_dt (M26 adaptive mode). */
 } Pbf;
 static uint32_t hash_cell(int32_t x, int32_t y, int32_t z, uint32_t mask) {
     return (((uint32_t)x * 73856093u) ^ ((uint32_t)y * 19349663u) ^ ((uint32_t)z * 83492791u)) &
@@ -139,7 +140,7 @@ static void delta_rows(uint32_t begin, uint32_t end, uint32_t worker, void *raw)
 static void velocity_rows(uint32_t begin, uint32_t end, uint32_t worker, void *raw) {
     (void)worker;
     Pbf *s = (Pbf *)raw;
-    float h = s->h, dt = s->cfg.fixed_dt, rho = s->cfg.material.density_kg_m3;
+    float h = s->h, dt = s->step_dt, rho = s->cfg.material.density_kg_m3;
     float nu = clampf(s->cfg.properties.dynamic_viscosity_pas / rho * dt /
                           (s->cfg.spacing_m * s->cfg.spacing_m),
                       0, .5f);
@@ -179,7 +180,8 @@ static void parallel(Pbf *s, SageParallelForFn fn) {
     if (!s->cfg.jobs || sage_jobs_parallel_for(s->cfg.jobs, s->count, 128, fn, s) != SAGE_OK)
         fn(0, s->count, 0, s);
 }
-static void collide(Pbf *s, uint32_t i, const SageFluidCollider *cs, uint32_t n, int reaction) {
+static void collide(Pbf *s, uint32_t i, const SageFluidCollider *cs, uint32_t n, int reaction,
+                    float dt) {
     float *p = s->pred + 3 * i;
     float radius = s->cfg.spacing_m * .45f;
     for (uint32_t c = 0; c < n; ++c) {
@@ -193,7 +195,8 @@ static void collide(Pbf *s, uint32_t i, const SageFluidCollider *cs, uint32_t n,
         for (int k = 0; k < 3; ++k) {
             float correction = fminf(radius - d, 200000.0f) * normal[k] / l;
             p[k] += correction;
-            impulse[k] = -s->mass * correction / s->cfg.fixed_dt;
+            impulse[k] = -s->mass * correction / dt;
+            s->stats.momentum_exchange_ns[k] += impulse[k];
         }
         if (reaction && cs[c].reaction)
             cs[c].reaction(cs[c].context, p, impulse);
@@ -203,9 +206,11 @@ static void collide(Pbf *s, uint32_t i, const SageFluidCollider *cs, uint32_t n,
     if (s->cfg.dimensions == 2)
         p[2] = 0;
 }
-static void step(Pbf *s, const SageWeatherState *weather, const SageFluidCollider *cs, uint32_t n) {
-    float dt = s->cfg.fixed_dt;
+static void step(Pbf *s, float dt, const SageWeatherState *weather, const SageFluidCollider *cs,
+                 uint32_t n) {
     float wind[3] = {0}, rain = 0;
+    int clamped = 0;
+    s->step_dt = dt;
     if (weather) {
         wind[0] = weather->wind_dir[0] * (weather->wind_speed_mps + weather->wind_gust_mps);
         wind[2] = weather->wind_dir[1] * (weather->wind_speed_mps + weather->wind_gust_mps);
@@ -234,11 +239,13 @@ static void step(Pbf *s, const SageWeatherState *weather, const SageFluidCollide
         }
         float max_speed = s->h / dt * .4f,
               scale = v2 > max_speed * max_speed ? max_speed / sqrtf(v2) : 1;
-        if (scale < 1)
+        if (scale < 1) {
             ++s->stats.cfl_limited_particles;
+            clamped = 1;
+        }
         for (int k = 0; k < 3; ++k)
             s->pred[3 * i + k] = s->p[i].position[k] + v[k] * scale * dt;
-        collide(s, i, cs, n, 1);
+        collide(s, i, cs, n, 1, dt);
     }
     for (uint32_t it = 0; it < s->cfg.iterations; ++it) {
         build_hash(s);
@@ -257,7 +264,7 @@ static void step(Pbf *s, const SageWeatherState *weather, const SageFluidCollide
         for (uint32_t i = 0; i < s->count; ++i) {
             for (int k = 0; k < 3; ++k)
                 s->pred[3 * i + k] += relax * s->delta[3 * i + k];
-            collide(s, i, cs, n, 1);
+            collide(s, i, cs, n, 1, dt);
         }
     }
     build_hash(s);
@@ -268,6 +275,37 @@ static void step(Pbf *s, const SageWeatherState *weather, const SageFluidCollide
             s->vel[3 * i + k] = (s->pred[3 * i + k] - s->p[i].position[k]) / dt;
         s->stats.max_density_error =
             fmaxf(s->stats.max_density_error, s->p[i].density / s->cfg.material.density_kg_m3 - 1);
+    }
+    if (clamped) s->stats.clamped_interval_seconds += (double)dt;
+    {   /* M26: |density/rest - 1| distribution over the solved step. */
+        enum { BINS = 256 };
+        uint32_t hist[BINS];
+        uint32_t i, p50 = 0, p95 = 0, want50, want95;
+        float rho = s->cfg.material.density_kg_m3;
+        float emax = 0.0f;
+        memset(hist, 0, sizeof(hist));
+        for (i = 0; i < s->count; ++i) {
+            float err = fabsf(s->p[i].density / rho - 1.0f);
+            uint32_t b = err >= 1.0f ? BINS - 1u : (uint32_t)(err * (float)(BINS - 1));
+            hist[b]++;
+            if (err > emax) emax = err;
+        }
+        s->stats.density_error_max = emax;
+        want50 = (uint32_t)(((uint64_t)s->count * 50u) / 100u);
+        want95 = (uint32_t)(((uint64_t)s->count * 95u) / 100u);
+        if (s->count == 0u) {
+            want50 = want95 = 0u;
+        }
+        {
+            uint32_t acc = 0;
+            for (i = 0; i < BINS; ++i) {
+                acc += hist[i];
+                if (!p50 && acc > want50) p50 = i;
+                if (!p95 && acc > want95) p95 = i;
+            }
+        }
+        s->stats.density_error_p50 = s->count ? (float)p50 / (float)(BINS - 1) : 0.0f;
+        s->stats.density_error_p95 = s->count ? (float)p95 / (float)(BINS - 1) : 0.0f;
     }
     parallel(s, velocity_rows);
     for (uint32_t i = 0; i < s->count; ++i) {
@@ -293,6 +331,7 @@ static void step(Pbf *s, const SageWeatherState *weather, const SageFluidCollide
                            s->cfg.contact_friction * (v[k] - cv[k] - vn * normal[k]);
                 v[k] += dv;
                 impulse[k] = -s->mass * dv;
+                s->stats.momentum_exchange_ns[k] += impulse[k];
             }
             if (cs[c].reaction)
                 cs[c].reaction(cs[c].context, p, impulse);
@@ -387,7 +426,29 @@ static SageResult pbf_advance(void *raw, float dt, const SageWeatherState *weath
     s->accumulator += dt;
     while (s->accumulator + 1e-9 >= s->cfg.fixed_dt &&
            s->stats.last_substeps < s->cfg.max_substeps) {
-        step(s, weather, cs, n);
+        uint32_t sub = 1u;
+        if (s->cfg.adaptive_substeps && s->count) {
+            /* M26: bound per-substep travel to 0.8 * spacing so fast motion is
+             * resolved instead of silently clamped; bounded by max_substeps. */
+            float vmax2 = 0.0f;
+            for (uint32_t i = 0; i < s->count; ++i) {
+                const float *v = s->p[i].velocity;
+                float v2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                if (v2 > vmax2) vmax2 = v2;
+            }
+            if (vmax2 > 0.0f) {
+                float dt_max = 0.8f * s->cfg.spacing_m / sqrtf(vmax2);
+                if (dt_max < s->cfg.fixed_dt) {
+                    sub = (uint32_t)ceilf(s->cfg.fixed_dt / dt_max);
+                }
+            }
+            if (sub > s->cfg.max_substeps) {
+                sub = s->cfg.max_substeps;
+                ++s->stats.substep_limit_hits;
+            }
+        }
+        for (uint32_t m = 0; m < sub; ++m) step(s, s->cfg.fixed_dt / (float)sub, weather, cs, n);
+        s->stats.substeps_total += sub;
         s->accumulator = fmax(0, s->accumulator - s->cfg.fixed_dt);
         ++s->stats.last_substeps;
     }
@@ -407,9 +468,13 @@ static void pbf_stats(const void *raw, SageFluidStats *out) {
     const Pbf *s = (const Pbf *)raw;
     *out = s->stats;
     out->particle_count = s->count;
+    out->displaced_volume_m3 =
+        (float)s->count * (s->cfg.dimensions == 3 ? s->cfg.spacing_m * s->cfg.spacing_m *
+                                                       s->cfg.spacing_m
+                                                 : s->cfg.spacing_m * s->cfg.spacing_m);
 }
 static const SageFluidOps builtin = {
-    2,           sizeof(SageFluidOps), SAGE_FLUID_CPU_PBF, pbf_create, pbf_destroy, pbf_emit,
+    SAGE_FLUID_ABI_VERSION, sizeof(SageFluidOps), SAGE_FLUID_CPU_PBF, pbf_create, pbf_destroy, pbf_emit,
     pbf_advance, pbf_particles,        pbf_stats,          NULL,       NULL,       NULL,
     NULL,        NULL};
 static SageFluidOps plugins[8];
@@ -450,6 +515,7 @@ SageFluidConfig sage_fluid_config_default(void) {
     c.gas_dissipation_per_second = .35f;
     c.gas_emission_density = 8.0f;
     c.gas_emitter_radius_m = .25f;
+    c.adaptive_substeps = 1;
     return c;
 }
 static const SageFluidOps *find_ops(SageFluidBackend b) {
@@ -502,6 +568,7 @@ SageFluidWorld *sage_fluid_create(const SageFluidConfig *config, const SageAlloc
         if (fabsf(c.gravity[k]) > 10000 || fabsf(c.bounds_min[k]) > 100000 ||
             fabsf(c.bounds_max[k]) > 100000 || c.bounds_max[k] - c.bounds_min[k] < 2 * c.spacing_m)
             return NULL;
+    c.adaptive_substeps = c.adaptive_substeps ? 1 : 0;
     if (c.memory_budget_bytes <= sizeof(SageFluidWorld))
         return NULL;
     c.memory_budget_bytes -= sizeof(SageFluidWorld);
