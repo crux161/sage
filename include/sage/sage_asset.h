@@ -828,6 +828,15 @@ SageResult sage_asset_mount_patch(SageAssetManager* manager,
 SageResult sage_asset_unmount_pack(SageAssetManager* manager,
                                    const char* pack_path);
 
+/*
+ * Unmounts the nested subpack previously mounted from `subpack_entry_path`,
+ * matched by its zero-copy slice (subpacks share the parent pack path, so
+ * sage_asset_unmount_pack() cannot address them individually). Loaded asset
+ * payloads are manager-owned copies and remain valid after unmounting.
+ */
+SageResult sage_asset_unmount_subpack(SageAssetManager* manager,
+                                      const char* subpack_entry_path);
+
 /* Read-only mounted pack & cold-trailer enumeration (S2 asset browser API). */
 typedef struct SageAssetPackInfo {
     char pack_path[128];

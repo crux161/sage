@@ -128,6 +128,12 @@ SageResult sage_pack_add_mesh(SagePackContext* ctx,
 SageResult sage_pack_add_mesh_raw(SagePackContext* ctx, const char* vpath,
                                   const float* vertices, uint32_t vertex_count,
                                   const uint32_t* indices, uint32_t index_count);
+/* Raw mesh seam with explicit LOD-chain length: max_lods=1 skips the auto-
+ * simplified LOD1 (pre-batched geometry whose LODs are separate assets). */
+SageResult sage_pack_add_mesh_raw_lod(SagePackContext* ctx, const char* vpath,
+                                      const float* vertices, uint32_t vertex_count,
+                                      const uint32_t* indices, uint32_t index_count,
+                                      uint32_t max_lods);
 SageResult sage_pack_add_texture_raw(SagePackContext* ctx, const char* vpath,
                                      const uint8_t* rgba8, uint32_t width, uint32_t height);
 /* Packs a pre-serialized SAGEBIN1 scene blob with the SCENE asset type. */
@@ -150,6 +156,12 @@ SageResult sage_pack_add_audio_bank(SagePackContext* ctx,
 SageResult sage_pack_add_schema(SagePackContext* ctx,
                                 const char* vpath,
                                 const char* ini_path);
+/* S2: packs a pre-built SAGEBIN1 schema blob (multi-instance tables authored
+ * by host bakers) with the SCHEMA asset type; compression stays in sage_pack. */
+SageResult sage_pack_add_schema_raw(SagePackContext* ctx,
+                                    const char* vpath,
+                                    const uint8_t* bin1_bytes,
+                                    size_t byte_size);
 SageResult sage_pack_add_blob(SagePackContext* ctx,
                               const char* vpath,
                               const char* file_path);

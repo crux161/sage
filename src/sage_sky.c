@@ -140,6 +140,9 @@ struct SageSky {
     float mie_anisotropy;
     float ozone_density;
 
+    float sun_dir_override[3];
+    int32_t has_sun_dir_override;
+
     WeatherPresetParams presets[SAGE_WEATHER_PRESET_COUNT];
     RegionOverrideParams regions[SAGE_SKY_REGION_COUNT];
 
@@ -239,6 +242,18 @@ static void evaluate_sky_state(SageSky* sky) {
         st->moon_dir[1] = -st->sun_dir[1];
         st->moon_dir[2] = -st->sun_dir[2] * 0.7f + 0.25f;
         norm3(st->moon_dir);
+
+        /* Fixed sun direction override (baked scene parity): replaces the
+         * astronomical trajectory while keyframes keep driving colors. */
+        if (sky->has_sun_dir_override) {
+            memcpy(st->sun_dir, sky->sun_dir_override, sizeof(st->sun_dir));
+            st->sun_elevation = st->sun_dir[1];
+            st->is_night = (st->sun_elevation < -0.04f) ? 1 : 0;
+            st->moon_dir[0] = -st->sun_dir[0];
+            st->moon_dir[1] = -st->sun_dir[1];
+            st->moon_dir[2] = -st->sun_dir[2] * 0.7f + 0.25f;
+            norm3(st->moon_dir);
+        }
     }
 
     /* 2. Eased 24-hour keyframe interpolation */
@@ -508,6 +523,15 @@ SageResult sage_sky_load_schema(SageSky* sky, const SageSchemaView* schema) {
         if (sage_schema_read_f32(schema, sidx, 0u, "cloud_top_m", &v) == SAGE_OK) sky->cloud_top_m = v;
         if (sage_schema_read_f32(schema, sidx, 0u, "mie_anisotropy", &v) == SAGE_OK) sky->mie_anisotropy = v;
         if (sage_schema_read_f32(schema, sidx, 0u, "ozone_density", &v) == SAGE_OK) sky->ozone_density = v;
+        {
+            float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+            if (sage_schema_read_f32(schema, sidx, 0u, "sun_dir_x", &sx) == SAGE_OK &&
+                sage_schema_read_f32(schema, sidx, 0u, "sun_dir_y", &sy) == SAGE_OK &&
+                sage_schema_read_f32(schema, sidx, 0u, "sun_dir_z", &sz) == SAGE_OK) {
+                const float dir[3] = { sx, sy, sz };
+                sage_sky_set_sun_dir_override(sky, dir);
+            }
+        }
     }
 
     load_preset_from_schema(schema, "WeatherClear", &sky->presets[SAGE_WEATHER_CLEAR]);
@@ -534,6 +558,19 @@ void sage_sky_set_time_of_day(SageSky* sky, float hours_0_to_24) {
 void sage_sky_set_time_scale(SageSky* sky, float hours_per_second) {
     if (!sky) return;
     sky->time_scale = hours_per_second;
+}
+
+void sage_sky_set_sun_dir_override(SageSky* sky, const float toward_sun[3]) {
+    if (!sky) return;
+    if (!toward_sun) {
+        sky->has_sun_dir_override = 0;
+    } else {
+        float d[3] = { toward_sun[0], toward_sun[1], toward_sun[2] };
+        norm3(d);
+        memcpy(sky->sun_dir_override, d, sizeof(d));
+        sky->has_sun_dir_override = 1;
+    }
+    evaluate_sky_state(sky);
 }
 
 float sage_sky_time_of_day(const SageSky* sky) {

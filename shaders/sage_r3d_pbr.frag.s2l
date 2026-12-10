@@ -43,6 +43,8 @@ struct MaterialGpu {
     mat4 light_vp_near;
     vec4 env_params; /* x = env_intensity, y = time_s, z = near_shadow_texel, w = env_max_mip */
     vec4 ibl_params; /* x = has_irradiance, y = has_bsdf_lut, z = inv_res_x, w = inv_res_y */
+    vec4 fog_extinction; /* chromatic fog extinction 1/m (x>0 enables), w unused */
+    vec4 fol_fade;       /* foliage crossfade band metres (x=start, y=end) */
 } frame;
 
 @s2l_ubo(2, SageUbo2) {
@@ -567,6 +569,13 @@ void main() {
     sp.metallic = clamp(sp.metallic * orm_s.b, 0.0, 1.0);
     sp.rough = clamp(sp.rough * orm_s.g, 0.04, 1.0);
     sp.ao = clamp(sp.ao * orm_s.r, 0.0, 1.0);
+#ifdef S2L_FOLIAGE
+    /* Baked canopy cues: uv.x selects a 16x1 palette tint texel, uv.y carries
+     * the vertex AO (height x radial interior depth) from the host baker. */
+    sp.albedo = pow(texelFetch(u_tex4, ivec2(int(clamp(v_uv.x, 0.0, 0.999) * 16.0), 0), 0).rgb,
+                    vec3(2.2));
+    sp.ao = clamp(v_uv.y, 0.0, 1.0);
+#endif
 
     if ((sp.sflags & FLAG_UNLIT) != 0u) {
         out_hdr = vec4(sp.albedo + sp.emissive, sp.opacity);
@@ -648,6 +657,15 @@ void main() {
         Lo_diff += d0;
         Lo_spec += s0;
     }
+#ifdef S2L_FOLIAGE
+    {
+        /* Wrap lighting + backlit translucency: sunlit canopy edges glow. */
+        float wrap = clamp((dot(N, Lsun) + 0.45) / 1.45, 0.0, 1.0);
+        float bac = pow(clamp(dot(V, -Lsun), 0.0, 1.0), 3.0);
+        Lo_diff += sp.albedo * frame.sun_color_int.rgb * frame.sun_color_int.w *
+                   (wrap * 0.30 + bac * 0.20) * shadow;
+    }
+#endif
 
     /* Lightning burst */
     if (frame.lightning_pos_flash.w > 0.01) {
@@ -769,6 +787,14 @@ void main() {
         float cam_dist = length(frame.camera_pos.xyz - v_world_pos);
         fog_f = clamp(1.0 - exp(-cam_dist * frame.fog_color_density.w), 0.0, 0.92);
     }
+    /* Chromatic exponential fog: exp2(-t * extinction_rgb) toward fog color. */
+    vec3 fog_f3 = vec3(fog_f);
+    if (frame.fog_extinction.x > 0.0000001) {
+        float cam_dist = length(frame.camera_pos.xyz - v_world_pos);
+        fog_f3 = clamp(vec3(1.0) - exp2(-cam_dist * frame.fog_extinction.xyz),
+                       vec3(0.0), vec3(0.92));
+        fog_f = max(fog_f3.r, max(fog_f3.g, fog_f3.b));
+    }
 
 #ifdef S2L_SSS_DIFFUSE_ONLY
     vec3 sss_diff_out = mix(diff_final, frame.fog_color_density.rgb, fog_f);
@@ -839,10 +865,19 @@ void main() {
     }
 #endif
 
-    /* M5 Aerial perspective distance fog */
+    /* M5 Aerial perspective distance fog (chromatic when enabled) */
     if (fog_f > 0.0) {
-        color = mix(color, frame.fog_color_density.rgb, fog_f);
+        color = mix(color, frame.fog_color_density.rgb, fog_f3);
     }
+#ifdef S2L_FOLIAGE
+    /* Dithered distance crossfade into the far-field SDF/HLOD canopy pass. */
+    if (frame.fol_fade.y > frame.fol_fade.x) {
+        float cam_dist = length(frame.camera_pos.xyz - v_world_pos);
+        float keep = 1.0 - smoothstep(frame.fol_fade.x, frame.fol_fade.y, cam_dist);
+        float dith = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+        if (keep < dith) discard;
+    }
+#endif
 #ifdef S2L_TRANSMISSION
     out_hdr = vec4(color, 1.0);
 #else

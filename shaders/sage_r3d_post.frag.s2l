@@ -14,6 +14,7 @@
     float ssao_strength;
     float near_plane;
     float far_plane;
+    float stylized_grade;
 } pc;
 
 @s2l_in(0, vec2, v_uv)
@@ -79,6 +80,15 @@ void main() {
 
     float lum = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
     mapped = clamp(mix(vec3(lum), mapped, pc.saturation), 0.0, 1.0);
+    if (pc.stylized_grade > 0.001) {
+        /* Warm sunlit highlights / cool humid shadow lift (rainforest grade). */
+        float g = clamp(pc.stylized_grade, 0.0, 1.0);
+        vec3 warm = vec3(1.05, 1.00, 0.90);
+        vec3 cool = vec3(0.92, 0.97, 1.06);
+        mapped *= mix(vec3(1.0), mix(cool, warm, smoothstep(0.18, 0.75, lum)), g);
+        mapped += (1.0 - lum) * vec3(0.010, 0.016, 0.026) * g;
+        mapped = clamp(mapped, 0.0, 1.0);
+    }
     vec2 d = v_uv - vec2(0.5);
     mapped *= clamp(1.0 - dot(d, d) * pc.vignette * 2.0, 0.5, 1.0);
 

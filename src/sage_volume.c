@@ -2,10 +2,13 @@
 #include "sage/sage_volume.h"
 #include "lz4.h"
 #include "sage_volume_format.h"
+#include "sage_volume_internal.h"
+#include "sage_volume_vibrant.h"
 #define XXH_INLINE_ALL
 #include "xxhash.h"
 #include <limits.h>
 #include <math.h>
+#include <stddef.h>
 #define INVALID_FRAME UINT32_MAX
 typedef struct Frame {
     uint64_t offset;
@@ -417,7 +420,9 @@ static const SageVolumePlaybackOps builtin = {1,
                                               open_close,
                                               open_seek,
                                               open_sample,
-                                              open_info};
+                                              open_info,
+                                              NULL,
+                                              NULL};
 static SageVolumePlaybackOps plugins[8];
 static uint32_t plugin_count;
 struct SageVolumePlayer {
@@ -437,13 +442,16 @@ struct SageVolumePlayer {
 static const SageVolumePlaybackOps *find_ops(SageVolumeBackend backend) {
     if (backend == SAGE_VOLUME_OPEN)
         return &builtin;
+    if (backend == SAGE_VOLUME_VIBRANT)
+        return sage_volume_vibrant_ops();
     for (uint32_t i = 0; i < plugin_count; ++i)
         if (plugins[i].backend == backend)
             return plugins + i;
     return NULL;
 }
 SageResult sage_volume_register_backend(const SageVolumePlaybackOps *o) {
-    if (!o || o->abi_version != 1 || o->struct_size != sizeof(*o) ||
+    size_t base = offsetof(SageVolumePlaybackOps, prepare);
+    if (!o || o->abi_version != 1 || o->struct_size < base || o->struct_size > sizeof(*o) ||
         o->backend <= SAGE_VOLUME_OPEN || !o->open || !o->close || !o->seek || !o->sample ||
         !o->info)
         return SAGE_ERR_ARGUMENT;
@@ -451,10 +459,29 @@ SageResult sage_volume_register_backend(const SageVolumePlaybackOps *o) {
         return SAGE_ERR_BUSY;
     if (plugin_count == 8)
         return SAGE_ERR_LIMIT;
-    plugins[plugin_count++] = *o;
+    memset(&plugins[plugin_count], 0, sizeof(plugins[plugin_count]));
+    memcpy(&plugins[plugin_count], o, o->struct_size);
+    ++plugin_count;
     return SAGE_OK;
 }
 int32_t sage_volume_backend_available(SageVolumeBackend b) { return find_ops(b) != NULL; }
+/* Auto selection retries only after the builtin SAGEVDB1 open has rejected the
+ * source, so portable caches keep the exact metadata-only read contract. */
+static int32_t source_is_vbr(SageVolumeSource *source) {
+    uint8_t magic[4];
+    if (!sage_volume_vibrant_available() || source->size < 4)
+        return 0;
+    return source->read(source->context, 0, magic, sizeof(magic)) == SAGE_OK &&
+           !memcmp(magic, "VBR1", 4);
+}
+static int32_t vfs_is_vbr(const SageVfs *vfs, const char *path, uint64_t offset, uint64_t size) {
+    uint8_t magic[4];
+    size_t got = 0;
+    if (!sage_volume_vibrant_available() || size < 4)
+        return 0;
+    return sage_vfs_read_range(vfs, path, (size_t)offset, magic, sizeof(magic), &got) == SAGE_OK &&
+           got == sizeof(magic) && !memcmp(magic, "VBR1", 4);
+}
 SageVolumeConfig sage_volume_config_default(void) {
     SageVolumeConfig c = {SAGE_VOLUME_OPEN, 32u * 1024u * 1024u};
     return c;
@@ -474,19 +501,32 @@ static SageVolumePlayer *player_create(const SageVolumeConfig *config, const Sag
     out->memory_budget_bytes -= sizeof(*p);
     return p;
 }
-SageVolumePlayer *sage_volume_open(const SageVolumeConfig *c, const SageVolumeSource *s,
-                                   const SageAllocator *a) {
-    if (!s || !s->read)
-        return NULL;
-    SageVolumeConfig cfg;
-    SageVolumePlayer *p = player_create(c, a, &cfg);
+static SageVolumePlayer *open_with_backend(const SageVolumeConfig *requested,
+                                           SageVolumeBackend backend, const SageAllocator *a,
+                                           const SageVolumeSource *source) {
+    SageVolumeConfig cfg = requested ? *requested : sage_volume_config_default();
+    SageVolumePlayer *p;
+    cfg.backend = backend;
+    p = player_create(&cfg, a, &cfg);
     if (!p)
         return NULL;
-    p->impl = p->ops.open(&cfg, s, &p->alloc);
+    p->impl = p->ops.open(&cfg, source, &p->alloc);
     if (!p->impl) {
         sage_free(&p->alloc, p);
         return NULL;
     }
+    return p;
+}
+SageVolumePlayer *sage_volume_open(const SageVolumeConfig *c, const SageVolumeSource *s,
+                                   const SageAllocator *a) {
+    SageVolumeBackend requested;
+    SageVolumePlayer *p;
+    if (!s || !s->read)
+        return NULL;
+    requested = c ? c->backend : SAGE_VOLUME_OPEN;
+    p = open_with_backend(c, requested, a, s);
+    if (!p && requested == SAGE_VOLUME_OPEN && source_is_vbr((SageVolumeSource *)s))
+        p = open_with_backend(c, SAGE_VOLUME_VIBRANT, a, s);
     return p;
 }
 static SageResult vfs_read(void *raw, uint64_t off, void *dst, size_t n) {
@@ -500,27 +540,37 @@ static SageResult vfs_read(void *raw, uint64_t off, void *dst, size_t n) {
 SageVolumePlayer *sage_volume_open_vfs(const SageVolumeConfig *c, const SageVfs *vfs,
                                        const char *path, uint64_t off, uint64_t size,
                                        const SageAllocator *a) {
+    SageVolumeConfig cfg;
+    SageVolumePlayer *p;
+    SageVolumeSource source;
+    size_t file_size = 0;
     if (!vfs || !path || strlen(path) >= 512)
         return NULL;
-    size_t file_size = 0;
     if (sage_vfs_size(vfs, path, &file_size) != SAGE_OK || off > file_size)
         return NULL;
     if (!size)
         size = file_size - off;
     if (size > file_size - off)
         return NULL;
-    SageVolumeConfig cfg;
-    SageVolumePlayer *p = player_create(c, a, &cfg);
+    cfg = c ? *c : sage_volume_config_default();
+    p = player_create(&cfg, a, &cfg);
     if (!p)
         return NULL;
     p->vfs = vfs;
     p->offset = off;
     p->size = size;
     memcpy(p->path, path, strlen(path) + 1);
-    SageVolumeSource source = {p, size, vfs_read};
+    source.context = p;
+    source.size = size;
+    source.read = vfs_read;
     p->impl = p->ops.open(&cfg, &source, &p->alloc);
     if (!p->impl) {
         sage_free(&p->alloc, p);
+        if (cfg.backend == SAGE_VOLUME_OPEN && vfs_is_vbr(vfs, path, off, size)) {
+            SageVolumeConfig retry = c ? *c : sage_volume_config_default();
+            retry.backend = SAGE_VOLUME_VIBRANT;
+            return sage_volume_open_vfs(&retry, vfs, path, off, size, a);
+        }
         return NULL;
     }
     return p;
@@ -553,13 +603,16 @@ static void seek_worker(uint32_t begin, uint32_t end, uint32_t worker, void *raw
     (void)end;
     (void)worker;
     SageVolumePlayer *p = raw;
-    p->request_result = prepare_seek(p->impl, p->request_time, p->request_loop);
+    if (p->ops.backend == SAGE_VOLUME_OPEN)
+        p->request_result = prepare_seek(p->impl, p->request_time, p->request_loop);
+    else
+        p->request_result = p->ops.prepare(p->impl, p->request_time, p->request_loop);
 }
 SageResult sage_volume_seek_async(SageVolumePlayer *p, double seconds, int32_t loop,
                                   SageJobPool *jobs) {
     if (!p || !jobs || !isfinite(seconds) || seconds < 0 || seconds > 1e12)
         return SAGE_ERR_ARGUMENT;
-    if (p->ops.backend != SAGE_VOLUME_OPEN)
+    if (p->ops.backend != SAGE_VOLUME_OPEN && !(p->ops.prepare && p->ops.commit))
         return SAGE_ERR_NOT_FOUND;
     if (p->pending)
         return SAGE_ERR_BUSY;
@@ -582,8 +635,12 @@ SageResult sage_volume_poll(SageVolumePlayer *p) {
     if (r != SAGE_OK)
         return r;
     p->pending = 0;
-    if (p->request_result == SAGE_OK)
-        commit_seek(p->impl);
+    if (p->request_result == SAGE_OK) {
+        if (p->ops.backend == SAGE_VOLUME_OPEN)
+            commit_seek(p->impl);
+        else
+            (void)p->ops.commit(p->impl);
+    }
     return p->request_result;
 }
 SageResult sage_volume_wait(SageVolumePlayer *p) {
@@ -595,8 +652,12 @@ SageResult sage_volume_wait(SageVolumePlayer *p) {
     if (r != SAGE_OK)
         return r;
     p->pending = 0;
-    if (p->request_result == SAGE_OK)
-        commit_seek(p->impl);
+    if (p->request_result == SAGE_OK) {
+        if (p->ops.backend == SAGE_VOLUME_OPEN)
+            commit_seek(p->impl);
+        else
+            (void)p->ops.commit(p->impl);
+    }
     return p->request_result;
 }
 SageResult sage_volume_sample(const SageVolumePlayer *p, const float pos[3], uint32_t mip,
@@ -656,3 +717,7 @@ void sage_volume_info(const SageVolumePlayer *p, SageVolumeInfo *out) {
         }
     }
 }
+SageVolumeBackend sage_volume_player_backend(const SageVolumePlayer *p) {
+    return p ? p->ops.backend : SAGE_VOLUME_OPEN;
+}
+void *sage_volume_player_impl(const SageVolumePlayer *p) { return p ? p->impl : NULL; }

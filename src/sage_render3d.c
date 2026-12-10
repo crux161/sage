@@ -194,6 +194,10 @@ typedef struct SageR3DFrameUbo {
     float env_params[4]; /* x = env_intensity, y = elapsed_time_s, z = near_shadow_texel, w = env_max_mip */
     /* M16: Convolved IBL + BSDF LUT + inverse screen resolution */
     float ibl_params[4]; /* x = has_irradiance, y = has_bsdf_lut, z = inv_res_x, w = inv_res_y */
+    /* Chromatic fog extinction (1/m, per channel; 0 = scalar fog) and foliage
+     * distance crossfade band (start, end; end <= start disables). */
+    float fog_extinction[4];
+    float fol_fade[4];
 } SageR3DFrameUbo;
 
 typedef struct SageSkyGpuUbo {
@@ -257,6 +261,7 @@ typedef struct SageR3DPostPush {
     float ssao_strength; /* >0 = Vulkan [0,1] depth GTAO, <0 = GL [-1,1] depth GTAO, 0 = off */
     float near_plane;
     float far_plane;
+    float stylized_grade;
 } SageR3DPostPush;
 
 typedef struct SageR3DDebugVert {
@@ -300,6 +305,10 @@ typedef struct SubmittedItem {
     float world_center[3];
     float world_radius;
     SageR3DInstanceGpu gpu;
+    /* M9 instanced draw group: >1 expands inst_scratch[offset..+count) into
+     * the per-mesh batches (one submitted item, many GPU instances). */
+    uint32_t inst_offset;
+    uint32_t inst_count;
 } SubmittedItem;
 
 struct SageRender3D {
@@ -416,6 +425,8 @@ struct SageRender3D {
     SageCamera3D camera;
     SageSunLight3D sun;
     SagePostConfig3D post;
+    float fog_extinction[3];
+    float foliage_fade[2];
     float sky_zenith[3];
     float sky_horizon[3];
     float ground_color[3];
@@ -431,6 +442,11 @@ struct SageRender3D {
 
     SubmittedItem* items;
     uint32_t item_count;
+
+    /* Per-frame instance record scratch for instanced draw groups. */
+    SageR3DInstanceGpu* inst_scratch;
+    uint32_t inst_scratch_used;
+    uint32_t inst_scratch_cap;
 
     SageR3DDebugVert* debug_verts;
     uint32_t debug_vert_count;
@@ -580,6 +596,7 @@ SagePostConfig3D sage_r3d_post_default(void) {
     p.bloom_strength = 0.25f;
     p.saturation = 1.06f;
     p.vignette = 0.16f;
+    p.stylized_grade = 0.0f;
     return p;
 }
 
@@ -1731,6 +1748,7 @@ void sage_r3d_destroy(SageRender3D* r3d) {
     }
 
     sage_free(&alloc, r3d->items);
+    sage_free(&alloc, r3d->inst_scratch);
     sage_free(&alloc, r3d->debug_verts);
     sage_free(&alloc, r3d);
 }
@@ -2186,6 +2204,7 @@ void sage_r3d_begin_scene(SageRender3D* r3d,
     r3d->post = post ? *post : sage_r3d_post_default();
     r3d->point_light_count = 0u;
     r3d->item_count = 0u;
+    r3d->inst_scratch_used = 0u;
     r3d->frame_mat_count = 0u;
     r3d->has_active_sss_desc = 0;
     r3d->debug_vert_count = 0u;
@@ -2256,6 +2275,23 @@ void sage_r3d_set_sky_colors(SageRender3D* r3d,
 void sage_r3d_set_sky(SageRender3D* r3d, const SageSky* sky) {
     if (!r3d) return;
     r3d->sky = sky;
+}
+
+void sage_r3d_set_fog_extinction(SageRender3D* r3d, const float extinction_per_m[3]) {
+    if (!r3d) return;
+    if (extinction_per_m) {
+        r3d->fog_extinction[0] = extinction_per_m[0];
+        r3d->fog_extinction[1] = extinction_per_m[1];
+        r3d->fog_extinction[2] = extinction_per_m[2];
+    } else {
+        r3d->fog_extinction[0] = r3d->fog_extinction[1] = r3d->fog_extinction[2] = 0.0f;
+    }
+}
+
+void sage_r3d_set_foliage_fade(SageRender3D* r3d, float start_m, float end_m) {
+    if (!r3d) return;
+    r3d->foliage_fade[0] = start_m;
+    r3d->foliage_fade[1] = end_m;
 }
 
 void sage_r3d_sun_from_sky(const SageSky* sky, SageSunLight3D* out_sun) {
@@ -2608,6 +2644,8 @@ SageResult sage_r3d_submit_mesh(SageRender3D* r3d,
     r3d->stats.instances_submitted++;
     it = &r3d->items[r3d->item_count++];
     it->mesh = mesh;
+    it->inst_offset = 0u;
+    it->inst_count = 0u;
     it->albedo_tex = mat.albedo_tex;
     it->orm_tex = mat.orm_tex;
     it->normal_tex = mat.normal_tex;
@@ -2666,6 +2704,133 @@ SageResult sage_r3d_submit_mesh(SageRender3D* r3d,
         it->render_bucket = 0; /* Pure opaque (Early-Z / HSR) */
         it->gpu.metal_emis_ao[3] = 1.0f;
     }
+    return SAGE_OK;
+}
+
+static void r3d_fill_instance_gpu(SageR3DInstanceGpu* g,
+                                  const SageTransform* tf,
+                                  const SageMaterial3D* mat) {
+    g->pos_pad[0] = tf->position_m[0];
+    g->pos_pad[1] = tf->position_m[1];
+    g->pos_pad[2] = tf->position_m[2];
+    g->pos_pad[3] = 0.0f;
+    g->scale_pad[0] = tf->scale[0];
+    g->scale_pad[1] = tf->scale[1];
+    g->scale_pad[2] = tf->scale[2];
+    g->scale_pad[3] = 0.0f;
+    g->quat[0] = tf->rotation_xyzw[0];
+    g->quat[1] = tf->rotation_xyzw[1];
+    g->quat[2] = tf->rotation_xyzw[2];
+    g->quat[3] = tf->rotation_xyzw[3];
+    g->albedo_rough[0] = mat->base_color[0];
+    g->albedo_rough[1] = mat->base_color[1];
+    g->albedo_rough[2] = mat->base_color[2];
+    g->albedo_rough[3] = mat->roughness;
+    g->metal_emis_ao[0] = mat->metallic;
+    g->metal_emis_ao[1] = mat->emissive;
+    g->metal_emis_ao[2] = mat->ao > 0.0f ? mat->ao : 1.0f;
+    g->metal_emis_ao[3] = mat->alpha_cutoff > 0.01f ? mat->alpha_cutoff : 1.0f;
+}
+
+/*
+ * M9 instanced draw group: one submitted item carrying `count` GPU instances
+ * (per-instance transforms + optional per-instance materials). Keeps dense
+ * foliage/props within the per-cell prop budget while drawing in batches of
+ * SAGE_R3D_MAX_INSTANCES_PER_BATCH. `mats` may be NULL (single material).
+ */
+SageResult sage_r3d_submit_mesh_instanced(SageRender3D* r3d,
+                                          SageMesh3D mesh,
+                                          const SageTransform* transforms,
+                                          const SageMaterial3D* mats,
+                                          uint32_t count,
+                                          int32_t cast_shadow) {
+    const MeshSlot* ms;
+    SageMaterial3D mat0;
+    SubmittedItem* it;
+    float umin[3], umax[3];
+    uint32_t k;
+
+    if (!r3d || mesh == 0u || mesh > SAGE_R3D_MAX_MESHES || !transforms || count == 0u) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    if (count == 1u) {
+        return sage_r3d_submit_mesh(r3d, mesh, &transforms[0], mats ? &mats[0] : NULL, cast_shadow);
+    }
+    ms = &r3d->meshes[mesh - 1u];
+    if (!ms->occupied) return SAGE_ERR_ARGUMENT;
+    if (r3d->item_count >= SAGE_R3D_MAX_SUBMITTED) return SAGE_ERR_LIMIT;
+    if (r3d->inst_scratch_used + count > 32768u) return SAGE_ERR_LIMIT;
+    if (r3d->inst_scratch_used + count > r3d->inst_scratch_cap) {
+        uint32_t ncap = r3d->inst_scratch_cap ? r3d->inst_scratch_cap : 4096u;
+        while (ncap < r3d->inst_scratch_used + count) ncap *= 2u;
+        SageR3DInstanceGpu* ns = (SageR3DInstanceGpu*)sage_realloc(
+            &r3d->allocator, r3d->inst_scratch, (size_t)ncap * sizeof(SageR3DInstanceGpu));
+        if (!ns) return SAGE_ERR_NOMEM;
+        r3d->inst_scratch = ns;
+        r3d->inst_scratch_cap = ncap;
+    }
+    mat0 = mats ? mats[0] : sage_r3d_material_default();
+
+    umin[0] = umin[1] = umin[2] = 1e30f;
+    umax[0] = umax[1] = umax[2] = -1e30f;
+    for (k = 0u; k < count; ++k) {
+        const SageTransform* tf = &transforms[k];
+        const SageMaterial3D mk = mats ? mats[k] : mat0;
+        float sc[3], rc[3], hx, hy, hz, rad;
+        sc[0] = 0.5f * (ms->aabb_min[0] + ms->aabb_max[0]) * tf->scale[0];
+        sc[1] = 0.5f * (ms->aabb_min[1] + ms->aabb_max[1]) * tf->scale[1];
+        sc[2] = 0.5f * (ms->aabb_min[2] + ms->aabb_max[2]) * tf->scale[2];
+        quat_rot_v3(tf->rotation_xyzw, sc, rc);
+        hx = 0.5f * (ms->aabb_max[0] - ms->aabb_min[0]) * fabsf(tf->scale[0]);
+        hy = 0.5f * (ms->aabb_max[1] - ms->aabb_min[1]) * fabsf(tf->scale[1]);
+        hz = 0.5f * (ms->aabb_max[2] - ms->aabb_min[2]) * fabsf(tf->scale[2]);
+        rad = sqrtf(hx * hx + hy * hy + hz * hz);
+        if (tf->position_m[0] + rc[0] - rad < umin[0]) umin[0] = tf->position_m[0] + rc[0] - rad;
+        if (tf->position_m[1] + rc[1] - rad < umin[1]) umin[1] = tf->position_m[1] + rc[1] - rad;
+        if (tf->position_m[2] + rc[2] - rad < umin[2]) umin[2] = tf->position_m[2] + rc[2] - rad;
+        if (tf->position_m[0] + rc[0] + rad > umax[0]) umax[0] = tf->position_m[0] + rc[0] + rad;
+        if (tf->position_m[1] + rc[1] + rad > umax[1]) umax[1] = tf->position_m[1] + rc[1] + rad;
+        if (tf->position_m[2] + rc[2] + rad > umax[2]) umax[2] = tf->position_m[2] + rc[2] + rad;
+        r3d_fill_instance_gpu(&r3d->inst_scratch[r3d->inst_scratch_used + k], tf, &mk);
+    }
+
+    r3d->stats.instances_submitted += count;
+    it = &r3d->items[r3d->item_count++];
+    it->mesh = mesh;
+    it->inst_offset = r3d->inst_scratch_used;
+    it->inst_count = count;
+    r3d->inst_scratch_used += count;
+    it->albedo_tex = mat0.albedo_tex;
+    it->orm_tex = mat0.orm_tex;
+    it->normal_tex = mat0.normal_tex;
+    it->mat_handle = SAGE_MATERIAL_INVALID_HANDLE;
+    it->has_sss = 0;
+    it->cast_shadow = cast_shadow ? 1 : 0;
+    it->world_center[0] = 0.5f * (umin[0] + umax[0]);
+    it->world_center[1] = 0.5f * (umin[1] + umax[1]);
+    it->world_center[2] = 0.5f * (umin[2] + umax[2]);
+    it->world_radius = 0.5f * sqrtf((umax[0] - umin[0]) * (umax[0] - umin[0]) +
+                                   (umax[1] - umin[1]) * (umax[1] - umin[1]) +
+                                   (umax[2] - umin[2]) * (umax[2] - umin[2]));
+    it->visible_camera = sage_frustum_intersects_aabb(&r3d->frustum, umin, umax);
+    it->visible_shadow_far = it->cast_shadow
+                                 ? sage_frustum_intersects_aabb(&r3d->shadow_frustum_far, umin, umax)
+                                 : 0;
+    it->visible_shadow_near = it->cast_shadow
+                                  ? sage_frustum_intersects_aabb(&r3d->shadow_frustum_near, umin, umax)
+                                  : 0;
+    if (!it->visible_camera) r3d->stats.instances_culled += count;
+    else r3d->stats.instances_drawn += count;
+    it->gpu = r3d->inst_scratch[it->inst_offset];
+    {
+        float cx = it->world_center[0] - r3d->camera.position[0];
+        float cy = it->world_center[1] - r3d->camera.position[1];
+        float cz = it->world_center[2] - r3d->camera.position[2];
+        it->cam_dist2 = cx * cx + cy * cy + cz * cz;
+    }
+    if (mat0.alpha_cutoff > 0.01f) it->render_bucket = 1;
+    else if (mat0.base_color[3] > 0.01f && mat0.base_color[3] < 0.99f) it->render_bucket = 2;
+    else it->render_bucket = 0;
     return SAGE_OK;
 }
 
@@ -2742,6 +2907,8 @@ SageResult sage_r3d_submit_mesh_mat(SageRender3D* r3d,
     r3d->stats.instances_submitted++;
     it = &r3d->items[r3d->item_count++];
     it->mesh = mesh;
+    it->inst_offset = 0u;
+    it->inst_count = 0u;
     it->albedo_tex = (SageTexture3D)wet_desc.albedo_tex;
     it->orm_tex = (SageTexture3D)wet_desc.orm_tex;
     it->normal_tex = (SageTexture3D)wet_desc.normal_tex;
@@ -3051,12 +3218,26 @@ static SageResult draw_batched_meshes(SageRender3D* r3d, int pass_mode, int buck
                 cur_orm = it->orm_tex;
                 cur_normal = it->normal_tex;
             }
-            batch.inst[bcount++] = it->gpu;
-            if (bcount == SAGE_R3D_MAX_INSTANCES_PER_BATCH) {
-                if (flush_mesh_batch(r3d, ms, &batch, bcount, depth_only, cur_albedo, cur_orm, cur_normal) != SAGE_OK) {
-                    return SAGE_ERR_RENDER;
+            if (it->inst_count > 1u) {
+                uint32_t k;
+                for (k = 0u; k < it->inst_count; ++k) {
+                    batch.inst[bcount++] = r3d->inst_scratch[it->inst_offset + k];
+                    if (bcount == SAGE_R3D_MAX_INSTANCES_PER_BATCH) {
+                        if (flush_mesh_batch(r3d, ms, &batch, bcount, depth_only,
+                                             cur_albedo, cur_orm, cur_normal) != SAGE_OK) {
+                            return SAGE_ERR_RENDER;
+                        }
+                        bcount = 0u;
+                    }
                 }
-                bcount = 0u;
+            } else {
+                batch.inst[bcount++] = it->gpu;
+                if (bcount == SAGE_R3D_MAX_INSTANCES_PER_BATCH) {
+                    if (flush_mesh_batch(r3d, ms, &batch, bcount, depth_only, cur_albedo, cur_orm, cur_normal) != SAGE_OK) {
+                        return SAGE_ERR_RENDER;
+                    }
+                    bcount = 0u;
+                }
             }
         }
         if (bcount > 0u) {
@@ -3272,6 +3453,14 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
     fubo.ibl_params[1] = r3d->has_bsdf_lut ? 1.0f : 0.0f;
     fubo.ibl_params[2] = 1.0f / (float)(r3d->cfg.width > 0 ? r3d->cfg.width : 960);
     fubo.ibl_params[3] = 1.0f / (float)(r3d->cfg.height > 0 ? r3d->cfg.height : 540);
+    fubo.fog_extinction[0] = r3d->fog_extinction[0];
+    fubo.fog_extinction[1] = r3d->fog_extinction[1];
+    fubo.fog_extinction[2] = r3d->fog_extinction[2];
+    fubo.fog_extinction[3] = 0.0f;
+    fubo.fol_fade[0] = r3d->foliage_fade[0];
+    fubo.fol_fade[1] = r3d->foliage_fade[1];
+    fubo.fol_fade[2] = 0.0f;
+    fubo.fol_fade[3] = 0.0f;
 
     if (sage_gpu_buffer_upload(r3d->gpu, r3d->ubo_frame, 0u, &fubo, sizeof(fubo)) != SAGE_OK) {
         return SAGE_ERR_RENDER;
@@ -3812,6 +4001,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
     ppc.ssao_strength = 0.0f;
     ppc.near_plane = r3d->camera.near_plane > 0.01f ? r3d->camera.near_plane : 0.15f;
     ppc.far_plane = r3d->camera.far_plane > 1.0f ? r3d->camera.far_plane : 250.0f;
+    ppc.stylized_grade = r3d->post.stylized_grade;
 
     if (sage_gpu_cmd_begin_render_pass(r3d->gpu, &rpb) != SAGE_OK ||
         sage_gpu_cmd_bind_pipeline(r3d->gpu, r3d->pipe_post) != SAGE_OK ||

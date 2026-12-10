@@ -1,0 +1,37 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Copyright Contributors to the Vibrant Project
+//
+// M5 transmittance (shadow) volume: a low-res R16F 3D texture holding exp(-tau)
+// toward the light, built by HDDA marches through the decoded atlas (DESIGN.md §6).
+// One workgroup voxel; the marcher samples this for self-shadowing.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+
+layout(std430, binding = 0) readonly buffer TopoBuf { uint pnanovdb_buf_data[]; };
+#define PNANOVDB_GLSL
+#include "PNanoVDB.h"
+#include "vibrant_types.glsl"
+layout(std430, binding = 1) readonly buffer LeafDescs { LeafDesc descs[]; } ld;
+layout(binding = 2) uniform sampler3D atlas;
+layout(std430, binding = 3) readonly buffer Params { FrameParams fp; };
+layout(r16f, binding = 4) uniform image3D shadowOut;
+layout(push_constant) uniform PC { uint slotsPerAxis; uint atlasDim; } pc;
+#include "vibrant_march.glsl"
+
+void main() {
+  ivec3 v = ivec3(gl_GlobalInvocationID);
+  if (v.x >= int(fp.shadowDim) || v.y >= int(fp.shadowDim) || v.z >= int(fp.shadowDim)) return;
+  float cell = fp.shadowExtent / float(fp.shadowDim);
+  vec3 pos = fp.shadowOrigin + (vec3(v) + 0.5) * cell;
+  vec3 dir = normalize(fp.lightDir);
+  // Offset past the voxel's own density so a voxel does not shadow itself.
+  vec3 origin = pos + dir * (0.5 * cell);
+  float tmin = 0.0, tmax = fp.shadowMaxDist;
+  if (!vibrant_rayClip(fp.shadowOrigin, fp.shadowOrigin + vec3(fp.shadowExtent),
+                       origin, dir, tmin, tmax)) {
+    imageStore(shadowOut, v, vec4(1.0));
+    return;
+  }
+  float tau = vibrant_marchTau(origin, dir, tmin, tmax, fp.sigmaScale, fp.ds, 4.6);
+  imageStore(shadowOut, v, vec4(exp(-tau)));
+}

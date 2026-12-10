@@ -1,0 +1,102 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Vibrant GPU HAAR_Q8 brick decoder (DESIGN.md §4.4). One workgroup per brick:
+// scatter fixed-point coeffs -> inverse 3D Haar -> dequant -> imageStore into the atlas.
+// Brick indirection (§3.2): the request list carries leaf ordinals; LeafDesc supplies
+// the atlas slot, the ring-relative payload offset, and the dequant params.
+// Guardrail G1: payload arrives as uint32 words (two u16 each); no 16-bit SSBO access.
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Compressed { uint words[]; } comp;
+
+struct LeafDesc {
+  uint brickSlot;
+  uint payloadOffset;   // byte offset into the compressed ring; >>2 -> word index
+  uint codecFlags;
+  uint subOccupancy;
+  vec4 quantMin;
+  vec4 quantScale;
+};
+layout(std430, binding = 1) readonly buffer LeafDescs { LeafDesc descs[]; } ld;
+layout(std430, binding = 2) readonly buffer Requests { uint ids[]; } req;
+layout(r16f, binding = 3) uniform image3D atlas;
+
+layout(push_constant) uniform PC {
+  uint slotsPerAxis;
+  uint brickDim;
+} pc;
+
+shared float buf[512];
+
+// 1D inverse Haar on 8 elements (matches core::haar1dInverse, Mallat ordering).
+void invHaar1d(inout float v[8]) {
+  float src[8];
+  float dst[8];
+  for (int i = 0; i < 8; ++i) src[i] = v[i];
+  for (int len = 2; len <= 8; len *= 2) {
+    int halfLen = len / 2;
+    for (int i = 0; i < halfLen; ++i) {
+      dst[2 * i] = src[i] + src[halfLen + i];
+      dst[2 * i + 1] = src[i] - src[halfLen + i];
+    }
+    for (int i = len; i < 8; ++i) dst[i] = src[i];
+    for (int i = 0; i < 8; ++i) src[i] = dst[i];
+  }
+  for (int i = 0; i < 8; ++i) v[i] = src[i];
+}
+
+void main() {
+  uint brick = req.ids[gl_WorkGroupID.x];
+  LeafDesc d = ld.descs[brick];
+  uint base = d.payloadOffset >> 2;
+  uint t = gl_LocalInvocationID.x;
+
+  for (uint i = t; i < 512; i += 64) buf[i] = 0.0;
+  barrier();
+
+  uint header = comp.words[base];
+  uint k = header & 0xffffu;
+  for (uint j = t; j < k; j += 64) {
+    uint w = comp.words[base + 1 + j];
+    uint pos = w & 0xffffu;
+    int sval = int(w >> 16);
+    if (sval >= 32768) sval -= 65536;   // sign-extend i16
+    buf[pos] = float(sval) / 8.0;        // fixed-point x8
+  }
+  barrier();
+
+  // Inverse separable Haar, order z (stride 64), y (stride 8), x (stride 1).
+  {
+    int x = int(t % 8), y = int(t / 8);
+    float line[8];
+    for (int z = 0; z < 8; ++z) line[z] = buf[x + 8 * y + 64 * z];
+    invHaar1d(line);
+    for (int z = 0; z < 8; ++z) buf[x + 8 * y + 64 * z] = line[z];
+  }
+  barrier();
+  {
+    int x = int(t % 8), z = int(t / 8);
+    float line[8];
+    for (int y = 0; y < 8; ++y) line[y] = buf[x + 8 * y + 64 * z];
+    invHaar1d(line);
+    for (int y = 0; y < 8; ++y) buf[x + 8 * y + 64 * z] = line[y];
+  }
+  barrier();
+  {
+    int y = int(t % 8), z = int(t / 8);
+    float line[8];
+    for (int x = 0; x < 8; ++x) line[x] = buf[x + 8 * y + 64 * z];
+    invHaar1d(line);
+    for (int x = 0; x < 8; ++x) buf[x + 8 * y + 64 * z] = line[x];
+  }
+  barrier();
+
+  vec2 qs = vec2(d.quantMin.x, d.quantScale.x);
+  uint spa = pc.slotsPerAxis;
+  uint slot = d.brickSlot;
+  ivec3 slotBase = ivec3(slot % spa, (slot / spa) % spa, slot / (spa * spa)) * int(pc.brickDim);
+  for (uint i = t; i < 512; i += 64) {
+    float v = qs.x + buf[i] * qs.y;
+    imageStore(atlas, slotBase + ivec3(i % 8, (i / 8) % 8, i / 64), vec4(v, 0, 0, 0));
+  }
+}

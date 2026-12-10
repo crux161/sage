@@ -1,0 +1,27 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Copyright Contributors to the Vibrant Project
+//
+// M5 half-res -> full-res upsample (DESIGN.md §6): bilinear reconstruction of the
+// temporally stabilized half-res buffer. Combined with the per-frame subpixel jitter
+// in the march, this yields anti-aliased full-res output at half the march cost.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "vibrant_types.glsl"
+layout(std430, binding = 0) readonly buffer Params { FrameParams fp; };
+layout(binding = 1) uniform sampler2D resolved;
+layout(rgba8, binding = 2) uniform image2D outImage;
+// SAGE M20.5: optional full-res HDR premultiplied color + (1 - T) alpha for
+// engine compositing (RGBA16F, GENERAL). Disabled via the push constant when the
+// host does not need it (standalone apps keep the RGBA8 opaque output).
+layout(rgba16f, binding = 3) uniform image2D compositeOut;
+layout(push_constant) uniform PC { uint writeComposite; } pc;
+
+void main() {
+  ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+  if (pix.x >= int(fp.fullRes.x) || pix.y >= int(fp.fullRes.y)) return;
+  vec2 uv = (vec2(pix) + 0.5) / vec2(fp.fullRes);
+  vec4 rc = texture(resolved, uv);
+  imageStore(outImage, pix, vec4(rc.rgb, 1.0));
+  if (pc.writeComposite != 0u) imageStore(compositeOut, pix, vec4(rc.rgb, rc.a));
+}

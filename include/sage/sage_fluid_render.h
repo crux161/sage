@@ -69,6 +69,28 @@ typedef struct SageFluidRenderStats {
     int32_t liquid_gpu; /* 1 = particle buffer splatted on GPU; 0 = CPU upload */
 } SageFluidRenderStats;
 
+/* M20.5 Vibrant tier-3 shading knobs (ignored by the SAGEVDB1 dense path).
+ * sigma_scale is extinction per density metre for a 1 m voxel grid; the adapter
+ * scales it by the volume's voxel size. */
+typedef struct SageFluidVolumeTuning {
+    float sigma_scale;
+    float albedo;
+    float ambient;
+    float history_blend;
+    uint32_t shadow_dim;
+    uint64_t memory_budget_bytes; /* 0 keeps the volume player's budget */
+} SageFluidVolumeTuning;
+
+/* M20.5 tier-3 volume residency (SAGEVDB1 dense path or Vibrant .vbr HDDA). */
+typedef struct SageFluidRenderVolumeStats {
+    SageVolumeBackend backend; /* SAGE_VOLUME_OPEN when no player is bound */
+    uint32_t frame_index;
+    uint32_t leaf_count;       /* Vibrant: streamed active bricks this frame */
+    uint32_t dense_cells;      /* SAGEVDB1: dense cells uploaded this frame */
+    uint64_t payload_bytes;    /* Vibrant: cumulative payload bytes streamed */
+    uint64_t gpu_bytes;        /* Vibrant: atlas + ring + transient images */
+} SageFluidRenderVolumeStats;
+
 typedef struct SageFluidRender SageFluidRender;
 
 SageFluidRenderConfig sage_fluid_render_config_default(void);
@@ -86,6 +108,9 @@ SageResult sage_fluid_render_set_liquid(SageFluidRender *renderer, const SageFlu
 SageResult sage_fluid_render_set_gas(SageFluidRender *renderer, const SageFluidWorld *world);
 SageResult sage_fluid_render_set_volume(SageFluidRender *renderer, const SageVolumePlayer *player,
                                         uint32_t mip);
+/* Recreates the Vibrant GPU adapter on the next draw when the tuning changes. */
+SageResult sage_fluid_render_set_volume_tuning(SageFluidRender *renderer,
+                                               const SageFluidVolumeTuning *tuning);
 /* Bitmask: 1 liquid, 2 gas, 4 cinematic volume. */
 SageResult sage_fluid_render_clear(SageFluidRender *renderer, uint32_t tiers);
 
@@ -97,6 +122,8 @@ SageResult sage_fluid_render_draw(SageFluidRender *renderer, SageGpuTexture scen
                                   SageGpuTexture scene_depth, SageGpuTexture out_color,
                                   const SageFluidRenderView *view);
 void sage_fluid_render_get_stats(const SageFluidRender *renderer, SageFluidRenderStats *stats);
+void sage_fluid_render_get_volume_stats(const SageFluidRender *renderer,
+                                        SageFluidRenderVolumeStats *stats);
 
 #ifdef __cplusplus
 }

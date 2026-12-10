@@ -866,6 +866,48 @@ SageResult sage_asset_unmount_pack(SageAssetManager* mgr, const char* pack_path)
     return SAGE_ERR_NOT_FOUND;
 }
 
+SageResult sage_asset_unmount_subpack(SageAssetManager* mgr,
+                                      const char* subpack_entry_path) {
+    const char* norm;
+    const MountedPack* mp = NULL;
+    int idx = -1;
+    const SagePack2Entry* e;
+    const SagePack2Chunk* ch;
+    uint64_t slice_offset, slice_size;
+    int p;
+
+    if (!mgr || !subpack_entry_path) return SAGE_ERR_ARGUMENT;
+    norm = normalize_asset_path(subpack_entry_path);
+    if (find_entry_in_packs(mgr, norm, sage_fnv1a64(norm), sage_xxh64_str(norm), &mp, &idx) != SAGE_OK) {
+        return SAGE_ERR_NOT_FOUND;
+    }
+    if (mp->version != 2) return SAGE_ERR_ARGUMENT;
+    e = &mp->v2_entries[idx];
+    if ((SageAssetType)e->asset_type != SAGE_ASSET_SUBPACK || e->phys_chunk_count != 1u) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    ch = &mp->v2_chunks[e->first_phys_chunk];
+    slice_offset = mp->slice_offset + ch->file_offset;
+    slice_size = (uint64_t)ch->uncompressed_size;
+
+    for (p = (int)mgr->pack_count - 1; p >= 0; --p) {
+        MountedPack* cand = &mgr->packs[p];
+        if (cand->slice_offset == slice_offset && cand->slice_size == slice_size &&
+            strcmp(cand->pack_path, mp->pack_path) == 0) {
+            sage_free(&mgr->allocator, cand->v1_toc);
+            sage_free(&mgr->allocator, cand->v2_toc_buf);
+            if ((uint32_t)p + 1u < mgr->pack_count) {
+                memmove(&mgr->packs[p], &mgr->packs[p + 1],
+                        (size_t)(mgr->pack_count - (uint32_t)p - 1u) * sizeof(MountedPack));
+            }
+            mgr->pack_count--;
+            memset(&mgr->packs[mgr->pack_count], 0, sizeof(MountedPack));
+            return SAGE_OK;
+        }
+    }
+    return SAGE_ERR_NOT_FOUND;
+}
+
 static void fill_entry_guid(const char* path, uint64_t path_hash,
                             uint64_t* out_lo, uint64_t* out_hi) {
     *out_lo = path_hash;

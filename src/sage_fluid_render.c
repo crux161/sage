@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "generated/sage_fluid_render_spv.h"
 #include "sage/sage_fluid_render.h"
+#include "sage_volume_vibrant.h"
 #include <math.h>
 #include <string.h>
 
 #define PI 3.14159265358979323846f
-#define FLUID_COMPOSE_BINDINGS 7u /* UBO + 2 textures + 4 SSBOs */
+#define FLUID_COMPOSE_BINDINGS 8u /* UBO + 3 textures + 4 SSBOs */
 
 typedef struct FluidViewUbo {
     float view_proj[16];
@@ -71,6 +72,14 @@ struct SageFluidRender {
     int32_t volume_valid;
     uint64_t gas_steps;
     uint32_t gas_dims[3];
+    /* M20.5 Tier 3 Vibrant GPU path */
+    SageVolumeVibrantGpu *vib_gpu;
+    SageGpuTexture vib_tex;
+    uint32_t vib_w, vib_h;
+    int32_t vib_failed;
+    SageVolumeVibrantGpuStats vib_stats;
+    SageFluidVolumeTuning vib_tuning;
+    int32_t vib_tuning_set;
 };
 
 static void v3_norm(float v[3]) {
@@ -144,11 +153,25 @@ static void free_cpu(SageFluidRender *r) {
     r->cpu_cin_cells = 0;
 }
 
+static void clear_vibrant(SageFluidRender *r) {
+    if (r->vib_gpu) {
+        sage_volume_vibrant_gpu_destroy(r->vib_gpu);
+        r->vib_gpu = NULL;
+    }
+    if (r->gpu && r->vib_tex) {
+        sage_gpu_texture_destroy(r->gpu, r->vib_tex);
+        r->vib_tex = SAGE_GPU_INVALID_HANDLE;
+    }
+    r->vib_w = r->vib_h = 0;
+    r->vib_failed = 0;
+}
+
 static void destroy(void *raw) {
     SageFluidRender *r = (SageFluidRender *)raw;
     if (!r)
         return;
     SageAllocator a = r->alloc;
+    clear_vibrant(r);
     if (r->gpu) {
         sage_gpu_pipeline_destroy(r->gpu, r->pipe_splat);
         sage_gpu_pipeline_destroy(r->gpu, r->pipe_compose);
@@ -254,7 +277,7 @@ SageFluidRender *sage_fluid_render_create(SageGpuDevice *gpu,
         pd.depth_write = 0;
         pd.blend_enable = 0;
         pd.uniform_buffer_count = 1;
-        pd.sampled_texture_count = 2;
+        pd.sampled_texture_count = 3;
         pd.storage_buffer_count = 4;
         if (sage_gpu_graphics_pipeline_create(gpu, &pd, &r->pipe_compose) != SAGE_OK)
             goto fail;
@@ -409,10 +432,40 @@ SageResult sage_fluid_render_set_gas(SageFluidRender *r, const SageFluidWorld *w
     return SAGE_OK;
 }
 
+SageResult sage_fluid_render_set_volume_tuning(SageFluidRender *r,
+                                               const SageFluidVolumeTuning *tuning) {
+    SageFluidVolumeTuning t;
+    if (!r || !tuning)
+        return SAGE_ERR_ARGUMENT;
+    t = *tuning;
+    if (!(t.sigma_scale > 0))
+        t.sigma_scale = .12f;
+    if (!(t.albedo >= 0))
+        t.albedo = .9f;
+    if (!(t.ambient >= 0))
+        t.ambient = .12f;
+    if (!(t.history_blend >= 0 && t.history_blend <= 1))
+        t.history_blend = .9f;
+    if (!t.shadow_dim || t.shadow_dim > 256)
+        t.shadow_dim = 64;
+    if (r->vib_tuning_set &&
+        (r->vib_tuning.sigma_scale != t.sigma_scale || r->vib_tuning.albedo != t.albedo ||
+         r->vib_tuning.ambient != t.ambient ||
+         r->vib_tuning.history_blend != t.history_blend ||
+         r->vib_tuning.shadow_dim != t.shadow_dim ||
+         r->vib_tuning.memory_budget_bytes != t.memory_budget_bytes))
+        clear_vibrant(r);
+    r->vib_tuning = t;
+    r->vib_tuning_set = 1;
+    return SAGE_OK;
+}
+
 SageResult sage_fluid_render_set_volume(SageFluidRender *r, const SageVolumePlayer *player,
                                         uint32_t mip) {
     if (!r || (player && mip >= 16))
         return SAGE_ERR_ARGUMENT;
+    if (r->volume != player)
+        clear_vibrant(r);
     r->volume = player;
     r->volume_mip = mip;
     r->volume_valid = 0;
@@ -424,7 +477,10 @@ SageResult sage_fluid_render_clear(SageFluidRender *r, uint32_t tiers) {
         return SAGE_ERR_ARGUMENT;
     if (tiers & 1u) r->liquid = NULL;
     if (tiers & 2u) r->gas_world = NULL;
-    if (tiers & 4u) r->volume = NULL;
+    if (tiers & 4u) {
+        r->volume = NULL;
+        clear_vibrant(r);
+    }
     return SAGE_OK;
 }
 
@@ -638,6 +694,72 @@ static SageResult draw_volume(SageFluidRender *r, float origin[3], float voxel[3
     return SAGE_OK;
 }
 
+/* M20.5: Vibrant .vbr tier-3 path. The vendored vibrant::vk renderer streams the
+ * current frame pair through SAGE's borrowed device and records its HDDA march
+ * into the open frame command buffer, writing a premultiplied RGBA16F image that
+ * the compose pass blends over the scene color. */
+static SageResult draw_volume_vibrant(SageFluidRender *r, SageGpuTexture scene_depth,
+                                      const SageFluidRenderView *v) {
+    SageVolumeInfo info;
+    if (!r->volume || sage_volume_player_backend(r->volume) != SAGE_VOLUME_VIBRANT)
+        return SAGE_ERR_NOT_FOUND;
+    sage_volume_info(r->volume, &info);
+    if (!info.ready)
+        return SAGE_ERR_NOT_FOUND;
+    if (!r->vib_gpu) {
+        SageVolumeVibrantGpuConfig cfg;
+        if (r->vib_failed)
+            return SAGE_ERR_NOT_FOUND;
+        if (sage_volume_vibrant_gpu_config_default(&cfg, r->volume) != SAGE_OK) {
+            r->vib_failed = 1;
+            return SAGE_ERR_NOT_FOUND;
+        }
+        if (r->vib_tuning_set) {
+            cfg.sigma_scale = r->vib_tuning.sigma_scale;
+            cfg.albedo = r->vib_tuning.albedo;
+            cfg.ambient = r->vib_tuning.ambient;
+            cfg.history_blend = r->vib_tuning.history_blend;
+            cfg.shadow_dim = r->vib_tuning.shadow_dim;
+            if (r->vib_tuning.memory_budget_bytes)
+                cfg.memory_budget_bytes = r->vib_tuning.memory_budget_bytes;
+        }
+        r->vib_gpu = sage_volume_vibrant_gpu_create(r->gpu, r->volume, &cfg);
+        if (!r->vib_gpu) {
+            r->vib_failed = 1;
+            return SAGE_ERR_NOT_FOUND;
+        }
+    }
+    if (!r->vib_tex || r->vib_w != (uint32_t)v->width || r->vib_h != (uint32_t)v->height) {
+        SageGpuTextureDesc td;
+        if (r->vib_tex) {
+            sage_gpu_texture_destroy(r->gpu, r->vib_tex);
+            r->vib_tex = SAGE_GPU_INVALID_HANDLE;
+        }
+        memset(&td, 0, sizeof(td));
+        td.width = (uint32_t)v->width;
+        td.height = (uint32_t)v->height;
+        td.mip_levels = 1;
+        td.format = SAGE_GPU_FORMAT_RGBA16_FLOAT;
+        td.usage = SAGE_GPU_TEXTURE_SAMPLED | SAGE_GPU_TEXTURE_STORAGE |
+                   SAGE_GPU_TEXTURE_TRANSFER_DST;
+        if (sage_gpu_texture_create(r->gpu, &td, &r->vib_tex) != SAGE_OK) {
+            r->vib_tex = SAGE_GPU_INVALID_HANDLE;
+            r->vib_failed = 1;
+            return SAGE_ERR_NOT_FOUND;
+        }
+        r->vib_w = td.width;
+        r->vib_h = td.height;
+    }
+    r->stats.volume_cells = 0; /* sparse bricks, not a dense grid */
+    {
+        SageResult res =
+            sage_volume_vibrant_gpu_draw(r->vib_gpu, r->volume, scene_depth, r->vib_tex, v);
+        if (res == SAGE_OK)
+            sage_volume_vibrant_gpu_get_stats(r->vib_gpu, &r->vib_stats);
+        return res;
+    }
+}
+
 SageResult sage_fluid_render_draw(SageFluidRender *r, SageGpuTexture scene_color,
                                   SageGpuTexture scene_depth, SageGpuTexture out_color,
                                   const SageFluidRenderView *view) {
@@ -647,7 +769,7 @@ SageResult sage_fluid_render_draw(SageFluidRender *r, SageGpuTexture scene_color
     uint32_t particles = 0, gas_dims[3] = {1, 1, 1}, cin_dims[3] = {1, 1, 1};
     float gas_origin[3] = {0, 0, 0}, gas_voxel[3] = {1, 1, 1}, gas_ambient = 293.15f;
     float cin_origin[3] = {0, 0, 0}, cin_voxel[3] = {1, 1, 1}, cin_ambient = 293.15f;
-    int32_t liquid_gpu = 0, has_liquid = 0, has_gas = 0, has_volume = 0;
+    int32_t liquid_gpu = 0, has_liquid = 0, has_gas = 0, has_volume = 0, has_vib = 0;
     float ior, f0;
     SageGpuRenderPassBegin rpb;
 
@@ -675,10 +797,27 @@ SageResult sage_fluid_render_draw(SageFluidRender *r, SageGpuTexture scene_color
     }
     if (draw_gas(r, gas_origin, gas_voxel, gas_dims, &gas_ambient) == SAGE_OK)
         has_gas = 1;
-    if (draw_volume(r, cin_origin, cin_voxel, cin_dims, &cin_ambient) == SAGE_OK)
+    if (r->volume && sage_volume_player_backend(r->volume) == SAGE_VOLUME_VIBRANT) {
+        if (draw_volume_vibrant(r, scene_depth, &v) == SAGE_OK) {
+            has_volume = 1;
+            has_vib = 1;
+        } else if (draw_volume(r, cin_origin, cin_voxel, cin_dims, &cin_ambient) == SAGE_OK) {
+            /* Emergency CPU-dense fallback for .vbr when the GPU path fails. */
+            has_volume = 1;
+        }
+    } else if (draw_volume(r, cin_origin, cin_voxel, cin_dims, &cin_ambient) == SAGE_OK) {
         has_volume = 1;
+    }
     if (!has_liquid && !has_gas && !has_volume)
         return SAGE_ERR_NOT_FOUND;
+
+    /* Render passes with LOAD_OP_LOAD assume sampled initial layouts. Sources
+     * may currently be COLOR/DEPTH attachment layouts (e.g. after a readback or
+     * an earlier pass); transition them once so the pass descriptors and the
+     * actual layouts agree (VUID-vkCmdDraw-None-09600). */
+    (void)sage_gpu_texture_transition_for_sampling(r->gpu, scene_color);
+    (void)sage_gpu_texture_transition_for_sampling(r->gpu, scene_depth);
+    (void)sage_gpu_texture_transition_for_sampling(r->gpu, out_color);
 
     memset(&u, 0, sizeof(u));
     memcpy(u.view_proj, vp, sizeof(u.view_proj));
@@ -759,6 +898,7 @@ SageResult sage_fluid_render_draw(SageFluidRender *r, SageGpuTexture scene_color
     u.vol_params[0] = r->cfg.volume_extinction;
     u.vol_params[1] = r->cfg.volume_emission;
     u.vol_params[2] = r->cfg.volume_step_scale;
+    u.vol_params[3] = has_vib ? 1.0f : 0.0f;
     u.flags[0] = has_liquid ? 1.0f : 0.0f;
     u.flags[1] = has_gas ? 1.0f : 0.0f;
     u.flags[2] = has_volume ? 1.0f : 0.0f;
@@ -779,12 +919,15 @@ SageResult sage_fluid_render_draw(SageFluidRender *r, SageGpuTexture scene_color
         sage_gpu_cmd_bind_uniform_buffer(r->gpu, 0, r->ubo) != SAGE_OK ||
         sage_gpu_cmd_bind_texture(r->gpu, 1, scene_color, r->samp_nearest) != SAGE_OK ||
         sage_gpu_cmd_bind_texture(r->gpu, 2, scene_depth, r->samp_nearest) != SAGE_OK ||
-        sage_gpu_cmd_bind_storage_buffer(r->gpu, 3, has_liquid ? r->liquid_depth : r->dummy) !=
+        sage_gpu_cmd_bind_texture(r->gpu, 3, has_vib ? r->vib_tex : scene_color,
+                                  r->samp_nearest) != SAGE_OK ||
+        sage_gpu_cmd_bind_storage_buffer(r->gpu, 4, has_liquid ? r->liquid_depth : r->dummy) !=
             SAGE_OK ||
-        sage_gpu_cmd_bind_storage_buffer(r->gpu, 4, has_liquid ? r->liquid_thick : r->dummy) !=
+        sage_gpu_cmd_bind_storage_buffer(r->gpu, 5, has_liquid ? r->liquid_thick : r->dummy) !=
             SAGE_OK ||
-        sage_gpu_cmd_bind_storage_buffer(r->gpu, 5, has_gas ? r->gas_buf : r->dummy) != SAGE_OK ||
-        sage_gpu_cmd_bind_storage_buffer(r->gpu, 6, has_volume ? r->cin_buf : r->dummy) !=
+        sage_gpu_cmd_bind_storage_buffer(r->gpu, 6, has_gas ? r->gas_buf : r->dummy) != SAGE_OK ||
+        sage_gpu_cmd_bind_storage_buffer(r->gpu, 7,
+                                         has_volume && !has_vib ? r->cin_buf : r->dummy) !=
             SAGE_OK ||
         sage_gpu_cmd_draw(r->gpu, 3u, 1u, 0u, 0u) != SAGE_OK ||
         sage_gpu_cmd_end_render_pass(r->gpu) != SAGE_OK) {
@@ -806,4 +949,22 @@ void sage_fluid_render_get_stats(const SageFluidRender *r, SageFluidRenderStats 
     memset(stats, 0, sizeof(*stats));
     if (r)
         *stats = r->stats;
+}
+
+void sage_fluid_render_get_volume_stats(const SageFluidRender *r,
+                                        SageFluidRenderVolumeStats *stats) {
+    if (!stats)
+        return;
+    memset(stats, 0, sizeof(*stats));
+    if (!r || !r->volume)
+        return;
+    stats->backend = sage_volume_player_backend(r->volume);
+    if (stats->backend == SAGE_VOLUME_VIBRANT) {
+        stats->frame_index = r->vib_stats.frame_index;
+        stats->leaf_count = r->vib_stats.leaf_count;
+        stats->payload_bytes = r->vib_stats.payload_bytes;
+        stats->gpu_bytes = r->vib_stats.gpu_bytes;
+    } else {
+        stats->dense_cells = r->stats.volume_cells;
+    }
 }

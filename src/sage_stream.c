@@ -46,6 +46,7 @@ typedef struct CellPrepJob {
     float cell_size_m;
     uint32_t world_seed;
     int32_t build_sdf;
+    int32_t use_provider;
     SageAllocator allocator;
     SageWorldCell prepared;
     SageMeshVertex* mesh_verts;
@@ -61,6 +62,13 @@ static void prepare_cell_data(CellPrepJob* job) {
     cell->cell_x = job->cell_x;
     cell->cell_z = job->cell_z;
     cell->state = SAGE_CELL_LOADING;
+
+    /* Baked-data worlds: the cell provider fills everything at commit time. */
+    if (job->use_provider) {
+        cell->ram_bytes = sizeof(SageWorldCell);
+        job->valid = 1;
+        return;
+    }
 
     sage_terrain_build_tile(job->cell_x, job->cell_z, job->cell_size_m,
                             job->world_seed, &cell->terrain);
@@ -177,6 +185,10 @@ struct SageStreamWorld {
     int slot_used[SAGE_STREAM_MAX_RESIDENT_CELLS];
     uint64_t frame_counter;
     SageStreamStats stats;
+    SageStreamCellProviderFn cell_provider;
+    void* cell_provider_ud;
+    SageStreamHlodHeightFn hlod_height_fn;
+    void* hlod_height_ud;
 };
 
 SageStreamConfig sage_stream_config_default(void) {
@@ -225,6 +237,10 @@ static void evict_slot(SageStreamWorld* sw, uint32_t idx) {
         sage_r3d_mesh_destroy(sw->cfg.render3d, c->terrain.render_mesh);
         c->terrain.render_mesh = 0u;
     }
+    if (sw->cfg.render3d && c->terrain.albedo_tex != 0u) {
+        sage_r3d_texture_destroy(sw->cfg.render3d, c->terrain.albedo_tex);
+        c->terrain.albedo_tex = 0u;
+    }
     if (c->has_sdf) {
         sage_rt_sdf_destroy(&c->sdf);
         c->has_sdf = 0;
@@ -234,6 +250,15 @@ static void evict_slot(SageStreamWorld* sw, uint32_t idx) {
     else sw->stats.ram_used_bytes = 0u;
     if (sw->stats.vram_used_bytes >= c->vram_bytes) sw->stats.vram_used_bytes -= c->vram_bytes;
     else sw->stats.vram_used_bytes = 0u;
+
+    /* Release the nested cell sub-pack so mount count & TOC RAM stay flat.
+     * Loaded asset payloads are manager-owned copies and remain valid. */
+    if (c->subpack_mounted && sw->cfg.assets) {
+        char spath[64];
+        snprintf(spath, sizeof(spath), "subpacks/cell_%d_%d.sagepack", c->cell_x, c->cell_z);
+        (void)sage_asset_unmount_subpack(sw->cfg.assets, spath);
+        c->subpack_mounted = 0;
+    }
 
     memset(c, 0, sizeof(*c));
     sw->slot_used[idx] = 0;
@@ -312,8 +337,14 @@ static void commit_prepared_cell(SageStreamWorld* sw, CellPrepJob* job, uint32_t
         (void)sage_r3d_mesh_create_from_view(sw->cfg.render3d, &mv, &dst->terrain.render_mesh);
     }
 
+    /* Baked-data provider fills the cell from its mounted sub-pack (main thread). */
+    if (sw->cell_provider) {
+        (void)sw->cell_provider(sw, dst, sw->cell_provider_ud);
+    }
+
     /* Spawn matching Jolt / Bullet3 static heightfield physics tile */
-    if (sw->cfg.enable_physics_tiles && sw->cfg.physics && sw->cfg.ecs_world) {
+    if (sw->cfg.enable_physics_tiles && sw->cfg.physics && sw->cfg.ecs_world &&
+        dst->terrain.grid_size >= 2u) {
         SageEntity e = sage_ecs_entity_create(sw->cfg.ecs_world);
         if (e != SAGE_NULL_ENTITY) {
             SageTransform tf;
@@ -433,6 +464,7 @@ void sage_stream_update(SageStreamWorld* sw,
             jobs[i].cell_size_m = sw->cfg.cell_size_m;
             jobs[i].world_seed = sw->cfg.world_seed;
             jobs[i].build_sdf = sw->cfg.enable_cell_sdf;
+            jobs[i].use_provider = (sw->cell_provider != NULL) ? 1 : 0;
             jobs[i].allocator = sw->allocator;
         }
         if (sw->cfg.job_pool && to_load > 1u) {
@@ -522,12 +554,20 @@ void sage_stream_submit_render3d(SageStreamWorld* sw,
             tf.position_m[0] = cell->terrain.origin_x + sw->cfg.cell_size_m * 0.5f;
             tf.position_m[2] = cell->terrain.origin_z + sw->cfg.cell_size_m * 0.5f;
             SageMaterial3D mat = sage_r3d_material_default();
-            /* Tint terrain subtly by dominant cell elevation/splat blend */
-            float avg_h = 0.5f * (cell->terrain.min_height_m + cell->terrain.max_height_m);
-            float snow = avg_h > 12.0f ? 0.35f : 0.0f;
-            mat.base_color[0] = 0.34f + snow;
-            mat.base_color[1] = 0.48f + snow * 0.8f;
-            mat.base_color[2] = 0.28f + snow * 1.1f;
+            if (cell->terrain.albedo_tex != 0u) {
+                /* Baked cell splat/albedo texture (provider-installed). */
+                mat.albedo_tex = cell->terrain.albedo_tex;
+                mat.base_color[0] = cell->terrain.base_color[0];
+                mat.base_color[1] = cell->terrain.base_color[1];
+                mat.base_color[2] = cell->terrain.base_color[2];
+            } else {
+                /* Tint terrain subtly by dominant cell elevation/splat blend */
+                float avg_h = 0.5f * (cell->terrain.min_height_m + cell->terrain.max_height_m);
+                float snow = avg_h > 12.0f ? 0.35f : 0.0f;
+                mat.base_color[0] = 0.34f + snow;
+                mat.base_color[1] = 0.48f + snow * 0.8f;
+                mat.base_color[2] = 0.28f + snow * 1.1f;
+            }
             mat.roughness = 0.86f;
             (void)sage_r3d_submit_mesh(r3d, cell->terrain.render_mesh, &tf, &mat, 0);
         }
@@ -573,9 +613,12 @@ void sage_stream_submit_render3d(SageStreamWorld* sw,
                 if (find_slot_index(sw, cx, cz) >= 0) continue; /* already resident! */
                 float ox = (float)cx * sw->cfg.cell_size_m;
                 float oz = (float)cz * sw->cfg.cell_size_m;
-                float h_mid = sage_terrain_sample_height(ox + sw->cfg.cell_size_m * 0.5f,
-                                                         oz + sw->cfg.cell_size_m * 0.5f,
-                                                         sw->cfg.world_seed);
+                float h_mid = sw->hlod_height_fn
+                                  ? sw->hlod_height_fn(cx, cz, sw->hlod_height_ud)
+                                  : sage_terrain_sample_height(ox + sw->cfg.cell_size_m * 0.5f,
+                                                               oz + sw->cfg.cell_size_m * 0.5f,
+                                                               sw->cfg.world_seed);
+                if (isnan(h_mid)) continue; /* baked world: no data for this cell */
                 float mn[3] = { ox, h_mid - 6.0f, oz };
                 float mx[3] = { ox + sw->cfg.cell_size_m, h_mid + 10.0f, oz + sw->cfg.cell_size_m };
                 if (!sage_culler_test_aabb(culler, mn, mx)) continue;
@@ -609,4 +652,20 @@ const SageWorldCell* sage_stream_find_cell(const SageStreamWorld* sw,
 void sage_stream_get_stats(const SageStreamWorld* sw, SageStreamStats* out_stats) {
     if (!sw || !out_stats) return;
     *out_stats = sw->stats;
+}
+
+void sage_stream_set_cell_provider(SageStreamWorld* sw,
+                                   SageStreamCellProviderFn provider,
+                                   void* user_data) {
+    if (!sw) return;
+    sw->cell_provider = provider;
+    sw->cell_provider_ud = user_data;
+}
+
+void sage_stream_set_hlod_height_fn(SageStreamWorld* sw,
+                                    SageStreamHlodHeightFn fn,
+                                    void* user_data) {
+    if (!sw) return;
+    sw->hlod_height_fn = fn;
+    sw->hlod_height_ud = user_data;
 }

@@ -84,7 +84,8 @@ enum class EntryKind {
     S2lShader,
     Ibl,
     MeshRaw,      /* S7: raw SageMeshVertex buffers from libsage_author */
-    TextureRaw    /* S7: raw RGBA8 pixels from libsage_author */
+    TextureRaw,   /* S7: raw RGBA8 pixels from libsage_author */
+    SchemaRaw     /* S2: pre-built SAGEBIN1 blob from host bakers */
 };
 
 struct RegisteredEntry {
@@ -106,9 +107,11 @@ struct RegisteredEntry {
      * libsage_author; LOD generation + compression stay here in sage_pack. */
     std::vector<SageMeshVertex> raw_verts;
     std::vector<uint32_t> raw_indices;
+    uint32_t raw_max_lods = 2u;
     std::vector<uint8_t> raw_rgba8;
     uint32_t raw_width = 0u;
     uint32_t raw_height = 0u;
+    std::vector<uint8_t> raw_schema;
 };
 
 struct CookedEntry {
@@ -306,6 +309,7 @@ static uint64_t compute_entry_fingerprint(const RegisteredEntry& e, const std::s
         case EntryKind::SssLut:
         case EntryKind::MeshRaw:
         case EntryKind::TextureRaw:
+        case EntryKind::SchemaRaw:
         case EntryKind::Volume:
             break;
     }
@@ -321,11 +325,15 @@ static uint64_t compute_entry_fingerprint(const RegisteredEntry& e, const std::s
     if (e.kind == EntryKind::MeshRaw) {
         XXH64_update(st, e.raw_verts.data(), e.raw_verts.size() * sizeof(SageMeshVertex));
         XXH64_update(st, e.raw_indices.data(), e.raw_indices.size() * sizeof(uint32_t));
+        XXH64_update(st, &e.raw_max_lods, sizeof(e.raw_max_lods));
     }
     if (e.kind == EntryKind::TextureRaw) {
         XXH64_update(st, &e.raw_width, sizeof(e.raw_width));
         XXH64_update(st, &e.raw_height, sizeof(e.raw_height));
         XXH64_update(st, e.raw_rgba8.data(), e.raw_rgba8.size());
+    }
+    if (e.kind == EntryKind::SchemaRaw) {
+        XXH64_update(st, e.raw_schema.data(), e.raw_schema.size());
     }
     if (e.kind == EntryKind::Shader || e.kind == EntryKind::S2lShader) {
         XXH64_update(st, glslc_path.data(), glslc_path.size());
@@ -727,7 +735,8 @@ static bool pack_mesh_cook_raw(std::vector<SageMeshVertex>& raw_verts,
                                std::vector<uint32_t>& raw_indices,
                                const std::vector<RawSubmesh>& raw_submeshes,
                                SageMesh2Header& hdr, uint32_t material_count_hint,
-                               std::vector<uint8_t>& out_virt, std::vector<uint8_t>& out_phys);
+                               std::vector<uint8_t>& out_virt, std::vector<uint8_t>& out_phys,
+                               uint32_t max_lods = 2u);
 
 static bool pack_mesh_v2(const std::string& gltf_path,
                          std::vector<uint8_t>& out_virt,
@@ -827,8 +836,11 @@ static bool pack_mesh_cook_raw(std::vector<SageMeshVertex>& raw_verts,
                                std::vector<uint32_t>& raw_indices,
                                const std::vector<RawSubmesh>& raw_submeshes,
                                SageMesh2Header& hdr, uint32_t material_count_hint,
-                               std::vector<uint8_t>& out_virt, std::vector<uint8_t>& out_phys) {
+                               std::vector<uint8_t>& out_virt, std::vector<uint8_t>& out_phys,
+                               uint32_t max_lods) {
     if (raw_verts.empty() || raw_indices.empty()) return false;
+    if (max_lods == 0u) max_lods = 1u;
+    if (max_lods > 2u) max_lods = 2u;
 
     std::vector<uint32_t> remap(raw_verts.size());
     size_t unique_v = meshopt_generateVertexRemap(
@@ -864,7 +876,7 @@ static bool pack_mesh_cook_raw(std::vector<SageMeshVertex>& raw_verts,
     const float lod_ratios[2] = { 1.0f, 0.5f };
     uint32_t lod_count = 0u;
 
-    for (uint32_t li = 0u; li < 2u; ++li) {
+    for (uint32_t li = 0u; li < max_lods; ++li) {
         std::vector<uint32_t> lod_idx = opt_indices;
         std::vector<SageMeshVertex> lod_vtx = opt_verts;
         float err = 0.0f;
@@ -2585,7 +2597,7 @@ static bool cook_single_entry(const RegisteredEntry& reg,
                 SageVolumePlayer* player=sage_volume_open(&config,&source,nullptr);ok=player!=nullptr;
                 if(player){SageVolumeInfo info;sage_volume_info(player,&info);for(uint32_t f=0;ok&&f<info.frame_count;++f)ok=sage_volume_seek(player,(f+.25)/info.frames_per_second,0)==SAGE_OK;sage_volume_close(player);}
             }
-            if(!ok)diag.emit(SAGE_PACK_LOG_ERROR,reg.src_a.c_str(),0u,"invalid SAGEVDB1 volume cache");
+            if(!ok)diag.emit(SAGE_PACK_LOG_ERROR,reg.src_a.c_str(),0u,"invalid volume cache (SAGEVDB1 or VBR1)");
             break;
         }
         case EntryKind::Blob:
@@ -2638,7 +2650,8 @@ static bool cook_single_entry(const RegisteredEntry& reg,
             std::vector<uint32_t> indices = reg.raw_indices;
             std::vector<RawSubmesh> submeshes;
             if (indices.size() >= 3u) submeshes.push_back({ 0u, (uint32_t)indices.size(), 0u });
-            ok = pack_mesh_cook_raw(verts, indices, submeshes, hdr, 0u, out.virt, out.phys);
+            ok = pack_mesh_cook_raw(verts, indices, submeshes, hdr, 0u, out.virt, out.phys,
+                                    reg.raw_max_lods);
             if (!ok) diag.emit(SAGE_PACK_LOG_ERROR, reg.vpath.c_str(), 0u, "raw mesh cook failed");
             break;
         }
@@ -2648,6 +2661,17 @@ static bool cook_single_entry(const RegisteredEntry& reg,
             ok = pack_texture_cook_rgba(rgba, (int)reg.raw_width, (int)reg.raw_height,
                                         reg.vpath.c_str(), out.virt, out.phys, diag);
             if (!ok) diag.emit(SAGE_PACK_LOG_ERROR, reg.vpath.c_str(), 0u, "raw texture cook failed");
+            break;
+        }
+        case EntryKind::SchemaRaw: {
+            /* S2: pre-built SAGEBIN1 blob (host baker); validate magic only. */
+            if (reg.raw_schema.size() >= 16u &&
+                std::memcmp(reg.raw_schema.data(), SAGE_BIN1_MAGIC, 8u) == 0) {
+                out.virt = reg.raw_schema;
+                ok = true;
+            } else {
+                diag.emit(SAGE_PACK_LOG_ERROR, reg.vpath.c_str(), 0u, "invalid SAGEBIN1 schema blob");
+            }
             break;
         }
     }
@@ -2984,6 +3008,16 @@ SageResult sage_pack_add_mesh(SagePackContext* ctx,
 SageResult sage_pack_add_mesh_raw(SagePackContext* ctx, const char* vpath,
                                   const float* vertices, uint32_t vertex_count,
                                   const uint32_t* indices, uint32_t index_count) {
+    return sage_pack_add_mesh_raw_lod(ctx, vpath, vertices, vertex_count,
+                                      indices, index_count, 2u);
+}
+
+/* S7: raw mesh seam with explicit LOD-chain length (1 = no auto-simplified
+ * LOD1; for pre-batched geometry whose LODs are authored as separate assets). */
+SageResult sage_pack_add_mesh_raw_lod(SagePackContext* ctx, const char* vpath,
+                                      const float* vertices, uint32_t vertex_count,
+                                      const uint32_t* indices, uint32_t index_count,
+                                      uint32_t max_lods) {
     if (!ctx || !vpath || !vertices || !indices || vertex_count == 0u || index_count < 3u)
         return SAGE_ERR_ARGUMENT;
     RegisteredEntry e;
@@ -2994,6 +3028,7 @@ SageResult sage_pack_add_mesh_raw(SagePackContext* ctx, const char* vpath,
     e.raw_verts.resize(vertex_count);
     std::memcpy(e.raw_verts.data(), vertices, (size_t)vertex_count * sizeof(SageMeshVertex));
     e.raw_indices.assign(indices, indices + index_count);
+    e.raw_max_lods = max_lods ? max_lods : 1u;
     if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
     ctx->entries.push_back(std::move(e));
     return SAGE_OK;
@@ -3091,6 +3126,24 @@ SageResult sage_pack_add_schema(SagePackContext* ctx,
     e.type = SAGE_ASSET_SCHEMA;
     e.preferred_codec = SAGE_PACK_COMP_ZSTD;
     e.src_a = ini_path;
+    if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
+    ctx->entries.push_back(std::move(e));
+    return SAGE_OK;
+}
+
+/* S2: packs a pre-built SAGEBIN1 schema blob (multi-instance tables authored
+ * by host bakers); compression stays in sage_pack. */
+SageResult sage_pack_add_schema_raw(SagePackContext* ctx,
+                                    const char* vpath,
+                                    const uint8_t* bin1_bytes,
+                                    size_t byte_size) {
+    if (!ctx || !vpath || !bin1_bytes || byte_size < 16u) return SAGE_ERR_ARGUMENT;
+    RegisteredEntry e;
+    e.kind = EntryKind::SchemaRaw;
+    e.vpath = normalize_vpath(vpath);
+    e.type = SAGE_ASSET_SCHEMA;
+    e.preferred_codec = SAGE_PACK_COMP_ZSTD;
+    e.raw_schema.assign(bin1_bytes, bin1_bytes + byte_size);
     if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
     ctx->entries.push_back(std::move(e));
     return SAGE_OK;

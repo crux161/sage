@@ -17,7 +17,11 @@ typedef struct SageVolumeSource {
     uint64_t size;
     SageResult (*read)(void *context, uint64_t offset, void *dst, size_t size);
 } SageVolumeSource;
-typedef enum SageVolumeBackend { SAGE_VOLUME_OPEN = 1, SAGE_VOLUME_ZIBRA = 2 } SageVolumeBackend;
+typedef enum SageVolumeBackend {
+    SAGE_VOLUME_OPEN = 1,  /* Built-in SAGEVDB1, or auto-detect on open */
+    SAGE_VOLUME_ZIBRA = 2, /* Reserved (deferred proprietary backend) */
+    SAGE_VOLUME_VIBRANT = 3 /* Vibrant .vbr (VBR1) tier-3 cinematic volumes */
+} SageVolumeBackend;
 typedef struct SageVolumeConfig {
     SageVolumeBackend backend;
     uint64_t memory_budget_bytes;
@@ -44,9 +48,17 @@ typedef struct SageVolumePlaybackOps {
     SageResult (*sample)(const void *, const float world_position[3], uint32_t mip,
                          SageVolumeSample *);
     void (*info)(const void *, SageVolumeInfo *);
+    /* Optional async-safe split seek (appended in ABI v1; NULL for older plugins).
+     * prepare loads/decode staging state on a worker thread without publishing;
+     * commit publishes the prepared frame pair on the owning thread. When both are
+     * present, sage_volume_seek_async/poll/wait support this backend. */
+    SageResult (*prepare)(void *, double seconds, int32_t loop);
+    SageResult (*commit)(void *);
 } SageVolumePlaybackOps;
 SageResult sage_volume_register_backend(const SageVolumePlaybackOps *ops);
 int32_t sage_volume_backend_available(SageVolumeBackend backend);
+/* Backend that actually opened a player (auto-detect resolves to OPEN or VIBRANT). */
+SageVolumeBackend sage_volume_player_backend(const SageVolumePlayer *player);
 SageVolumeConfig sage_volume_config_default(void);
 SageVolumePlayer *sage_volume_open(const SageVolumeConfig *, const SageVolumeSource *,
                                    const SageAllocator *);

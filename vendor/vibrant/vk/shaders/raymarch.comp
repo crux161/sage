@@ -1,0 +1,64 @@
+#version 450
+// SPDX-License-Identifier: Apache-2.0
+// Copyright Contributors to the Vibrant Project
+//
+// M5 HDDA raymarch (DESIGN.md §6, Phase 4): PNanoVDB empty-space skipping over the
+// compacted topology, leaf values via LeafDesc.brickSlot -> atlas trilinear (§3.2),
+// clipped to the G2 tight active AABB. Emission-absorption with transmittance-volume
+// self-shadowing. Outputs half-res color (rgba16f) + first-hit depth (r32f) for the
+// temporal reprojection pass. Also used at full-res (jitter=0) as the quality reference.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(std430, binding = 0) readonly buffer TopoBuf { uint pnanovdb_buf_data[]; };
+#define PNANOVDB_GLSL
+#include "PNanoVDB.h"
+#include "vibrant_types.glsl"
+layout(std430, binding = 1) readonly buffer LeafDescs { LeafDesc descs[]; } ld;
+layout(binding = 2) uniform sampler3D atlas;
+layout(std430, binding = 3) readonly buffer Params { FrameParams fp; };
+layout(binding = 4) uniform sampler3D shadowVol;
+layout(rgba16f, binding = 5) uniform image2D colorOut;
+layout(r32f, binding = 6) uniform image2D depthOut;
+// SAGE M20.5: opaque scene depth (Vulkan [0,1], same convention as SAGE's
+// linearize_depth: z = near*far / (far - d*(far - near))).
+layout(binding = 7) uniform sampler2D sceneDepth;
+layout(push_constant) uniform PC { uint slotsPerAxis; uint atlasDim; } pc;
+#include "vibrant_march.glsl"
+
+void main() {
+  ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+  if (pix.x >= int(fp.halfRes.x) || pix.y >= int(fp.halfRes.y)) return;
+  vec2 res = vec2(fp.halfRes);
+  vec2 jitter = vec2(fp.cur.jitterX, fp.cur.jitterY);
+  vec2 uv = (vec2(pix) + 0.5 + jitter) / res;
+  vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+  vec3 dir = normalize(fp.cur.forward
+             + fp.cur.right * (ndc.x * fp.cur.tanFov * fp.cur.aspect)
+             + fp.cur.up * (ndc.y * fp.cur.tanFov));
+  vec3 origin = fp.cur.origin;
+
+  float tmin = 0.0, tmax = fp.maxDist;
+  if (!vibrant_rayClip(fp.aabbMin, fp.aabbMax + vec3(1.0), origin, dir, tmin, tmax)) {
+    imageStore(colorOut, pix, vec4(0.0));
+    imageStore(depthOut, pix, vec4(-1.0));
+    return;
+  }
+  if (fp.sceneDepthEnabled > 0.5) {
+    // Unjittered pixel-centre depth; clip the march at opaque scene geometry.
+    vec2 suv = (vec2(pix) + 0.5) / res;
+    float sd = texture(sceneDepth, suv).r;
+    if (sd > 0.0 && sd < 1.0) {
+      float zn = max(fp.sceneNear, 1e-4);
+      float zf = max(fp.sceneFar, zn + 1.0);
+      float sceneZ = (zn * zf) / max(zf - sd * (zf - zn), 1e-4);
+      float cosFwd = max(dot(dir, fp.cur.forward), 1e-4);
+      tmax = min(tmax, sceneZ / cosFwd);
+    }
+  }
+  float T, tHit;
+  vec3 C = vibrant_marchColor(origin, dir, tmin, tmax, fp.sigmaScale, fp.ds, fp.tHitEps,
+                              shadowVol, fp.shadowOrigin, fp.shadowExtent,
+                              fp.albedo, fp.lightColor, fp.ambient, T, tHit);
+  imageStore(colorOut, pix, vec4(C, 1.0 - T));
+  imageStore(depthOut, pix, vec4(tHit));
+}

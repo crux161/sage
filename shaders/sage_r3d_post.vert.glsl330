@@ -12,6 +12,7 @@ layout(std140) uniform SagePushConstants {
     float ssao_strength;
     float near_plane;
     float far_plane;
+    float stylized_grade;
 } pc;
 
 out vec2 v_uv;
