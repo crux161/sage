@@ -5,6 +5,7 @@
  * Pure C99, zero OS/stdio dependencies, KUMO/relibc safe.
  */
 #include "sage/sage_stream.h"
+#include "sage/sage_probe.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -32,6 +33,11 @@ static void st_copy_name(char dst[32], const char* src) {
 /* =========================================================================
  * MLO Interior Rooms & Portal Occlusion Volumes
  * =========================================================================*/
+void sage_mlo_bind_probe(SageMloInterior* mlo, SageProbeVolume* volume) {
+    if (!mlo) return;
+    mlo->probe_volume = volume;
+}
+
 void sage_mlo_init(SageMloInterior* mlo, const char* name) {
     if (!mlo) return;
     memset(mlo, 0, sizeof(*mlo));

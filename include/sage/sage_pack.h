@@ -212,6 +212,18 @@ SageResult sage_pack_add_ibl(SagePackContext* ctx,
                              const char* source_spec);
 
 /*
+ * M24: Offline SAGEPRB1 irradiance probe volume baker.
+ * `spec_path` is a small INI describing the source scene(s) — glTF/GLB, OBJ or
+ * a baked SAGEBST1 Bistro scene — the probe grid bounds/resolution, bake
+ * reference sky/sun, and path-tracing quality. The bake runs through
+ * sage_rt's CPU reference tier; the resulting volume packs as
+ * SAGE_ASSET_PROBE for streaming with sage_stream cells.
+ */
+SageResult sage_pack_add_probe(SagePackContext* ctx,
+                               const char* vpath,
+                               const char* spec_path);
+
+/*
  * Incrementally cooks any dirty entries (reusing cache_dir hits) and writes a
  * complete SAGEPAK2 archive to `output_pack_path`. If `optional_patch_base_path`
  * is non-NULL, attaches base_xxh64 guards from that base archive.

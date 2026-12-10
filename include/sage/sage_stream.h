@@ -79,6 +79,8 @@ typedef struct SageMloInterior {
     SageMloRoom rooms[SAGE_STREAM_MAX_MLO_ROOMS];
     uint32_t portal_count;
     SageMloPortal portals[SAGE_STREAM_MAX_MLO_PORTALS];
+    /* M24: optional probe volume travelling with this interior (borrowed). */
+    SageProbeVolume* probe_volume;
 } SageMloInterior;
 
 typedef struct SageMloVisibility {
@@ -99,6 +101,9 @@ int32_t sage_mlo_add_portal(SageMloInterior* mlo,
                             const float corners[4][3],
                             float open_fraction);
 int32_t sage_mlo_find_room(const SageMloInterior* mlo, const float world_pos[3]);
+/* M24: binds a borrowed SAGEPRB1 volume to an MLO interior; it is selected
+ * while the camera is inside a room (sage_stream_bind_probe_gi). NULL clears. */
+void sage_mlo_bind_probe(SageMloInterior* mlo, SageProbeVolume* volume);
 void sage_mlo_evaluate_visibility(const SageMloInterior* mlo,
                                   const float cam_pos[3],
                                   const float frustum_planes[6][4],
@@ -202,6 +207,11 @@ typedef struct SageWorldCell {
     /* Per-cell SAGESDF1 coarse RT proxy (mounted/evicted with cell) */
     int32_t has_sdf;
     SageRtSdfBrick sdf;
+    /* M24: SAGEPRB1 probe brick travelling with the cell. Loaded from
+     * "probes/cell_<x>_<z>" in the cell sub-pack or attached by the host.
+     * `owns_probe` is 1 when the stream world owns the CPU volume. */
+    SageProbeVolume* probe_volume;
+    int32_t owns_probe;
 } SageWorldCell;
 
 typedef struct SageStreamConfig {
@@ -234,6 +244,7 @@ typedef struct SageStreamStats {
     uint32_t subpacks_mounted;
     uint32_t physics_tiles_active;
     uint32_t sdf_bricks_active;
+    uint32_t probe_volumes_active;
     uint32_t asset_mip_bias;
     uint64_t ram_used_bytes;
     uint64_t ram_peak_bytes;
@@ -270,6 +281,26 @@ void sage_stream_submit_render3d(SageStreamWorld* sw,
                                  SageMesh3D hlod_mesh,
                                  SageStreamCuller* culler,
                                  const SageMloVisibility* mlo_vis);
+
+/* M24: attaches a SAGEPRB1 volume to a resident cell. The volume (and its
+ * GPU-side renderer upload) is released/evicted with the cell; take_ownership
+ * transfers the CPU volume to the stream world. Replaces any existing volume. */
+SageResult sage_stream_attach_cell_probe(SageStreamWorld* sw,
+                                         int32_t cell_x,
+                                         int32_t cell_z,
+                                         SageProbeVolume* volume,
+                                         int32_t take_ownership);
+/* Nearest/containing resident probe volume for `pos` (borrowed), or NULL. */
+const SageProbeVolume* sage_stream_find_probe_volume(const SageStreamWorld* sw,
+                                                     const float pos[3]);
+/* Binds the best probe volume for the camera: the MLO interior's volume when
+ * indoors, else the nearest resident cell brick. Leaves the renderer unchanged
+ * when no volume is resident. */
+void sage_stream_bind_probe_gi(SageStreamWorld* sw,
+                               SageRender3D* r3d,
+                               const float camera_pos[3],
+                               const SageMloInterior* mlo,
+                               const SageMloVisibility* mlo_vis);
 
 /* Returns borrowed pointer to resident cell (cx, cz), or NULL if not resident. */
 const SageWorldCell* sage_stream_find_cell(const SageStreamWorld* sw,

@@ -9,6 +9,7 @@
  * SageStreamCuller and optional SageMloVisibility.
  */
 #include "sage/sage_stream.h"
+#include "sage/sage_probe.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -211,6 +212,38 @@ SageStreamWorld* sage_stream_create(const SageStreamConfig* config,
     return sw;
 }
 
+
+static uint64_t probe_volume_ram_bytes(const SageProbeVolume* vol) {
+    uint64_t count, oct, per;
+    if (!vol) return 0u;
+    count = vol->header.probe_count;
+    oct = vol->header.oct_depth;
+    per = (uint64_t)SAGE_PROBE_SH_SPECIES * SAGE_PROBE_SH_COEFFS * 3u * sizeof(float) +
+          (uint64_t)oct * oct * 2u * sizeof(float);
+    return sizeof(*vol) + count * (sizeof(SageProbeRecord) + per);
+}
+
+static int probe_volume_contains_pos(const SageProbeVolume* vol, const float pos[3], float* out_dist2) {
+    const SageProbeVolumeHeader* h;
+    float d2 = 0.0f;
+    int inside = 1;
+    if (!vol) return 0;
+    h = &vol->header;
+    {
+        uint32_t dims[3] = { h->dim_x, h->dim_y, h->dim_z };
+        for (int k = 0; k < 3; ++k) {
+            float a = h->origin[k];
+            float b = h->origin[k] + (float)(dims[k] > 0u ? dims[k] - 1u : 0u) * h->spacing[k];
+            float mn = a < b ? a : b;
+            float mx = a < b ? b : a;
+            if (pos[k] < mn - 0.001f) { float d = mn - pos[k]; d2 += d * d; inside = 0; }
+            else if (pos[k] > mx + 0.001f) { float d = pos[k] - mx; d2 += d * d; inside = 0; }
+        }
+    }
+    if (out_dist2) *out_dist2 = d2;
+    return inside;
+}
+
 static void evict_slot(SageStreamWorld* sw, uint32_t idx) {
     if (!sw->slot_used[idx]) return;
     SageWorldCell* c = &sw->slots[idx];
@@ -229,6 +262,17 @@ static void evict_slot(SageStreamWorld* sw, uint32_t idx) {
         sage_rt_sdf_destroy(&c->sdf);
         c->has_sdf = 0;
         if (sw->stats.sdf_bricks_active > 0u) sw->stats.sdf_bricks_active--;
+    }
+    if (c->probe_volume) {
+        if (c->owns_probe) {
+            uint64_t pb = probe_volume_ram_bytes(c->probe_volume);
+            sage_probe_volume_destroy(c->probe_volume);
+            if (sw->stats.ram_used_bytes >= pb) sw->stats.ram_used_bytes -= pb;
+            else sw->stats.ram_used_bytes = 0u;
+        }
+        c->probe_volume = NULL;
+        c->owns_probe = 0;
+        if (sw->stats.probe_volumes_active > 0u) sw->stats.probe_volumes_active--;
     }
     if (sw->stats.ram_used_bytes >= c->ram_bytes) sw->stats.ram_used_bytes -= c->ram_bytes;
     else sw->stats.ram_used_bytes = 0u;
@@ -295,6 +339,31 @@ static void commit_prepared_cell(SageStreamWorld* sw, CellPrepJob* job, uint32_t
         if (sage_asset_mount_subpack(sw->cfg.assets, spath) == SAGE_OK) {
             dst->subpack_mounted = 1;
             sw->stats.subpacks_mounted++;
+        }
+    }
+
+    /* M24: mount a probe brick travelling in the cell sub-pack. */
+    if (sw->cfg.assets && dst->subpack_mounted) {
+        char ppath[64];
+        SageAssetHandle ph = 0;
+        snprintf(ppath, sizeof(ppath), "probes/cell_%d_%d", dst->cell_x, dst->cell_z);
+        if (sage_asset_load(sw->cfg.assets, ppath, SAGE_ASSET_PROBE, &ph) == SAGE_OK) {
+            SageProbeAssetView pv;
+            if (sage_asset_get_probe(sw->cfg.assets, ph, &pv) == SAGE_OK) {
+                SageProbeVolume* vol = NULL;
+                if (sage_probe_volume_from_asset(&pv, &sw->allocator, &vol) == SAGE_OK) {
+                    uint64_t pb = probe_volume_ram_bytes(vol);
+                    dst->probe_volume = vol;
+                    dst->owns_probe = 1;
+                    dst->ram_bytes += pb;
+                    sw->stats.ram_used_bytes += pb;
+                    if (sw->stats.ram_used_bytes > sw->stats.ram_peak_bytes) {
+                        sw->stats.ram_peak_bytes = sw->stats.ram_used_bytes;
+                    }
+                    sw->stats.probe_volumes_active++;
+                }
+            }
+            sage_asset_release(sw->cfg.assets, ph);
         }
     }
 
@@ -596,6 +665,79 @@ void sage_stream_submit_render3d(SageStreamWorld* sw,
             }
         }
     }
+}
+
+SageResult sage_stream_attach_cell_probe(SageStreamWorld* sw,
+                                         int32_t cell_x,
+                                         int32_t cell_z,
+                                         SageProbeVolume* volume,
+                                         int32_t take_ownership) {
+    int slot;
+    SageWorldCell* c;
+    if (!sw || !volume) return SAGE_ERR_ARGUMENT;
+    slot = find_slot_index(sw, cell_x, cell_z);
+    if (slot < 0) return SAGE_ERR_NOT_FOUND;
+    c = &sw->slots[slot];
+    if (c->probe_volume) {
+        if (c->owns_probe) {
+            uint64_t pb = probe_volume_ram_bytes(c->probe_volume);
+            sage_probe_volume_destroy(c->probe_volume);
+            if (sw->stats.ram_used_bytes >= pb) sw->stats.ram_used_bytes -= pb;
+            else sw->stats.ram_used_bytes = 0u;
+        }
+        c->probe_volume = NULL;
+        c->owns_probe = 0;
+        if (sw->stats.probe_volumes_active > 0u) sw->stats.probe_volumes_active--;
+    }
+    c->probe_volume = volume;
+    c->owns_probe = take_ownership ? 1 : 0;
+    if (take_ownership) {
+        uint64_t pb = probe_volume_ram_bytes(volume);
+        c->ram_bytes += pb;
+        sw->stats.ram_used_bytes += pb;
+        if (sw->stats.ram_used_bytes > sw->stats.ram_peak_bytes) {
+            sw->stats.ram_peak_bytes = sw->stats.ram_used_bytes;
+        }
+    }
+    sw->stats.probe_volumes_active++;
+    return SAGE_OK;
+}
+
+const SageProbeVolume* sage_stream_find_probe_volume(const SageStreamWorld* sw,
+                                                     const float pos[3]) {
+    const SageProbeVolume* best = NULL;
+    float best_d2 = 1e30f;
+    if (!sw || !pos) return NULL;
+    for (uint32_t i = 0u; i < SAGE_STREAM_MAX_RESIDENT_CELLS; ++i) {
+        float d2 = 0.0f;
+        if (!sw->slot_used[i] || !sw->slots[i].probe_volume) continue;
+        if (probe_volume_contains_pos(sw->slots[i].probe_volume, pos, &d2)) {
+            return sw->slots[i].probe_volume;
+        }
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best = sw->slots[i].probe_volume;
+        }
+    }
+    if (best) {
+        float r = sw->cfg.cell_size_m > 32.0f ? sw->cfg.cell_size_m : 32.0f;
+        if (best_d2 <= r * r) return best;
+    }
+    return NULL;
+}
+
+void sage_stream_bind_probe_gi(SageStreamWorld* sw,
+                               SageRender3D* r3d,
+                               const float camera_pos[3],
+                               const SageMloInterior* mlo,
+                               const SageMloVisibility* mlo_vis) {
+    const SageProbeVolume* vol = NULL;
+    if (!sw || !r3d || !camera_pos) return;
+    if (mlo && mlo_vis && mlo_vis->camera_room >= 0 && mlo->probe_volume) {
+        vol = mlo->probe_volume;
+    }
+    if (!vol) vol = sage_stream_find_probe_volume(sw, camera_pos);
+    if (vol) (void)sage_r3d_set_probe_volume(r3d, vol);
 }
 
 const SageWorldCell* sage_stream_find_cell(const SageStreamWorld* sw,

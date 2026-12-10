@@ -103,15 +103,17 @@ static void test_presets_and_validation() {
     CHECK(sage_r3d_quality_validate(&bad, &out, &adj) == SAGE_ERR_ARGUMENT);
     CHECK(sage_r3d_quality_validate(nullptr, &out, &adj) == SAGE_ERR_ARGUMENT);
 
-    /* Unavailable GTAO / SSR and the reserved M24-M25 tiers are forced off and
-     * reported (temporal_aa landed in M22, DoF/motion blur in M23). */
+    /* Unavailable GTAO / SSR and the reserved M25 decal tier are forced off and
+     * reported; M24 probe GI is live and clamps to its tier range. */
     bad = desk;
     bad.ambient_occlusion = SAGE_R3D_RES_HALF;
     bad.reflections = SAGE_R3D_RES_FULL;
-    bad.probe_gi = 1u;
+    bad.probe_gi = 7u;
     bad.decals = 2u;
     CHECK(sage_r3d_quality_validate(&bad, &out, &adj) == SAGE_OK);
-    CHECK(out.ambient_occlusion == 0u && out.reflections == 0u && out.probe_gi == 0u && out.decals == 0u);
+    CHECK(out.ambient_occlusion == 0u && out.reflections == 0u &&
+          out.probe_gi == SAGE_R3D_PROBE_GI_DYNAMIC && out.decals == 0u);
+    CHECK((adj & SAGE_R3D_QUALITY_ADJ_RANGE) != 0u);
     CHECK((adj & SAGE_R3D_QUALITY_ADJ_AO_UNAVAILABLE) != 0u);
     CHECK((adj & SAGE_R3D_QUALITY_ADJ_SSR_UNAVAILABLE) != 0u);
     CHECK((adj & SAGE_R3D_QUALITY_ADJ_FUTURE_TIER) != 0u);

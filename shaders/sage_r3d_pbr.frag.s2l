@@ -45,6 +45,18 @@ struct MaterialGpu {
     vec4 ibl_params; /* x = has_irradiance, y = has_bsdf_lut, z = inv_render_res_x, w = inv_render_res_y */
     vec4 quality0;   /* M21: x = PCF radius (0..2), y = far shadow uv scale, z = near shadow uv scale, w = 0 */
     vec4 quality1;   /* M21: xy = render uv scale, zw = transmission background uv scale */
+    /* M24 baked probe GI & local reflection probe */
+    vec4 probe_grid;        /* xyz = probe counts, w = octahedral depth size (0 = off) */
+    vec4 probe_origin;      /* xyz = probe 0 position, w = blend weight */
+    vec4 probe_spacing;     /* xyz = probe spacing, w = normal bias */
+    vec4 probe_sky_scale;   /* rgb = sky relight scale */
+    vec4 probe_sun_scale;   /* rgb = sun relight scale */
+    vec4 probe_sun_rot0;    /* sun L1 rotation rows */
+    vec4 probe_sun_rot1;
+    vec4 probe_sun_rot2;
+    vec4 probe_refl_min;    /* xyz = box min, w = 1 when a local reflection probe is active */
+    vec4 probe_refl_max;    /* xyz = box max, w = intensity */
+    vec4 probe_refl_capture;/* xyz = capture position, w = box blend weight */
 } frame;
 
 @s2l_ubo(2, SageUbo2) {
@@ -60,6 +72,9 @@ struct MaterialGpu {
 @s2l_tex2d(9, u_tex9)  /* Convolved Diffuse Irradiance Map (64x32 RGBA16F) */
 @s2l_tex2d(10, u_tex10) /* Precomputed 32x32 RGBA16F GGX DFG + Kulla-Conty + Sheen LUT */
 @s2l_tex2d(11, u_tex11) /* Half-res blurred HDR bg (BTDF pass) OR 32x32 Pre-Integrated Burley SSS LUT */
+@s2l_tex2d(12, u_tex12) /* M24: probe SH atlas (width = probes, height = 12: 3 species x L1) */
+@s2l_tex2d(13, u_tex13) /* M24: probe octahedral radial-depth atlas (mean, mean^2) */
+@s2l_tex2d(14, u_tex14) /* M24: local reflection probe prefiltered radiance mip chain */
 
 @s2l_in(0, vec3, v_world_pos)
 @s2l_in(1, vec3, v_world_normal)
@@ -197,6 +212,140 @@ vec2 dir_to_equirect_uv(vec3 d) {
     float u = atan(d.z, d.x) / (2.0 * PI) + 0.5;
     float v = acos(clamp(d.y, -1.0, 1.0)) / PI;
     return vec2(u, v);
+}
+
+/* -------------------------------------------------------------------------
+ * M24 baked probe GI & local reflection probes.
+ * The SAGEPRB1 volume is uploaded as two RGBA16F atlases: radiance L1 SH for
+ * sky/sun/static species and an octahedral radial-depth map per probe. The
+ * sun species is rotated from the bake direction into the current sun frame
+ * and every species is scaled by this frame's sky/sun relight ratio.
+ * ---------------------------------------------------------------------- */
+vec2 probe_oct_wrap(vec2 v) {
+    return (1.0 - abs(v.yx)) * vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+}
+
+vec2 probe_oct_encode(vec3 d) {
+    float sum = abs(d.x) + abs(d.y) + abs(d.z);
+    d = d / max(sum, 1e-6);
+    vec2 uv = d.z >= 0.0 ? d.xy : probe_oct_wrap(d.xy);
+    return uv * 0.5 + 0.5;
+}
+
+vec3 probe_sh_irradiance(vec3 c0, vec3 c1, vec3 c2, vec3 c3, vec3 n) {
+    /* Clamped-cosine L1 convolution: A0 = pi * Y00, A1 = (2pi/3) * Y1. */
+    return max(vec3(0.0), 0.8862269 * c0 + 1.0233267 * (c1 * n.y + c2 * n.z + c3 * n.x));
+}
+
+float probe_depth_visibility(int probe, vec3 pdir, float dist) {
+    float oct = frame.probe_grid.w;
+    if (oct < 0.5) return 1.0;
+    vec2 uv = probe_oct_encode(pdir);
+    int oi = int(oct);
+    ivec2 t = ivec2(clamp(floor(uv * oct), vec2(0.0), vec2(oct - 1.0)));
+    vec4 d = texelFetch(u_tex13, ivec2(probe, t.y * oi + t.x), 0);
+    float mean = d.r;
+    float var = max(d.g - mean * mean, 1e-4);
+    if (dist <= mean) return 1.0;
+    return clamp(var / (var + (dist - mean) * (dist - mean)), 0.0, 1.0);
+}
+
+vec3 probe_rotate_sun_l1(vec3 sun1, vec3 sun2, vec3 sun3) {
+    vec3 v = vec3(sun3.x, sun1.x, sun2.x);
+    vec3 o;
+    o.x = dot(frame.probe_sun_rot0.xyz, v);
+    o.y = dot(frame.probe_sun_rot1.xyz, v);
+    o.z = dot(frame.probe_sun_rot2.xyz, v);
+    return o;
+}
+
+vec4 probe_corner(vec3 P, vec3 N, int px, int py, int pz, float w, int dimx, int dimy, int dimz) {
+    if (w <= 1e-6) return vec4(0.0);
+    int pi = px + dimx * (py + dimy * pz);
+    vec4 sky0 = texelFetch(u_tex12, ivec2(pi, 0), 0);
+    if (sky0.a < 0.5) return vec4(0.0);
+    vec4 sky1 = texelFetch(u_tex12, ivec2(pi, 1), 0);
+    vec4 sky2 = texelFetch(u_tex12, ivec2(pi, 2), 0);
+    vec4 sky3 = texelFetch(u_tex12, ivec2(pi, 3), 0);
+    vec4 sun0 = texelFetch(u_tex12, ivec2(pi, 4), 0);
+    vec4 sun1 = texelFetch(u_tex12, ivec2(pi, 5), 0);
+    vec4 sun2 = texelFetch(u_tex12, ivec2(pi, 6), 0);
+    vec4 sun3 = texelFetch(u_tex12, ivec2(pi, 7), 0);
+    vec4 st0 = texelFetch(u_tex12, ivec2(pi, 8), 0);
+    vec4 st1 = texelFetch(u_tex12, ivec2(pi, 9), 0);
+    vec4 st2 = texelFetch(u_tex12, ivec2(pi, 10), 0);
+    vec4 st3 = texelFetch(u_tex12, ivec2(pi, 11), 0);
+    vec3 probe_pos = frame.probe_origin.xyz +
+                     vec3(float(px), float(py), float(pz)) * frame.probe_spacing.xyz;
+    vec3 delta = P - probe_pos;
+    float dist = length(delta);
+    float vis = probe_depth_visibility(pi, delta / max(dist, 1e-5), dist);
+    float wv = w * vis;
+    if (wv <= 1e-6) return vec4(0.0);
+    vec3 sun_rot = probe_rotate_sun_l1(sun1.rgb, sun2.rgb, sun3.rgb);
+    vec3 irr_sky = probe_sh_irradiance(sky0.rgb * frame.probe_sky_scale.rgb,
+                                       sky1.rgb * frame.probe_sky_scale.rgb,
+                                       sky2.rgb * frame.probe_sky_scale.rgb,
+                                       sky3.rgb * frame.probe_sky_scale.rgb, N);
+    vec3 irr_sun = probe_sh_irradiance(sun0.rgb * frame.probe_sun_scale.rgb,
+                                       sun_rot.x * frame.probe_sun_scale.rgb,
+                                       sun_rot.y * frame.probe_sun_scale.rgb,
+                                       sun_rot.z * frame.probe_sun_scale.rgb, N);
+    vec3 irr_st = probe_sh_irradiance(st0.rgb, st1.rgb, st2.rgb, st3.rgb, N);
+    return vec4((irr_sky + irr_sun + irr_st) * wv, wv);
+}
+
+vec4 probe_gi_irradiance(vec3 P, vec3 N) {
+    vec3 dims_f = frame.probe_grid.xyz;
+    vec3 g = (P - frame.probe_origin.xyz) / frame.probe_spacing.xyz;
+    if (g.x < -0.001 || g.y < -0.001 || g.z < -0.001 ||
+        g.x > dims_f.x - 1.001 || g.y > dims_f.y - 1.001 || g.z > dims_f.z - 1.001) {
+        return vec4(0.0); /* Outside the volume: keep the IBL fallback. */
+    }
+    vec3 gc = clamp(g, vec3(0.0), dims_f - vec3(1.0));
+    int dimx = int(dims_f.x);
+    int dimy = int(dims_f.y);
+    int dimz = int(dims_f.z);
+    int ix0 = int(floor(gc.x));
+    int iy0 = int(floor(gc.y));
+    int iz0 = int(floor(gc.z));
+    int ix1 = min(ix0 + 1, dimx - 1);
+    int iy1 = min(iy0 + 1, dimy - 1);
+    int iz1 = min(iz0 + 1, dimz - 1);
+    float fx = gc.x - float(ix0);
+    float fy = gc.y - float(iy0);
+    float fz = gc.z - float(iz0);
+    float wx1 = fx, wy1 = fy, wz1 = fz;
+    float wx0 = 1.0 - fx, wy0 = 1.0 - fy, wz0 = 1.0 - fz;
+    vec4 acc = vec4(0.0);
+    acc += probe_corner(P, N, ix0, iy0, iz0, wx0 * wy0 * wz0, dimx, dimy, dimz);
+    acc += probe_corner(P, N, ix1, iy0, iz0, wx1 * wy0 * wz0, dimx, dimy, dimz);
+    acc += probe_corner(P, N, ix0, iy1, iz0, wx0 * wy1 * wz0, dimx, dimy, dimz);
+    acc += probe_corner(P, N, ix1, iy1, iz0, wx1 * wy1 * wz0, dimx, dimy, dimz);
+    acc += probe_corner(P, N, ix0, iy0, iz1, wx0 * wy0 * wz1, dimx, dimy, dimz);
+    acc += probe_corner(P, N, ix1, iy0, iz1, wx1 * wy0 * wz1, dimx, dimy, dimz);
+    acc += probe_corner(P, N, ix0, iy1, iz1, wx0 * wy1 * wz1, dimx, dimy, dimz);
+    acc += probe_corner(P, N, ix1, iy1, iz1, wx1 * wy1 * wz1, dimx, dimy, dimz);
+    if (acc.a <= 1e-5) return vec4(0.0);
+    /* rgb = weighted irradiance, a = coverage so uncovered surfaces keep IBL. */
+    return vec4(acc.rgb / acc.a, clamp(acc.a, 0.0, 1.0));
+}
+
+vec3 probe_refl_direction(vec3 R) {
+    vec3 mn = frame.probe_refl_min.xyz;
+    vec3 mx = frame.probe_refl_max.xyz;
+    vec3 inv = vec3(R.x != 0.0 ? 1.0 / R.x : 1e5,
+                    R.y != 0.0 ? 1.0 / R.y : 1e5,
+                    R.z != 0.0 ? 1.0 / R.z : 1e5);
+    vec3 t0 = (mn - frame.camera_pos.xyz) * inv;
+    vec3 t1 = (mx - frame.camera_pos.xyz) * inv;
+    vec3 tmax = max(t0, t1);
+    float t = min(tmax.x, min(tmax.y, tmax.z));
+    if (t <= 0.0) return R;
+    vec3 exitp = frame.camera_pos.xyz + R * t;
+    vec3 sd = exitp - frame.probe_refl_capture.xyz;
+    float l = length(sd);
+    return l > 1e-5 ? sd / l : R;
 }
 
 float hash21(vec2 p) {
@@ -729,6 +878,20 @@ void main() {
             irr_env = mix(irr_env, env_d * sky_tint * eff_scale * 0.58, 0.82);
             rad_env = mix(rad_env, env_s * sky_tint * eff_scale, 0.90);
         }
+    }
+
+    /* M24: replace the IBL diffuse term with the baked probe irradiance where
+     * the volume covers the surface, then blend the local reflection probe over
+     * the global prefiltered radiance inside its parallax-corrected box. */
+    if (frame.probe_grid.w > 0.5 && frame.probe_origin.w > 0.001) {
+        vec4 probe_irr = probe_gi_irradiance(v_world_pos, N);
+        irr_env = mix(irr_env, probe_irr.rgb, frame.probe_origin.w * probe_irr.a);
+    }
+    if (frame.probe_refl_min.w > 0.5 && frame.probe_refl_capture.w > 0.001) {
+        vec3 pdir = probe_refl_direction(R);
+        vec3 local_rad = textureLod(u_tex14, dir_to_equirect_uv(pdir),
+                                    clamp(sp.rough * max_mip, 0.0, max_mip)).rgb;
+        rad_env = mix(rad_env, local_rad * frame.probe_refl_max.w, frame.probe_refl_capture.w);
     }
 
     vec3 F_ibl = F0_eff;

@@ -71,7 +71,8 @@ typedef enum SageAssetType {
     SAGE_ASSET_COLLIDER = 10,
     SAGE_ASSET_MATERIAL = 11,
     SAGE_ASSET_IBL = 12,
-    SAGE_ASSET_VOLUME = 13
+    SAGE_ASSET_VOLUME = 13,
+    SAGE_ASSET_PROBE = 14 /* M24 SAGEPRB1 irradiance probe volume */
 } SageAssetType;
 
 const char* sage_asset_type_name(SageAssetType type);
@@ -558,6 +559,16 @@ typedef struct SageIblAssetView {
     size_t physical_size;
 } SageIblAssetView;
 
+/* M24 SAGEPRB1 irradiance probe volume: virtual header/records plus the
+ * physical SH + octahedral-depth payload. Validated lazily by
+ * sage_probe_volume_from_asset() / sage_asset_get_probe(). */
+typedef struct SageProbeAssetView {
+    const uint8_t* virtual_bytes;
+    size_t virtual_size;
+    const uint8_t* physical_bytes;
+    size_t physical_size;
+} SageProbeAssetView;
+
 typedef struct SageColliderAssetView {
     uint32_t kind;            /* SagePhysBlobKind (Jolt mesh BVH or convex hull) */
     uint32_t vertex_count;
@@ -989,6 +1000,12 @@ SageResult sage_asset_load_materials_into_lib(const SageAssetManager* manager,
 SageResult sage_asset_get_ibl(const SageAssetManager* manager,
                               SageAssetHandle handle,
                               SageIblAssetView* out_view);
+/* M24: borrows a SAGEPRB1 asset's virtual + physical pages after validating
+ * the magic/version. The returned pointers stay valid until the handle is
+ * released. */
+SageResult sage_asset_get_probe(const SageAssetManager* manager,
+                                SageAssetHandle handle,
+                                SageProbeAssetView* out_view);
 
 SageResult sage_asset_fill_gpu_shader_desc(const SageShaderAssetView* view,
                                            SageGpuInkFragmentFn optional_ink_fn,

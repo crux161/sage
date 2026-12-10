@@ -4,6 +4,7 @@
  * OpenGL 3.3 Core / GLES 3.1, and Grade 1 Ink (CPU fallback).
  */
 #include "sage/sage_render3d.h"
+#include "sage/sage_probe.h"
 
 #include <math.h>
 #include <string.h>
@@ -32,6 +33,55 @@ static void v3_norm(float v[3]) {
     if (len > 1e-6f) {
         float inv = 1.0f / len;
         v[0] *= inv; v[1] *= inv; v[2] *= inv;
+    }
+}
+
+/* M24: shortest-arc rotation from direction `a` to `b` (rows), used to rotate
+ * the baked sun-bounce L1 SH into the current sun frame. */
+static void r3d_probe_shortest_arc(const float a_in[3], const float b_in[3], float R[3][3]) {
+    float a[3] = { a_in[0], a_in[1], a_in[2] };
+    float b[3] = { b_in[0], b_in[1], b_in[2] };
+    float v[3];
+    float c, s;
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) R[i][j] = (i == j) ? 1.0f : 0.0f;
+    }
+    if (!(a[0] * a[0] + a[1] * a[1] + a[2] * a[2] > 1e-12f) ||
+        !(b[0] * b[0] + b[1] * b[1] + b[2] * b[2] > 1e-12f)) {
+        return;
+    }
+    v3_norm(a);
+    v3_norm(b);
+    c = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    v3_cross(a, b, v);
+    s = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (s < 1e-6f) {
+        if (c > 0.0f) return;
+        {
+            float axis[3] = { 1.0f, 0.0f, 0.0f };
+            if (fabsf(a[0]) > 0.9f) { axis[0] = 0.0f; axis[1] = 1.0f; }
+            v3_cross(a, axis, v);
+            v3_norm(v);
+        }
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                R[i][j] = 2.0f * v[i] * v[j] - (i == j ? 1.0f : 0.0f);
+            }
+        }
+        return;
+    }
+    {
+        float vx[3][3];
+        float t = (1.0f - c) / (s * s);
+        vx[0][0] = 0.0f;   vx[0][1] = -v[2]; vx[0][2] = v[1];
+        vx[1][0] = v[2];   vx[1][1] = 0.0f;  vx[1][2] = -v[0];
+        vx[2][0] = -v[1];  vx[2][1] = v[0];  vx[2][2] = 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                float vx2 = vx[i][0] * vx[0][j] + vx[i][1] * vx[1][j] + vx[i][2] * vx[2][j];
+                R[i][j] = (i == j ? 1.0f : 0.0f) + vx[i][j] + vx2 * t;
+            }
+        }
     }
 }
 
@@ -198,6 +248,18 @@ typedef struct SageR3DFrameUbo {
     float quality0[4];
     /* M21: xy = render uv scale in the HDR targets, zw = transmission background uv scale */
     float quality1[4];
+    /* M24 baked probe GI & local reflection probe (matches the PBR shader). */
+    float probe_grid[4];        /* xyz = probe counts, w = octahedral depth size (0 = off) */
+    float probe_origin[4];      /* xyz = probe 0 position, w = blend weight */
+    float probe_spacing[4];     /* xyz = probe spacing, w = normal bias */
+    float probe_sky_scale[4];   /* rgb = sky relight scale */
+    float probe_sun_scale[4];   /* rgb = sun relight scale */
+    float probe_sun_rot0[4];    /* sun L1 rotation matrix columns */
+    float probe_sun_rot1[4];
+    float probe_sun_rot2[4];
+    float probe_refl_min[4];    /* xyz = box min, w = 1 when a local probe is active */
+    float probe_refl_max[4];    /* xyz = box max, w = intensity */
+    float probe_refl_capture[4];/* xyz = capture position, w = box blend weight */
 } SageR3DFrameUbo;
 
 typedef struct SageSkyGpuUbo {
@@ -414,6 +476,10 @@ struct SageRender3D {
     SageGpuTexture tex_env_irr;
     SageGpuTexture tex_bsdf_lut;
     SageGpuTexture tex_sss_lut;
+    /* M24 probe GI atlases + local reflection probe radiance. */
+    SageGpuTexture tex_probe_sh;    /* RGBA16F: width = probe count, height = 12 (3 species x 4 L1 coeffs) */
+    SageGpuTexture tex_probe_depth; /* RGBA16F: width = probe count, height = oct*oct (mean, mean^2) */
+    SageGpuTexture tex_refl_rad;    /* RGBA16F mip chain captured from the reflection probe */
     SageGpuTexture tex_hdr_color;
     SageGpuTexture tex_hdr_depth;
     SageGpuTexture tex_hdr_depth_stored; /* Lazily allocated only on transmissive/SSSS frames */
@@ -453,6 +519,22 @@ struct SageRender3D {
     float env_intensity;
     float env_max_mip;
     float elapsed_seconds;
+    /* M24 probe volume metadata (copied at upload so the CPU volume may be freed). */
+    int has_probe_volume;
+    int has_reflection_probe;
+    uint32_t probe_count;
+    uint32_t probe_dim[3];
+    uint32_t probe_oct;
+    float probe_origin[3];
+    float probe_spacing[3];
+    float probe_bake_sky_zenith[3];
+    float probe_bake_sky_horizon[3];
+    float probe_bake_sun_direction[3];
+    float probe_bake_sun_color[3];
+    float refl_intensity;
+    float refl_box_min[3];
+    float refl_box_max[3];
+    float refl_capture[3];
 
     /* M16 material library & per-frame pooled 64-slot GPU material table */
     const SageMaterialLib* mat_lib;
@@ -1640,7 +1722,8 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
     }
 
     /* Pipeline 2: Forward+ Opaque PBR (NO discard -> hardware Early-Z / Metal HSR / Mali FPK!)
-     * Bindings: UBOs 0 (frame), 1 (batch), 2 (M16 material table); Textures 3..11 (9 samplers) */
+     * Bindings: UBOs 0 (frame), 1 (batch), 2 (M16 material table); Textures 3..14
+     * (11 core samplers + M24 probe SH/depth atlases and the local reflection probe). */
     pd.vertex_shader = r3d->sh_pbr_vs;
     pd.fragment_shader = r3d->sh_pbr_fs;
     pd.render_pass = r3d->rp_hdr;
@@ -1651,7 +1734,7 @@ SageRender3D* sage_r3d_create(SageGpuDevice* gpu,
     pd.color_write_disable = 0;
     pd.blend_enable = 0;
     pd.uniform_buffer_count = 3u;
-    pd.sampled_texture_count = 9u;
+    pd.sampled_texture_count = 12u;
     if (sage_gpu_graphics_pipeline_create(gpu, &pd, &r3d->pipe_pbr) != SAGE_OK) {
         sage_r3d_destroy(r3d);
         return NULL;
@@ -2038,6 +2121,9 @@ void sage_r3d_destroy(SageRender3D* r3d) {
         sage_gpu_texture_destroy(r3d->gpu, r3d->tex_env_irr);
         sage_gpu_texture_destroy(r3d->gpu, r3d->tex_bsdf_lut);
         sage_gpu_texture_destroy(r3d->gpu, r3d->tex_sss_lut);
+        sage_gpu_texture_destroy(r3d->gpu, r3d->tex_probe_sh);
+        sage_gpu_texture_destroy(r3d->gpu, r3d->tex_probe_depth);
+        sage_gpu_texture_destroy(r3d->gpu, r3d->tex_refl_rad);
         sage_gpu_sampler_destroy(r3d->gpu, r3d->samp_linear);
         sage_gpu_sampler_destroy(r3d->gpu, r3d->samp_repeat);
         sage_gpu_sampler_destroy(r3d->gpu, r3d->samp_shadow);
@@ -2846,6 +2932,227 @@ SageResult sage_r3d_set_ibl(SageRender3D* r3d,
     r3d->has_env_irr = 1;
     r3d->env_intensity = intensity > 0.0f ? intensity : 1.0f;
     r3d->env_max_mip = (float)(ibl_view->rad_mip_count > 1u ? ibl_view->rad_mip_count - 1u : 1u);
+    return SAGE_OK;
+}
+
+static float r3d_probe_f16_sanitize(float v) {
+    if (!(v == v)) return 0.0f;
+    if (v > 65504.0f) return 65504.0f;
+    if (v < -65504.0f) return -65504.0f;
+    return v;
+}
+
+static SageResult r3d_bind_probe_textures(SageRender3D* r3d) {
+    SageGpuTexture sh = r3d->tex_probe_sh != SAGE_GPU_INVALID_HANDLE
+                            ? r3d->tex_probe_sh : r3d->tex_white;
+    SageGpuTexture depth = r3d->tex_probe_depth != SAGE_GPU_INVALID_HANDLE
+                               ? r3d->tex_probe_depth : r3d->tex_white;
+    SageGpuTexture refl = r3d->tex_refl_rad != SAGE_GPU_INVALID_HANDLE
+                              ? r3d->tex_refl_rad
+                              : (r3d->tex_env_hdr != SAGE_GPU_INVALID_HANDLE
+                                     ? r3d->tex_env_hdr : r3d->tex_env_fallback);
+    if (sage_gpu_cmd_bind_texture(r3d->gpu, 12u, sh, r3d->samp_linear) != SAGE_OK ||
+        sage_gpu_cmd_bind_texture(r3d->gpu, 13u, depth, r3d->samp_linear) != SAGE_OK ||
+        sage_gpu_cmd_bind_texture(r3d->gpu, 14u, refl, r3d->samp_linear) != SAGE_OK) {
+        return SAGE_ERR_RENDER;
+    }
+    return SAGE_OK;
+}
+
+void sage_r3d_clear_probe_volume(SageRender3D* r3d) {
+    if (!r3d) return;
+    if (r3d->gpu) {
+        sage_gpu_device_wait_idle(r3d->gpu);
+        if (r3d->tex_probe_sh != SAGE_GPU_INVALID_HANDLE) {
+            sage_gpu_texture_destroy(r3d->gpu, r3d->tex_probe_sh);
+        }
+        if (r3d->tex_probe_depth != SAGE_GPU_INVALID_HANDLE) {
+            sage_gpu_texture_destroy(r3d->gpu, r3d->tex_probe_depth);
+        }
+    }
+    r3d->tex_probe_sh = SAGE_GPU_INVALID_HANDLE;
+    r3d->tex_probe_depth = SAGE_GPU_INVALID_HANDLE;
+    r3d->has_probe_volume = 0;
+    r3d->probe_count = 0u;
+    r3d->probe_oct = 0u;
+}
+
+SageResult sage_r3d_set_probe_volume(SageRender3D* r3d, const SageProbeVolume* volume) {
+    const SageProbeVolumeHeader* hdr;
+    uint32_t count, oct;
+    SageGpuTextureDesc td;
+    SageGpuTexture new_sh = SAGE_GPU_INVALID_HANDLE;
+    SageGpuTexture new_depth = SAGE_GPU_INVALID_HANDLE;
+    uint16_t* data = NULL;
+    SageAllocator alloc;
+    if (!r3d) return SAGE_ERR_ARGUMENT;
+    if (!volume) {
+        sage_r3d_clear_probe_volume(r3d);
+        return SAGE_OK;
+    }
+    hdr = &volume->header; /* Avoid a link dependency on sage_probe. */
+    if (!hdr || hdr->version != SAGE_PRBE1_VERSION ||
+        hdr->probe_count == 0u || hdr->oct_depth == 0u ||
+        hdr->probe_count != hdr->dim_x * hdr->dim_y * hdr->dim_z) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    count = hdr->probe_count;
+    oct = hdr->oct_depth;
+    if (oct > SAGE_PROBE_OCT_MAX) return SAGE_ERR_ARGUMENT;
+    alloc = sage_allocator_default();
+
+    /* Metadata is copied so the CPU volume can be released after upload. */
+    r3d->probe_count = count;
+    r3d->probe_dim[0] = hdr->dim_x;
+    r3d->probe_dim[1] = hdr->dim_y;
+    r3d->probe_dim[2] = hdr->dim_z;
+    r3d->probe_oct = oct;
+    memcpy(r3d->probe_origin, hdr->origin, sizeof(r3d->probe_origin));
+    memcpy(r3d->probe_spacing, hdr->spacing, sizeof(r3d->probe_spacing));
+    memcpy(r3d->probe_bake_sky_zenith, hdr->bake_sky_zenith, sizeof(r3d->probe_bake_sky_zenith));
+    memcpy(r3d->probe_bake_sky_horizon, hdr->bake_sky_horizon, sizeof(r3d->probe_bake_sky_horizon));
+    memcpy(r3d->probe_bake_sun_direction, hdr->bake_sun_direction, sizeof(r3d->probe_bake_sun_direction));
+    memcpy(r3d->probe_bake_sun_color, hdr->bake_sun_color, sizeof(r3d->probe_bake_sun_color));
+
+    if (r3d->is_ink || !r3d->gpu) {
+        r3d->has_probe_volume = 1;
+        return SAGE_OK;
+    }
+
+    /* SH atlas: width = probe count, height = 12 rows (sky/sun/static x L1). */
+    data = (uint16_t*)sage_alloc(&alloc, (size_t)count * 12u * 4u * sizeof(uint16_t));
+    if (!data) return SAGE_ERR_NOMEM;
+    for (uint32_t p = 0; p < count; ++p) {
+        float valid = (volume->records[p].flags & 1u) ? 1.0f : 0.0f;
+        for (uint32_t s = 0; s < SAGE_PROBE_SH_SPECIES; ++s) {
+            for (uint32_t c = 0; c < SAGE_PROBE_SH_COEFFS; ++c) {
+                uint32_t row = s * SAGE_PROBE_SH_COEFFS + c;
+                const float* coeff = volume->sh +
+                    ((size_t)p * SAGE_PROBE_SH_SPECIES + s) * SAGE_PROBE_SH_COEFFS * 3u + c * 3u;
+                uint16_t* dst = data + ((size_t)row * count + (size_t)p) * 4u;
+                dst[0] = sage_f32_to_f16(r3d_probe_f16_sanitize(coeff[0]));
+                dst[1] = sage_f32_to_f16(r3d_probe_f16_sanitize(coeff[1]));
+                dst[2] = sage_f32_to_f16(r3d_probe_f16_sanitize(coeff[2]));
+                dst[3] = sage_f32_to_f16(valid);
+            }
+        }
+    }
+    memset(&td, 0, sizeof(td));
+    td.width = count;
+    td.height = 12u;
+    td.mip_levels = 1u;
+    td.format = SAGE_GPU_FORMAT_RGBA16_FLOAT;
+    td.usage = SAGE_GPU_TEXTURE_SAMPLED | SAGE_GPU_TEXTURE_TRANSFER_DST;
+    if (sage_gpu_texture_create(r3d->gpu, &td, &new_sh) != SAGE_OK ||
+        sage_gpu_texture_upload(r3d->gpu, new_sh, data,
+                                (size_t)count * 12u * 4u * sizeof(uint16_t)) != SAGE_OK) {
+        if (new_sh != SAGE_GPU_INVALID_HANDLE) sage_gpu_texture_destroy(r3d->gpu, new_sh);
+        sage_free(&alloc, data);
+        return SAGE_ERR_RENDER;
+    }
+    sage_free(&alloc, data);
+    data = NULL;
+
+    /* Octahedral depth atlas: width = probe count, height = oct*oct; (mean, mean^2). */
+    data = (uint16_t*)sage_alloc(&alloc, (size_t)count * oct * oct * 4u * sizeof(uint16_t));
+    if (!data) {
+        sage_gpu_texture_destroy(r3d->gpu, new_sh);
+        return SAGE_ERR_NOMEM;
+    }
+    for (uint32_t p = 0; p < count; ++p) {
+        for (uint32_t t = 0; t < oct * oct; ++t) {
+            const float* dv = volume->depth + ((size_t)p * oct * oct + t) * 2u;
+            uint16_t* dst = data + ((size_t)t * count + (size_t)p) * 4u;
+            dst[0] = sage_f32_to_f16(r3d_probe_f16_sanitize(dv[0]));
+            dst[1] = sage_f32_to_f16(r3d_probe_f16_sanitize(dv[1]));
+            dst[2] = 0u;
+            dst[3] = sage_f32_to_f16(1.0f);
+        }
+    }
+    memset(&td, 0, sizeof(td));
+    td.width = count;
+    td.height = oct * oct;
+    td.mip_levels = 1u;
+    td.format = SAGE_GPU_FORMAT_RGBA16_FLOAT;
+    td.usage = SAGE_GPU_TEXTURE_SAMPLED | SAGE_GPU_TEXTURE_TRANSFER_DST;
+    if (sage_gpu_texture_create(r3d->gpu, &td, &new_depth) != SAGE_OK ||
+        sage_gpu_texture_upload(r3d->gpu, new_depth, data,
+                                (size_t)count * oct * oct * 4u * sizeof(uint16_t)) != SAGE_OK) {
+        if (new_depth != SAGE_GPU_INVALID_HANDLE) sage_gpu_texture_destroy(r3d->gpu, new_depth);
+        sage_gpu_texture_destroy(r3d->gpu, new_sh);
+        sage_free(&alloc, data);
+        return SAGE_ERR_RENDER;
+    }
+    sage_free(&alloc, data);
+
+    sage_gpu_device_wait_idle(r3d->gpu);
+    if (r3d->tex_probe_sh != SAGE_GPU_INVALID_HANDLE) sage_gpu_texture_destroy(r3d->gpu, r3d->tex_probe_sh);
+    if (r3d->tex_probe_depth != SAGE_GPU_INVALID_HANDLE) sage_gpu_texture_destroy(r3d->gpu, r3d->tex_probe_depth);
+    r3d->tex_probe_sh = new_sh;
+    r3d->tex_probe_depth = new_depth;
+    r3d->has_probe_volume = 1;
+    return SAGE_OK;
+}
+
+void sage_r3d_clear_reflection_probe(SageRender3D* r3d) {
+    if (!r3d) return;
+    if (r3d->gpu && r3d->tex_refl_rad != SAGE_GPU_INVALID_HANDLE) {
+        sage_gpu_device_wait_idle(r3d->gpu);
+        sage_gpu_texture_destroy(r3d->gpu, r3d->tex_refl_rad);
+    }
+    r3d->tex_refl_rad = SAGE_GPU_INVALID_HANDLE;
+    r3d->has_reflection_probe = 0;
+    r3d->refl_intensity = 1.0f;
+}
+
+SageResult sage_r3d_set_reflection_probe(SageRender3D* r3d,
+                                         const SageReflectionProbe* probe,
+                                         float intensity) {
+    SageGpuTextureDesc td;
+    SageGpuTexture new_rad = SAGE_GPU_INVALID_HANDLE;
+    uint32_t m;
+    if (!r3d) return SAGE_ERR_ARGUMENT;
+    if (!probe) {
+        sage_r3d_clear_reflection_probe(r3d);
+        return SAGE_OK;
+    }
+    if (!probe->rad_data || probe->rad_mip_count == 0u ||
+        probe->rad_width == 0u || probe->rad_height == 0u ||
+        probe->rad_mip_count > SAGE_IBL1_MAX_MIPS) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    memcpy(r3d->refl_box_min, probe->box_min, sizeof(r3d->refl_box_min));
+    memcpy(r3d->refl_box_max, probe->box_max, sizeof(r3d->refl_box_max));
+    memcpy(r3d->refl_capture, probe->capture_position, sizeof(r3d->refl_capture));
+    r3d->refl_intensity = intensity > 0.0f ? intensity : 1.0f;
+    if (r3d->is_ink || !r3d->gpu) {
+        r3d->has_reflection_probe = 1;
+        return SAGE_OK;
+    }
+    memset(&td, 0, sizeof(td));
+    td.width = probe->rad_width;
+    td.height = probe->rad_height;
+    td.mip_levels = probe->rad_mip_count;
+    td.format = SAGE_GPU_FORMAT_RGBA16_FLOAT;
+    td.usage = SAGE_GPU_TEXTURE_SAMPLED | SAGE_GPU_TEXTURE_TRANSFER_DST;
+    if (sage_gpu_texture_create(r3d->gpu, &td, &new_rad) != SAGE_OK) return SAGE_ERR_RENDER;
+    for (m = 0u; m < probe->rad_mip_count; ++m) {
+        const SageIblMipDesc* md = &probe->rad_mips[m];
+        if ((size_t)md->data_offset + (size_t)md->data_size > probe->rad_bytes) {
+            sage_gpu_texture_destroy(r3d->gpu, new_rad);
+            return SAGE_ERR_ARGUMENT;
+        }
+        if (sage_gpu_texture_upload_mip(r3d->gpu, new_rad, m,
+                                        probe->rad_data + md->data_offset,
+                                        md->data_size) != SAGE_OK) {
+            sage_gpu_texture_destroy(r3d->gpu, new_rad);
+            return SAGE_ERR_RENDER;
+        }
+    }
+    sage_gpu_device_wait_idle(r3d->gpu);
+    if (r3d->tex_refl_rad != SAGE_GPU_INVALID_HANDLE) sage_gpu_texture_destroy(r3d->gpu, r3d->tex_refl_rad);
+    r3d->tex_refl_rad = new_rad;
+    r3d->has_reflection_probe = 1;
     return SAGE_OK;
 }
 
@@ -4077,6 +4384,80 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
     fubo.ibl_params[1] = r3d->has_bsdf_lut ? 1.0f : 0.0f;
     fubo.ibl_params[2] = 1.0f / (float)(r3d->render_w > 0 ? r3d->render_w : 960);
     fubo.ibl_params[3] = 1.0f / (float)(r3d->render_h > 0 ? r3d->render_h : 540);
+    /* M24 indirect lighting: relight the baked probe volume against this
+     * frame's sky/sun and select the local reflection probe by camera box. */
+    {
+        int probe_on = r3d->has_probe_volume && r3d->probe_count > 0u &&
+                       r3d->probe_oct > 0u && r3d->q_active.probe_gi != 0u;
+        int refl_on = r3d->has_reflection_probe && r3d->q_active.probe_gi != 0u;
+        r3d->stats.probe_count = r3d->has_probe_volume ? r3d->probe_count : 0u;
+        r3d->stats.probe_gi_active = probe_on ? 1 : 0;
+        if (probe_on) {
+            float R[3][3];
+            float sun_to[3] = { -r3d->sun.direction[0], -r3d->sun.direction[1], -r3d->sun.direction[2] };
+            fubo.probe_grid[0] = (float)r3d->probe_dim[0];
+            fubo.probe_grid[1] = (float)r3d->probe_dim[1];
+            fubo.probe_grid[2] = (float)r3d->probe_dim[2];
+            fubo.probe_grid[3] = (float)r3d->probe_oct;
+            fubo.probe_origin[0] = r3d->probe_origin[0];
+            fubo.probe_origin[1] = r3d->probe_origin[1];
+            fubo.probe_origin[2] = r3d->probe_origin[2];
+            fubo.probe_origin[3] = 1.0f;
+            fubo.probe_spacing[0] = r3d->probe_spacing[0];
+            fubo.probe_spacing[1] = r3d->probe_spacing[1];
+            fubo.probe_spacing[2] = r3d->probe_spacing[2];
+            fubo.probe_spacing[3] = 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                float sky_cur = 0.5f * (r3d->sky_zenith[k] + r3d->sky_horizon[k]);
+                float sky_ref = 0.5f * (r3d->probe_bake_sky_zenith[k] + r3d->probe_bake_sky_horizon[k]);
+                float sun_cur = r3d->sun.color[k] * (r3d->sun.intensity > 0.0f ? r3d->sun.intensity : 1.0f);
+                float sun_ref = r3d->probe_bake_sun_color[k];
+                float ss = sky_ref > 1e-6f ? sky_cur / sky_ref : 1.0f;
+                float us = sun_ref > 1e-6f ? sun_cur / sun_ref : 1.0f;
+                fubo.probe_sky_scale[k] = ss < 0.0f ? 0.0f : (ss > 16.0f ? 16.0f : ss);
+                fubo.probe_sun_scale[k] = us < 0.0f ? 0.0f : (us > 64.0f ? 64.0f : us);
+            }
+            if (!(sun_to[0] * sun_to[0] + sun_to[1] * sun_to[1] + sun_to[2] * sun_to[2] > 1e-12f)) {
+                sun_to[0] = 0.0f; sun_to[1] = 1.0f; sun_to[2] = 0.0f;
+            }
+            r3d_probe_shortest_arc(r3d->probe_bake_sun_direction, sun_to, R);
+            fubo.probe_sun_rot0[0] = R[0][0]; fubo.probe_sun_rot0[1] = R[1][0]; fubo.probe_sun_rot0[2] = R[2][0];
+            fubo.probe_sun_rot1[0] = R[0][1]; fubo.probe_sun_rot1[1] = R[1][1]; fubo.probe_sun_rot1[2] = R[2][1];
+            fubo.probe_sun_rot2[0] = R[0][2]; fubo.probe_sun_rot2[1] = R[1][2]; fubo.probe_sun_rot2[2] = R[2][2];
+        }
+        if (refl_on) {
+            float d2 = 0.0f;
+            for (int k = 0; k < 3; ++k) {
+                float v = r3d->camera.position[k];
+                if (v < r3d->refl_box_min[k]) {
+                    float d = r3d->refl_box_min[k] - v;
+                    d2 += d * d;
+                } else if (v > r3d->refl_box_max[k]) {
+                    float d = v - r3d->refl_box_max[k];
+                    d2 += d * d;
+                }
+            }
+            {
+                float w = 1.0f - sqrtf(d2) / 2.0f;
+                if (w < 0.0f) w = 0.0f;
+                if (w > 1.0f) w = 1.0f;
+                fubo.probe_refl_min[0] = r3d->refl_box_min[0];
+                fubo.probe_refl_min[1] = r3d->refl_box_min[1];
+                fubo.probe_refl_min[2] = r3d->refl_box_min[2];
+                fubo.probe_refl_min[3] = 1.0f;
+                fubo.probe_refl_max[0] = r3d->refl_box_max[0];
+                fubo.probe_refl_max[1] = r3d->refl_box_max[1];
+                fubo.probe_refl_max[2] = r3d->refl_box_max[2];
+                fubo.probe_refl_max[3] = r3d->refl_intensity;
+                fubo.probe_refl_capture[0] = r3d->refl_capture[0];
+                fubo.probe_refl_capture[1] = r3d->refl_capture[1];
+                fubo.probe_refl_capture[2] = r3d->refl_capture[2];
+                fubo.probe_refl_capture[3] = w;
+            }
+        }
+        r3d->stats.reflection_probe_active =
+            (refl_on && fubo.probe_refl_capture[3] > 0.001f) ? 1 : 0;
+    }
     {
         const SageR3dQualityProfile* q = &r3d->q_active;
         int32_t far_draw = (int32_t)q->shadow_far_size < r3d->shadow_far_alloc ? (int32_t)q->shadow_far_size : r3d->shadow_far_alloc;
@@ -4312,6 +4693,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
                 sage_gpu_cmd_bind_texture(r3d->gpu, 9u, irr_tex, r3d->samp_linear) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 10u, lut_tex, r3d->samp_linear) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 11u, sss_lut_tex, r3d->samp_linear) != SAGE_OK ||
+                r3d_bind_probe_textures(r3d) != SAGE_OK ||
                 draw_batched_meshes(r3d, 0, 0, use_ssss ? 0 : -1) != SAGE_OK) {
                 (void)sage_gpu_cmd_end_render_pass(r3d->gpu);
                 if (manage_frame) (void)sage_gpu_frame_end(r3d->gpu);
@@ -4330,6 +4712,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
                 sage_gpu_cmd_bind_texture(r3d->gpu, 9u, irr_tex, r3d->samp_linear) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 10u, lut_tex, r3d->samp_linear) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 11u, sss_lut_tex, r3d->samp_linear) != SAGE_OK ||
+                r3d_bind_probe_textures(r3d) != SAGE_OK ||
                 draw_batched_meshes(r3d, 0, 0, 1) != SAGE_OK) {
                 (void)sage_gpu_cmd_end_render_pass(r3d->gpu);
                 if (manage_frame) (void)sage_gpu_frame_end(r3d->gpu);
@@ -4348,6 +4731,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
                 sage_gpu_cmd_bind_texture(r3d->gpu, 9u, irr_tex, r3d->samp_linear) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 10u, lut_tex, r3d->samp_linear) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 11u, sss_lut_tex, r3d->samp_linear) != SAGE_OK ||
+                r3d_bind_probe_textures(r3d) != SAGE_OK ||
                 draw_batched_meshes(r3d, 0, 1, -1) != SAGE_OK) {
                 (void)sage_gpu_cmd_end_render_pass(r3d->gpu);
                 if (manage_frame) (void)sage_gpu_frame_end(r3d->gpu);
@@ -4390,7 +4774,8 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
                     sage_gpu_cmd_bind_texture(r3d->gpu, 8u, r3d->tex_shadow_near, r3d->samp_shadow) != SAGE_OK ||
                     sage_gpu_cmd_bind_texture(r3d->gpu, 9u, irr_tex, r3d->samp_linear) != SAGE_OK ||
                     sage_gpu_cmd_bind_texture(r3d->gpu, 10u, lut_tex, r3d->samp_linear) != SAGE_OK ||
-                    sage_gpu_cmd_bind_texture(r3d->gpu, 11u, sss_lut_tex, r3d->samp_linear) != SAGE_OK) {
+                    sage_gpu_cmd_bind_texture(r3d->gpu, 11u, sss_lut_tex, r3d->samp_linear) != SAGE_OK ||
+                    r3d_bind_probe_textures(r3d) != SAGE_OK) {
                     (void)sage_gpu_cmd_end_render_pass(r3d->gpu);
                     if (manage_frame) (void)sage_gpu_frame_end(r3d->gpu);
                     return SAGE_ERR_RENDER;
@@ -4473,6 +4858,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
                 sage_gpu_cmd_bind_texture(r3d->gpu, 9u, irr_tex, r3d->samp_linear) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 10u, lut_tex, r3d->samp_linear) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 11u, sss_lut_tex, r3d->samp_linear) != SAGE_OK ||
+                r3d_bind_probe_textures(r3d) != SAGE_OK ||
                 draw_batched_meshes(r3d, 0, 0, 1) != SAGE_OK) {
                 (void)sage_gpu_cmd_end_render_pass(r3d->gpu);
                 if (manage_frame) (void)sage_gpu_frame_end(r3d->gpu);
@@ -4487,7 +4873,8 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
                     sage_gpu_cmd_bind_texture(r3d->gpu, 8u, r3d->tex_shadow_near, r3d->samp_shadow) != SAGE_OK ||
                     sage_gpu_cmd_bind_texture(r3d->gpu, 9u, irr_tex, r3d->samp_linear) != SAGE_OK ||
                     sage_gpu_cmd_bind_texture(r3d->gpu, 10u, lut_tex, r3d->samp_linear) != SAGE_OK ||
-                    sage_gpu_cmd_bind_texture(r3d->gpu, 11u, sss_lut_tex, r3d->samp_linear) != SAGE_OK) {
+                    sage_gpu_cmd_bind_texture(r3d->gpu, 11u, sss_lut_tex, r3d->samp_linear) != SAGE_OK ||
+                    r3d_bind_probe_textures(r3d) != SAGE_OK) {
                     (void)sage_gpu_cmd_end_render_pass(r3d->gpu);
                     if (manage_frame) (void)sage_gpu_frame_end(r3d->gpu);
                     return SAGE_ERR_RENDER;
@@ -4565,6 +4952,7 @@ static SageResult sage_r3d_render_internal(SageRender3D* r3d, int manage_frame) 
                 sage_gpu_cmd_bind_texture(r3d->gpu, 9u, irr_tex, r3d->samp_linear) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 10u, lut_tex, r3d->samp_linear) != SAGE_OK ||
                 sage_gpu_cmd_bind_texture(r3d->gpu, 11u, r3d->tex_trans_bg, r3d->samp_linear) != SAGE_OK ||
+                r3d_bind_probe_textures(r3d) != SAGE_OK ||
                 draw_batched_meshes(r3d, 0, 3, -1) != SAGE_OK ||
                 sage_gpu_cmd_end_render_pass(r3d->gpu) != SAGE_OK) {
                 if (manage_frame) (void)sage_gpu_frame_end(r3d->gpu);

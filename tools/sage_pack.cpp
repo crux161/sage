@@ -209,6 +209,10 @@ int main(int argc, char** argv) {
             const char* vp = argv[++i];
             const char* src = argv[++i];
             ok = (sage_pack_add_ibl(ctx, vp, src) == SAGE_OK);
+        } else if (std::strcmp(argv[i], "--probe") == 0 && i + 2 < argc) {
+            const char* vp = argv[++i];
+            const char* src = argv[++i];
+            ok = (sage_pack_add_probe(ctx, vp, src) == SAGE_OK);
         } else {
             std::fprintf(stderr, "sage_pack: unknown or incomplete arg '%s'\n", argv[i]);
             ok = false;
@@ -220,7 +224,7 @@ int main(int argc, char** argv) {
         if (output_path.empty()) {
             std::fprintf(stderr,
                 "Usage: sage_pack --output <out.sagepack> [--cache-dir <dir>] [--glslc <path>] [--jobs <N>] "
-                "[--shader|--s2l|--texture|--mesh|--collider-mesh|--collider-hull|--collider-dynamic|--audio-bank|--schema|--material|--bsdf-lut|--ibl|--volume|--blob|--pong-scene|--subpack|--patch-base|--delta-patch|--budget] [--strip-meta]\n");
+                "[--shader|--s2l|--texture|--mesh|--collider-mesh|--collider-hull|--collider-dynamic|--audio-bank|--schema|--material|--bsdf-lut|--ibl|--probe|--volume|--blob|--pong-scene|--subpack|--patch-base|--delta-patch|--budget] [--strip-meta]\n");
         }
         return 1;
     }

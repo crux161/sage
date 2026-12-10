@@ -47,6 +47,7 @@
 #include "sage/sage_platform_sdl3.h"
 #include "sage/sage_render3d.h"
 #include "sage/sage_sky.h"
+#include "sage/sage_probe.h"
 #include "sage/sage_ui.h"
 #include "sage/sage_vfx.h"
 
@@ -74,6 +75,11 @@ struct BistroState {
     const char* scene_file;
     const char* phys_pack_file;
     const char* phys_asset_path;
+    const char* probe_pack_file;
+    const char* probe_asset_path;
+    int32_t probe_gi_off;
+    float initial_hour;
+    SageProbeVolume* probe_volume;
     int bench_mode;
     int32_t shadows_enabled;
     int32_t prepass_enabled;
@@ -1171,8 +1177,26 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
         return SAGE_ERR_NOT_FOUND;
     }
 
+    /* M24: optional SAGEPRB1 probe brick for the Bistro interior. */
+    if (st->probe_pack_file && !st->probe_gi_off) {
+        if (sage_asset_mount_pack(st->assets, vfs, st->probe_pack_file) == SAGE_OK) {
+            SageAssetHandle h_probe = 0;
+            SageProbeAssetView view;
+            if (sage_asset_load(st->assets, st->probe_asset_path, SAGE_ASSET_PROBE, &h_probe) == SAGE_OK &&
+                sage_asset_get_probe(st->assets, h_probe, &view) == SAGE_OK &&
+                sage_probe_volume_from_asset(&view, NULL, &st->probe_volume) == SAGE_OK) {
+                std::printf("Probe GI: %s (%u probes, %u valid)\n", st->probe_pack_file,
+                            st->probe_volume->header.probe_count, st->probe_volume->header.valid_count);
+            } else {
+                std::printf("Probe GI: %s has no %s asset\n", st->probe_pack_file, st->probe_asset_path);
+            }
+        } else {
+            std::printf("Probe GI: pack %s not found (ignored)\n", st->probe_pack_file);
+        }
+    }
+
     SageSkyConfig scfg = sage_sky_config_default();
-    scfg.initial_hour = 14.50f;
+    scfg.initial_hour = st->initial_hour > 0.0f ? st->initial_hour : 14.50f;
     scfg.initial_preset = SAGE_WEATHER_PARTLY_CLOUDY;
     scfg.time_scale_hours_per_sec = 0.0f;
     st->sky = sage_sky_create(&scfg, NULL);
@@ -1241,6 +1265,17 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
         if (!st->r3d) return SAGE_ERR_RENDER;
         st->export_w = rcfg.width;
         st->export_h = rcfg.height;
+        if (st->probe_volume) {
+            if (st->quality_preset < 0) {
+                SageR3dQualityProfile pq;
+                sage_r3d_get_quality_profile(st->r3d, &pq);
+                pq.probe_gi = (uint32_t)SAGE_R3D_PROBE_GI_STATIC;
+                (void)sage_r3d_set_quality_profile(st->r3d, &pq);
+            }
+            if (sage_r3d_set_probe_volume(st->r3d, st->probe_volume) != SAGE_OK) {
+                std::printf("Probe GI: renderer upload failed\n");
+            }
+        }
         sage_r3d_set_sky(st->r3d, st->sky);
         sage_r3d_set_overlay_callback(st->r3d, bistro_ui_overlay, st);
         sage_app_set_gpu_render(app, bistro_gpu_render, st);
@@ -1405,6 +1440,7 @@ extern "C" void bistro_shutdown(SageApp* app, void* ud) {
     sage_free(NULL, st->meshes);
     sage_free(NULL, st->textures);
     sage_r3d_destroy(st->r3d);
+    sage_probe_volume_destroy(st->probe_volume);
     sage_sky_destroy(st->sky);
     sage_gpu_device_destroy(st->ink_gpu);
     sage_free(NULL, st->ink_readback);
@@ -1424,6 +1460,11 @@ int main(int argc, char** argv) {
     const char* scene_file = "bistro_exterior.sagebistro";
     const char* phys_pack_file = "bistro_exterior_phys.sagepack";
     const char* phys_asset_path = "colliders/bistro_exterior";
+    const char* probe_pack_file = nullptr;
+    const char* probe_asset_path = "probes/bistro_interior";
+    int probe_gi_off = 0;
+    int interior_scene = 0;
+    float initial_hour = 0.0f;
     int32_t shadows_enabled = 1;
     int32_t prepass_enabled = -1; /* -1 = auto (TBDR HSR single-pass on Apple/Mali, pre-pass on IMR) */
     int32_t lights_enabled = 1;
@@ -1465,6 +1506,7 @@ int main(int argc, char** argv) {
             scene_file = "bistro_interior.sagebistro";
             phys_pack_file = "bistro_interior_phys.sagepack";
             phys_asset_path = "colliders/bistro_interior";
+            interior_scene = 1;
         } else if (std::strncmp(argv[i], "--scene=", 8) == 0) {
             scene_file = argv[i] + 8;
         } else if (std::strncmp(argv[i], "--phys-pack=", 12) == 0) {
@@ -1506,6 +1548,14 @@ int main(int argc, char** argv) {
             render_scale = (float)std::atof(argv[i] + 15);
         } else if (std::strncmp(argv[i], "--gpu-budget-mib=", 17) == 0) {
             app_cfg.gpu_memory_budget_bytes = (uint64_t)std::atoll(argv[i] + 17) * 1024ull * 1024ull;
+        } else if (std::strncmp(argv[i], "--probe-pack=", 13) == 0) {
+            probe_pack_file = argv[i] + 13;
+        } else if (std::strncmp(argv[i], "--probe-asset=", 14) == 0) {
+            probe_asset_path = argv[i] + 14;
+        } else if (std::strcmp(argv[i], "--no-probe-gi") == 0) {
+            probe_gi_off = 1;
+        } else if (std::strncmp(argv[i], "--hour=", 7) == 0) {
+            initial_hour = (float)std::atof(argv[i] + 7);
         } else if (std::strncmp(argv[i], "--fstop=", 8) == 0) {
             cine_fstop = (float)std::atof(argv[i] + 8);
         } else if (std::strncmp(argv[i], "--focal-mm=", 11) == 0) {
@@ -1591,11 +1641,18 @@ int main(int argc, char** argv) {
     std::printf("Build: %s\n", sage_build_id_string());
     std::printf("Controls: WASD move, Space jump, F walk/fly, Arrows look, 1-4 presets, C tour, N time, R rain/storm, H shadows, T tonemap, F1 HUD, Esc quit\n");
 
+    if (interior_scene && !probe_pack_file && !probe_gi_off) {
+        probe_pack_file = "bistro_interior_probes.sagepack";
+    }
     BistroState state = {};
     state.pack_dir = pack_dir;
     state.scene_file = scene_file;
     state.phys_pack_file = phys_pack_file;
     state.phys_asset_path = phys_asset_path;
+    state.probe_pack_file = probe_pack_file;
+    state.probe_asset_path = probe_asset_path;
+    state.probe_gi_off = probe_gi_off;
+    state.initial_hour = initial_hour;
     state.bench_mode = (app_cfg.bench_seconds > 0.0) ? 1 : 0;
     state.shadows_enabled = shadows_enabled;
     state.prepass_enabled = prepass_enabled;

@@ -12,10 +12,12 @@
 #include "sage/sage_ecs.h"
 #include "sage/sage_material.h"
 #include "sage/sage_phys.h"
+#include "sage/sage_probe.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -84,7 +86,8 @@ enum class EntryKind {
     S2lShader,
     Ibl,
     MeshRaw,      /* S7: raw SageMeshVertex buffers from libsage_author */
-    TextureRaw    /* S7: raw RGBA8 pixels from libsage_author */
+    TextureRaw,   /* S7: raw RGBA8 pixels from libsage_author */
+    Probe         /* M24: SAGEPRB1 irradiance probe volume baked from a scene spec */
 };
 
 struct RegisteredEntry {
@@ -269,6 +272,51 @@ static void collect_gltf_deps(const std::string& gltf_path, std::vector<std::str
     cgltf_free(data);
 }
 
+static bool probe_spec_scene_paths(const std::string& spec_path,
+                                   std::vector<std::string>& out_paths) {
+    std::vector<uint8_t> raw;
+    if (!read_file_bytes(spec_path, raw)) return false;
+    std::string text((const char*)raw.data(), raw.size());
+    fs::path base = fs::path(spec_path).parent_path();
+    size_t start = 0u;
+    while (start <= text.size()) {
+        size_t end = text.find('\n', start);
+        std::string line = (end == std::string::npos) ? text.substr(start)
+                                                      : text.substr(start, end - start);
+        if (end == std::string::npos) start = text.size() + 1u;
+        else start = end + 1u;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = line.substr(0u, eq);
+        std::string val = line.substr(eq + 1u);
+        auto trim = [](std::string& v) {
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t' || v.front() == '\r')) v.erase(v.begin());
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '\r')) v.pop_back();
+        };
+        trim(key);
+        trim(val);
+        for (auto& c : key) c = (char)std::tolower((unsigned char)c);
+        if ((key == "scene" || key == "mesh" || key == "source") && !val.empty()) {
+            fs::path p = val;
+            if (p.is_relative()) p = base / p;
+            out_paths.push_back(p.string());
+        }
+    }
+    return true;
+}
+
+static void collect_probe_deps(const std::string& spec_path, std::vector<std::string>& out_deps) {
+    out_deps.push_back(spec_path);
+    std::vector<std::string> scenes;
+    if (!probe_spec_scene_paths(spec_path, scenes)) return;
+    for (const auto& scene : scenes) {
+        std::string ext = fs::path(scene).extension().string();
+        for (auto& c : ext) c = (char)std::tolower((unsigned char)c);
+        if (ext == ".gltf" || ext == ".glb") collect_gltf_deps(scene, out_deps);
+        else out_deps.push_back(scene);
+    }
+}
+
 static uint64_t compute_entry_fingerprint(const RegisteredEntry& e, const std::string& glslc_path) {
     std::vector<std::string> deps;
     std::set<std::string> visited;
@@ -284,6 +332,9 @@ static uint64_t compute_entry_fingerprint(const RegisteredEntry& e, const std::s
             break;
         case EntryKind::Ibl:
             if (e.src_a.rfind("procedural:", 0) != 0) deps.push_back(e.src_a);
+            break;
+        case EntryKind::Probe:
+            collect_probe_deps(e.src_a, deps);
             break;
         case EntryKind::Mesh:
         case EntryKind::ColliderMesh:
@@ -720,6 +771,200 @@ struct RawSubmesh {
     uint32_t material_id = 0u;
 };
 
+static bool str_ends_with_ci(const std::string& s, const char* suffix) {
+    size_t n = std::strlen(suffix);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        char a = s[s.size() - n + i];
+        char b = suffix[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+/* Minimal Wavefront OBJ loader (positions, UVs, normals, n-gon fan
+ * triangulation). Meshes without normals get area-weighted smooth normals.
+ * Used for the real Blender Suzanne / Spot assets and any authored .obj. */
+struct ObjCornerKey {
+    int32_t v = -1;
+    int32_t vt = -1;
+    int32_t vn = -1;
+    bool operator==(const ObjCornerKey& o) const {
+        return v == o.v && vt == o.vt && vn == o.vn;
+    }
+};
+struct ObjCornerKeyHash {
+    size_t operator()(const ObjCornerKey& k) const {
+        size_t h = (size_t)(uint32_t)k.v * 73856093u;
+        h ^= (size_t)(uint32_t)k.vt * 19349663u;
+        h ^= (size_t)(uint32_t)k.vn * 83492791u;
+        return h;
+    }
+};
+
+static void obj_fix_index(int& i, int count) {
+    if (i < 0) i = count + i + 1;
+    if (i > 0) i -= 1;
+    else i = -1;
+}
+
+static bool load_obj_mesh(const std::string& path,
+                          std::vector<SageMeshVertex>& out_verts,
+                          std::vector<uint32_t>& out_indices,
+                          std::vector<std::string>& out_deps) {
+    std::vector<uint8_t> raw;
+    if (!read_file_bytes(path, raw)) return false;
+    std::string text((const char*)raw.data(), raw.size());
+    std::vector<float> positions, normals, uvs;
+    struct Corner { int32_t v, vt, vn; };
+    std::vector<Corner> corners;
+    std::vector<Corner> polygon;
+    std::vector<uint8_t> have_normal;
+
+    size_t start = 0u;
+    while (start <= text.size()) {
+        size_t end = text.find('\n', start);
+        std::string line = (end == std::string::npos)
+                               ? text.substr(start) : text.substr(start, end - start);
+        if (end == std::string::npos) start = text.size() + 1u;
+        else start = end + 1u;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        size_t lead = 0u;
+        while (lead < line.size() && (line[lead] == ' ' || line[lead] == '\t')) ++lead;
+        if (lead >= line.size() || line[lead] == '#') continue;
+        const char* p = line.c_str() + lead;
+        if (p[0] == 'v' && (p[1] == ' ' || p[1] == '\t')) {
+            float x = 0, y = 0, z = 0;
+            if (std::sscanf(p + 1, "%f %f %f", &x, &y, &z) == 3) {
+                positions.push_back(x); positions.push_back(y); positions.push_back(z);
+            }
+        } else if (p[0] == 'v' && p[1] == 'n' && (p[2] == ' ' || p[2] == '\t')) {
+            float x = 0, y = 0, z = 0;
+            if (std::sscanf(p + 2, "%f %f %f", &x, &y, &z) == 3) {
+                normals.push_back(x); normals.push_back(y); normals.push_back(z);
+            }
+        } else if (p[0] == 'v' && p[1] == 't' && (p[2] == ' ' || p[2] == '\t')) {
+            float u = 0, v = 0;
+            if (std::sscanf(p + 2, "%f %f", &u, &v) >= 1) {
+                uvs.push_back(u); uvs.push_back(v);
+            }
+        } else if (p[0] == 'm' && std::strncmp(p, "mtllib", 6) == 0 && (p[6] == ' ' || p[6] == '\t')) {
+            char dep[512] = {};
+            if (std::sscanf(p + 6, "%511s", dep) == 1) {
+                out_deps.push_back((fs::path(path).parent_path() / dep).string());
+            }
+        } else if (p[0] == 'f' && (p[1] == ' ' || p[1] == '\t')) {
+            int pos_count = (int)(positions.size() / 3u);
+            int uv_count = (int)(uvs.size() / 2u);
+            int nrm_count = (int)(normals.size() / 3u);
+            polygon.clear();
+            const char* q = p + 1;
+            while (*q) {
+                while (*q == ' ' || *q == '\t') ++q;
+                if (!*q) break;
+                const char* tok_start = q;
+                while (*q && *q != ' ' && *q != '\t') ++q;
+                std::string tok(tok_start, (size_t)(q - tok_start));
+                Corner c = { -1, -1, -1 };
+                int a = 0, b = 0, cc = 0;
+                if (std::sscanf(tok.c_str(), "%d/%d/%d", &a, &b, &cc) == 3) {
+                    c = { a, b, cc };
+                } else if (std::sscanf(tok.c_str(), "%d//%d", &a, &cc) == 2) {
+                    c = { a, -1, cc };
+                } else if (std::sscanf(tok.c_str(), "%d/%d", &a, &b) == 2) {
+                    c = { a, b, -1 };
+                } else if (std::sscanf(tok.c_str(), "%d", &a) == 1) {
+                    c = { a, -1, -1 };
+                }
+                obj_fix_index(c.v, pos_count);
+                obj_fix_index(c.vt, uv_count);
+                obj_fix_index(c.vn, nrm_count);
+                if (c.v >= 0 && c.v < pos_count) polygon.push_back(c);
+            }
+            for (size_t i = 2u; i < polygon.size(); ++i) {
+                corners.push_back(polygon[0]);
+                corners.push_back(polygon[i - 1u]);
+                corners.push_back(polygon[i]);
+            }
+        }
+    }
+    if (positions.empty() || corners.size() < 3u) return false;
+
+    /* Compute smooth normals for corners without one. */
+    have_normal.assign(corners.size(), 0u);
+    bool need_normals = false;
+    for (size_t i = 0; i < corners.size(); ++i) {
+        if (corners[i].vn < 0) { need_normals = true; break; }
+    }
+    std::vector<float> computed;
+    if (need_normals) {
+        computed.assign(positions.size(), 0.0f);
+        for (size_t i = 0; i + 2u < corners.size(); i += 3u) {
+            int ia = corners[i].v, ib = corners[i + 1u].v, ic = corners[i + 2u].v;
+            float ax = positions[(size_t)ia * 3u], ay = positions[(size_t)ia * 3u + 1u], az = positions[(size_t)ia * 3u + 2u];
+            float bx = positions[(size_t)ib * 3u], by = positions[(size_t)ib * 3u + 1u], bz = positions[(size_t)ib * 3u + 2u];
+            float cx = positions[(size_t)ic * 3u], cy = positions[(size_t)ic * 3u + 1u], cz = positions[(size_t)ic * 3u + 2u];
+            float e1x = bx - ax, e1y = by - ay, e1z = bz - az;
+            float e2x = cx - ax, e2y = cy - ay, e2z = cz - az;
+            float nx = e1y * e2z - e1z * e2y;
+            float ny = e1z * e2x - e1x * e2z;
+            float nz = e1x * e2y - e1y * e2x;
+            computed[(size_t)ia * 3u] += nx; computed[(size_t)ia * 3u + 1u] += ny; computed[(size_t)ia * 3u + 2u] += nz;
+            computed[(size_t)ib * 3u] += nx; computed[(size_t)ib * 3u + 1u] += ny; computed[(size_t)ib * 3u + 2u] += nz;
+            computed[(size_t)ic * 3u] += nx; computed[(size_t)ic * 3u + 1u] += ny; computed[(size_t)ic * 3u + 2u] += nz;
+        }
+        for (size_t i = 0; i < computed.size(); i += 3u) {
+            float len = std::sqrt(computed[i] * computed[i] + computed[i + 1u] * computed[i + 1u] +
+                                  computed[i + 2u] * computed[i + 2u]);
+            if (len > 1e-12f) {
+                computed[i] /= len; computed[i + 1u] /= len; computed[i + 2u] /= len;
+            } else {
+                computed[i + 2u] = 1.0f;
+            }
+        }
+    }
+
+    std::unordered_map<ObjCornerKey, uint32_t, ObjCornerKeyHash> remap;
+    out_verts.clear();
+    out_indices.clear();
+    out_indices.reserve(corners.size());
+    for (size_t i = 0; i < corners.size(); ++i) {
+        Corner c = corners[i];
+        ObjCornerKey key = { c.v, c.vt, c.vn };
+        auto it = remap.find(key);
+        if (it == remap.end()) {
+            SageMeshVertex v = {};
+            v.position[0] = positions[(size_t)c.v * 3u];
+            v.position[1] = positions[(size_t)c.v * 3u + 1u];
+            v.position[2] = positions[(size_t)c.v * 3u + 2u];
+            if (c.vn >= 0) {
+                v.normal[0] = normals[(size_t)c.vn * 3u];
+                v.normal[1] = normals[(size_t)c.vn * 3u + 1u];
+                v.normal[2] = normals[(size_t)c.vn * 3u + 2u];
+            } else if (!computed.empty()) {
+                v.normal[0] = computed[(size_t)c.v * 3u];
+                v.normal[1] = computed[(size_t)c.v * 3u + 1u];
+                v.normal[2] = computed[(size_t)c.v * 3u + 2u];
+            } else {
+                v.normal[2] = 1.0f;
+            }
+            if (c.vt >= 0) {
+                v.uv[0] = uvs[(size_t)c.vt * 2u];
+                v.uv[1] = uvs[(size_t)c.vt * 2u + 1u];
+            }
+            uint32_t idx = (uint32_t)out_verts.size();
+            out_verts.push_back(v);
+            remap.emplace(key, idx);
+            out_indices.push_back(idx);
+        } else {
+            out_indices.push_back(it->second);
+        }
+    }
+    return out_indices.size() >= 3u;
+}
+
 /* S7: shared meshopt cooking pipeline (remap/optimize/LOD/meshlets/encode) used
  * by both the glTF path and the raw-data path from libsage_author. LOD
  * generation and compression live here, never in the authoring library. */
@@ -733,6 +978,33 @@ static bool pack_mesh_v2(const std::string& gltf_path,
                          std::vector<uint8_t>& out_virt,
                          std::vector<uint8_t>& out_phys,
                          const PackDiagSink& diag) {
+    if (str_ends_with_ci(gltf_path, ".obj")) {
+        std::vector<SageMeshVertex> verts;
+        std::vector<uint32_t> indices;
+        std::vector<std::string> deps;
+        if (!load_obj_mesh(gltf_path, verts, indices, deps)) {
+            diag.emit(SAGE_PACK_LOG_ERROR, gltf_path.c_str(), 0u, "OBJ parse failed");
+            return false;
+        }
+        SageMesh2Header hdr = {};
+        std::memcpy(hdr.magic, SAGE_MSH2_MAGIC, 8u);
+        hdr.vertex_stride = sizeof(SageMeshVertex);
+        hdr.base_color_rgba[0] = hdr.base_color_rgba[1] = hdr.base_color_rgba[2] = hdr.base_color_rgba[3] = 1.0f;
+        hdr.roughness = 0.5f;
+        for (int k = 0; k < 3; ++k) {
+            hdr.aabb_min[k] = 1e30f;
+            hdr.aabb_max[k] = -1e30f;
+        }
+        for (const auto& v : verts) {
+            for (int k = 0; k < 3; ++k) {
+                if (v.position[k] < hdr.aabb_min[k]) hdr.aabb_min[k] = v.position[k];
+                if (v.position[k] > hdr.aabb_max[k]) hdr.aabb_max[k] = v.position[k];
+            }
+        }
+        std::vector<RawSubmesh> submeshes;
+        submeshes.push_back({ 0u, (uint32_t)indices.size(), 0u });
+        return pack_mesh_cook_raw(verts, indices, submeshes, hdr, 1u, out_virt, out_phys);
+    }
     cgltf_options opts = {};
     cgltf_data* data = nullptr;
     if (cgltf_parse_file(&opts, gltf_path.c_str(), &data) != cgltf_result_success || !data) {
@@ -1119,6 +1391,19 @@ static bool load_collider_input(const std::string& input_path,
         if (std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, SAGE_BISTRO_MAGIC, 8) == 0)
             is_bistro = true;
         std::fclose(f);
+    }
+    if (str_ends_with_ci(input_path, ".obj")) {
+        std::vector<SageMeshVertex> verts;
+        std::vector<std::string> deps;
+        if (!load_obj_mesh(input_path, verts, out_indices, deps)) return false;
+        out_xyz.clear();
+        out_xyz.reserve(verts.size() * 3u);
+        for (const auto& v : verts) {
+            out_xyz.push_back(v.position[0]);
+            out_xyz.push_back(v.position[1]);
+            out_xyz.push_back(v.position[2]);
+        }
+        return out_indices.size() >= 3u;
     }
     return is_bistro ? load_sagebistro_collider_geom(input_path, out_xyz, out_indices)
                      : load_gltf_collider_geom(input_path, out_xyz, out_indices);
@@ -2407,9 +2692,13 @@ static bool pack_s2l_shader(const std::string& glslc_bin,
     }
 
     bool ok = pack_shader(glslc_bin, stage_str, p450, p330, p310, out_virt, diag);
-    std::remove(p450.c_str());
-    std::remove(p330.c_str());
-    std::remove(p310.c_str());
+    if (std::getenv("SAGE_S2L_KEEP")) {
+        std::fprintf(stderr, "[S2L KEEP] %s %s %s\n", p450.c_str(), p330.c_str(), p310.c_str());
+    } else {
+        std::remove(p450.c_str());
+        std::remove(p330.c_str());
+        std::remove(p310.c_str());
+    }
     if (ok) {
         diag.emit(SAGE_PACK_LOG_INFO, s2l_path.c_str(), 0u,
                   "[S2L %s%s%s] compiled -> SPIR-V + GLSL330 + ESSL310 (%zu B)",
@@ -2508,6 +2797,436 @@ static bool pack_ibl(const std::string& source_spec,
     diag.emit(SAGE_PACK_LOG_INFO, source_spec.c_str(), 0u,
               "[SAGEIBL1] convolved irr=%ux%u (%zu B virt) + rad=%ux%ux%u (%zu B phys)",
               irr_w, irr_h, out_virt.size(), rad_w, rad_h, rad_mips, out_phys.size());
+    return true;
+}
+
+/* =========================================================================
+ * M24: SAGEPRB1 irradiance probe volume baker (`--probe <vpath> <spec.ini>`)
+ *
+ * The spec is a small INI-like scene description:
+ *   scene = path/to/scene.gltf|.obj|.sagebistro   (repeatable; mesh= also works)
+ *   bounds_min = x,y,z      bounds_max = x,y,z
+ *   grid = nx,ny,nz         oct = 8      face = 8
+ *   spp = 32                bounces = 4  depth_rays = 4
+ *   sky_zenith = r,g,b      sky_horizon = r,g,b
+ *   sun_dir = x,y,z         sun_color = r,g,b     sun_intensity = 1
+ * The bake runs through sage_probe_bake_volume (sage_rt CPU reference); the
+ * resulting volume is packed as SAGE_ASSET_PROBE and streamable per cell.
+ * =========================================================================*/
+struct ProbeBakeSpec {
+    std::vector<std::string> scenes;
+    SageProbeBakeConfig cfg;
+};
+
+static std::string probe_trim(std::string v) {
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t' || v.front() == '\r')) v.erase(v.begin());
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t' || v.back() == '\r')) v.pop_back();
+    return v;
+}
+
+static bool probe_parse_floats(const std::string& text, float* out, int count) {
+    const char* p = text.c_str();
+    for (int i = 0; i < count; ++i) {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        char* end = nullptr;
+        float v = std::strtof(p, &end);
+        if (end == p) return false;
+        out[i] = v;
+        p = end;
+    }
+    return true;
+}
+
+static bool probe_parse_uints(const std::string& text, uint32_t* out, int count) {
+    const char* p = text.c_str();
+    for (int i = 0; i < count; ++i) {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        char* end = nullptr;
+        long v = std::strtol(p, &end, 10);
+        if (end == p || v < 0) return false;
+        out[i] = (uint32_t)v;
+        p = end;
+    }
+    return true;
+}
+
+static bool parse_probe_spec(const std::string& spec_path,
+                             ProbeBakeSpec& out,
+                             const PackDiagSink& diag) {
+    std::vector<uint8_t> raw;
+    if (!read_file_bytes(spec_path, raw)) {
+        diag.emit(SAGE_PACK_LOG_ERROR, spec_path.c_str(), 0u, "cannot read probe spec");
+        return false;
+    }
+    out.scenes.clear();
+    out.cfg = sage_probe_bake_config_default();
+    std::string text((const char*)raw.data(), raw.size());
+    fs::path base = fs::path(spec_path).parent_path();
+    size_t start = 0u;
+    while (start <= text.size()) {
+        size_t end = text.find('\n', start);
+        std::string line = (end == std::string::npos) ? text.substr(start)
+                                                      : text.substr(start, end - start);
+        if (end == std::string::npos) start = text.size() + 1u;
+        else start = end + 1u;
+        line = probe_trim(line);
+        if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = probe_trim(line.substr(0u, eq));
+        std::string val = probe_trim(line.substr(eq + 1u));
+        for (auto& c : key) c = (char)std::tolower((unsigned char)c);
+        bool ok = true;
+        if (key == "scene" || key == "mesh" || key == "source") {
+            fs::path p = val;
+            if (p.is_relative()) p = base / p;
+            out.scenes.push_back(p.string());
+        } else if (key == "bounds_min") {
+            ok = probe_parse_floats(val, out.cfg.bounds_min, 3);
+        } else if (key == "bounds_max") {
+            ok = probe_parse_floats(val, out.cfg.bounds_max, 3);
+        } else if (key == "grid") {
+            uint32_t g[3] = { 0, 0, 0 };
+            ok = probe_parse_uints(val, g, 3);
+            out.cfg.dim_x = g[0]; out.cfg.dim_y = g[1]; out.cfg.dim_z = g[2];
+        } else if (key == "oct") {
+            out.cfg.oct_depth = (uint32_t)std::strtoul(val.c_str(), nullptr, 10);
+        } else if (key == "face" || key == "face_resolution") {
+            out.cfg.face_resolution = (uint32_t)std::strtoul(val.c_str(), nullptr, 10);
+        } else if (key == "spp" || key == "samples") {
+            out.cfg.samples_per_pixel = (uint32_t)std::strtoul(val.c_str(), nullptr, 10);
+        } else if (key == "bounces") {
+            out.cfg.max_bounces = (uint32_t)std::strtoul(val.c_str(), nullptr, 10);
+        } else if (key == "depth_rays") {
+            out.cfg.depth_rays = (uint32_t)std::strtoul(val.c_str(), nullptr, 10);
+        } else if (key == "sky_zenith") {
+            ok = probe_parse_floats(val, out.cfg.sky_zenith, 3);
+        } else if (key == "sky_horizon") {
+            ok = probe_parse_floats(val, out.cfg.sky_horizon, 3);
+        } else if (key == "sun_dir" || key == "sun_direction") {
+            ok = probe_parse_floats(val, out.cfg.sun_direction, 3);
+        } else if (key == "sun_color") {
+            ok = probe_parse_floats(val, out.cfg.sun_color, 3);
+        } else if (key == "sun_intensity") {
+            out.cfg.sun_intensity = std::strtof(val.c_str(), nullptr);
+        } else if (key == "clearance") {
+            out.cfg.probe_clearance = std::strtof(val.c_str(), nullptr);
+        }
+        if (!ok) {
+            diag.emit(SAGE_PACK_LOG_ERROR, spec_path.c_str(), 0u,
+                      "invalid probe spec value for '%s'", key.c_str());
+            return false;
+        }
+    }
+    if (out.scenes.empty()) {
+        diag.emit(SAGE_PACK_LOG_ERROR, spec_path.c_str(), 0u, "probe spec has no scene/mesh");
+        return false;
+    }
+    return true;
+}
+
+static void probe_transform_positions(std::vector<SageMeshVertex>& verts, const cgltf_float m[16]) {
+    bool identity = std::fabs(m[0] - 1.0f) < 1e-8f && std::fabs(m[5] - 1.0f) < 1e-8f &&
+                    std::fabs(m[10] - 1.0f) < 1e-8f && std::fabs(m[15] - 1.0f) < 1e-8f &&
+                    std::fabs(m[4]) < 1e-8f && std::fabs(m[8]) < 1e-8f && std::fabs(m[12]) < 1e-8f &&
+                    std::fabs(m[1]) < 1e-8f && std::fabs(m[9]) < 1e-8f && std::fabs(m[13]) < 1e-8f &&
+                    std::fabs(m[2]) < 1e-8f && std::fabs(m[6]) < 1e-8f && std::fabs(m[14]) < 1e-8f;
+    if (identity) return;
+    for (auto& v : verts) {
+        float x = v.position[0], y = v.position[1], z = v.position[2];
+        v.position[0] = m[0] * x + m[4] * y + m[8] * z + m[12];
+        v.position[1] = m[1] * x + m[5] * y + m[9] * z + m[13];
+        v.position[2] = m[2] * x + m[6] * y + m[10] * z + m[14];
+    }
+}
+
+static SageMaterialHandle probe_add_material(SageMaterialLib* lib, SageMaterialDesc& md, uint32_t* serial) {
+    std::snprintf(md.name, sizeof(md.name), "pb_mat_%u", (*serial)++);
+    SageMaterialHandle h = 0;
+    if (sage_material_lib_add(lib, &md, &h) != SAGE_OK) return 0;
+    return h;
+}
+
+static bool add_gltf_probe_geometry(SageRtScene* sc,
+                                    SageMaterialLib* lib,
+                                    const std::string& path,
+                                    uint32_t* serial,
+                                    const PackDiagSink& diag) {
+    cgltf_options opts = {};
+    cgltf_data* data = nullptr;
+    if (cgltf_parse_file(&opts, path.c_str(), &data) != cgltf_result_success || !data) {
+        diag.emit(SAGE_PACK_LOG_ERROR, path.c_str(), 0u, "cgltf_parse_file failed");
+        return false;
+    }
+    if (cgltf_load_buffers(&opts, data, path.c_str()) != cgltf_result_success) {
+        cgltf_free(data);
+        diag.emit(SAGE_PACK_LOG_ERROR, path.c_str(), 0u, "cgltf_load_buffers failed");
+        return false;
+    }
+    std::unordered_map<uint32_t, SageMaterialHandle> mat_cache;
+    SageMaterialDesc default_md = sage_material_desc_default();
+    default_md.base_color[0] = default_md.base_color[1] = default_md.base_color[2] = 0.8f;
+    default_md.roughness = 0.7f;
+    SageMaterialHandle default_handle = probe_add_material(lib, default_md, serial);
+
+    auto handle_for = [&](const cgltf_primitive& prim) -> SageMaterialHandle {
+        if (!prim.material || !data->materials) return default_handle;
+        uint32_t idx = (uint32_t)(prim.material - data->materials);
+        auto it = mat_cache.find(idx);
+        if (it != mat_cache.end()) return it->second;
+        SageMaterialDesc md = sage_material_desc_default();
+        if (prim.material->has_pbr_metallic_roughness) {
+            const auto& pbr = prim.material->pbr_metallic_roughness;
+            md.base_color[0] = pbr.base_color_factor[0];
+            md.base_color[1] = pbr.base_color_factor[1];
+            md.base_color[2] = pbr.base_color_factor[2];
+            md.metallic = pbr.metallic_factor;
+            md.roughness = pbr.roughness_factor;
+        }
+        if (prim.material->emissive_factor[0] > 0.0f || prim.material->emissive_factor[1] > 0.0f ||
+            prim.material->emissive_factor[2] > 0.0f) {
+            md.emissive_color[0] = prim.material->emissive_factor[0];
+            md.emissive_color[1] = prim.material->emissive_factor[1];
+            md.emissive_color[2] = prim.material->emissive_factor[2];
+            md.emissive_strength = 1.0f;
+        }
+        SageMaterialHandle h = probe_add_material(lib, md, serial);
+        mat_cache.emplace(idx, h);
+        return h;
+    };
+
+    auto add_mesh_with_matrix = [&](const cgltf_mesh* mesh, const cgltf_float* world) -> bool {
+        bool any = false;
+        for (cgltf_size p = 0; p < mesh->primitives_count; ++p) {
+            const cgltf_primitive& prim = mesh->primitives[p];
+            if (prim.type != cgltf_primitive_type_triangles) continue;
+            const cgltf_accessor* pos_acc = nullptr;
+            const cgltf_accessor* nrm_acc = nullptr;
+            const cgltf_accessor* uv_acc = nullptr;
+            for (cgltf_size a = 0; a < prim.attributes_count; ++a) {
+                if (prim.attributes[a].type == cgltf_attribute_type_position) pos_acc = prim.attributes[a].data;
+                else if (prim.attributes[a].type == cgltf_attribute_type_normal) nrm_acc = prim.attributes[a].data;
+                else if (prim.attributes[a].type == cgltf_attribute_type_texcoord &&
+                         prim.attributes[a].index == 0) uv_acc = prim.attributes[a].data;
+            }
+            if (!pos_acc) continue;
+            std::vector<SageMeshVertex> verts(pos_acc->count);
+            for (cgltf_size i = 0; i < pos_acc->count; ++i) {
+                cgltf_accessor_read_float(pos_acc, i, verts[i].position, 3);
+                if (nrm_acc && i < nrm_acc->count) cgltf_accessor_read_float(nrm_acc, i, verts[i].normal, 3);
+                else verts[i].normal[2] = 1.0f;
+                if (uv_acc && i < uv_acc->count) cgltf_accessor_read_float(uv_acc, i, verts[i].uv, 2);
+            }
+            if (world) probe_transform_positions(verts, world);
+            std::vector<uint32_t> indices;
+            if (prim.indices) {
+                indices.resize(prim.indices->count);
+                for (cgltf_size i = 0; i < prim.indices->count; ++i) {
+                    indices[i] = (uint32_t)cgltf_accessor_read_index(prim.indices, i);
+                }
+            } else {
+                indices.resize((size_t)pos_acc->count);
+                for (cgltf_size i = 0; i < pos_acc->count; ++i) indices[(size_t)i] = (uint32_t)i;
+            }
+            if (indices.size() < 3u) continue;
+            SageTransform xf;
+            sage_transform_identity(&xf);
+            if (sage_rt_scene_add_mesh_mat(sc, verts.data(), (uint32_t)verts.size(),
+                                           indices.data(), (uint32_t)indices.size(),
+                                           &xf, handle_for(prim)) == SAGE_OK) {
+                any = true;
+            }
+        }
+        return any;
+    };
+
+    bool any_node = false;
+    for (cgltf_size n = 0; n < data->nodes_count; ++n) {
+        const cgltf_node* node = &data->nodes[n];
+        if (!node->mesh) continue;
+        cgltf_float world[16];
+        cgltf_node_transform_world(node, world);
+        add_mesh_with_matrix(node->mesh, world);
+        any_node = true;
+    }
+    if (!any_node) {
+        for (cgltf_size m = 0; m < data->meshes_count; ++m) {
+            add_mesh_with_matrix(&data->meshes[m], nullptr);
+        }
+    }
+    cgltf_free(data);
+    return true;
+}
+
+static bool add_obj_probe_geometry(SageRtScene* sc,
+                                   SageMaterialLib* lib,
+                                   const std::string& path,
+                                   uint32_t* serial,
+                                   const PackDiagSink& diag) {
+    std::vector<SageMeshVertex> verts;
+    std::vector<uint32_t> indices;
+    std::vector<std::string> deps;
+    if (!load_obj_mesh(path, verts, indices, deps)) {
+        diag.emit(SAGE_PACK_LOG_ERROR, path.c_str(), 0u, "OBJ parse failed");
+        return false;
+    }
+    SageMaterialDesc md = sage_material_desc_default();
+    md.base_color[0] = md.base_color[1] = md.base_color[2] = 0.8f;
+    md.roughness = 0.65f;
+    SageMaterialHandle h = probe_add_material(lib, md, serial);
+    SageTransform xf;
+    sage_transform_identity(&xf);
+    return sage_rt_scene_add_mesh_mat(sc, verts.data(), (uint32_t)verts.size(),
+                                      indices.data(), (uint32_t)indices.size(), &xf, h) == SAGE_OK;
+}
+
+static bool add_sagebistro_probe_geometry(SageRtScene* sc,
+                                          SageMaterialLib* lib,
+                                          const std::string& path,
+                                          uint32_t* serial,
+                                          const PackDiagSink& diag) {
+    std::vector<uint8_t> file;
+    if (!read_file_bytes(path, file) || file.size() < SAGE_BISTRO_HEADER_V2_SIZE) {
+        diag.emit(SAGE_PACK_LOG_ERROR, path.c_str(), 0u, "cannot read SAGEBST1 scene");
+        return false;
+    }
+    SageBistroHeader hdr = {};
+    std::memcpy(&hdr, file.data(), std::min<size_t>(sizeof(hdr), file.size()));
+    if (std::memcmp(hdr.magic, SAGE_BISTRO_MAGIC, 8u) != 0) return false;
+    if (hdr.version != SAGE_BISTRO_VERSION_V2 && hdr.version != SAGE_BISTRO_VERSION) return false;
+    size_t tex_off = (hdr.version == SAGE_BISTRO_VERSION_V2) ? SAGE_BISTRO_HEADER_V2_SIZE
+                                                             : sizeof(SageBistroHeader);
+    size_t mesh_off = tex_off + (size_t)hdr.texture_count * sizeof(SageBistroTextureEntry);
+    size_t table_end = mesh_off + (size_t)hdr.mesh_count * sizeof(SageBistroMeshEntry);
+    if (table_end > file.size()) return false;
+    const SageBistroMeshEntry* meshes =
+        reinterpret_cast<const SageBistroMeshEntry*>(file.data() + mesh_off);
+    std::vector<uint8_t> vb_buf, ib_buf;
+    SageTransform xf;
+    sage_transform_identity(&xf);
+    bool any = false;
+    for (uint32_t i = 0u; i < hdr.mesh_count; ++i) {
+        const SageBistroMeshEntry& me = meshes[i];
+        if (me.vertex_count < 3u || me.index_count < 3u) continue;
+        if (me.vb_offset + me.vb_compressed_size > file.size() ||
+            me.ib_offset + me.ib_compressed_size > file.size()) continue;
+        vb_buf.resize(me.vb_uncompressed_size);
+        ib_buf.resize(me.ib_uncompressed_size);
+        int got_vb = LZ4_decompress_safe((const char*)(file.data() + me.vb_offset),
+                                         (char*)vb_buf.data(), (int)me.vb_compressed_size,
+                                         (int)me.vb_uncompressed_size);
+        int got_ib = LZ4_decompress_safe((const char*)(file.data() + me.ib_offset),
+                                         (char*)ib_buf.data(), (int)me.ib_compressed_size,
+                                         (int)me.ib_uncompressed_size);
+        if (got_vb != (int)me.vb_uncompressed_size || got_ib != (int)me.ib_uncompressed_size) continue;
+        SageMaterialDesc md = sage_material_desc_default();
+        md.base_color[0] = me.base_color[0] > 0.0f ? me.base_color[0] : 0.8f;
+        md.base_color[1] = me.base_color[1] > 0.0f ? me.base_color[1] : 0.8f;
+        md.base_color[2] = me.base_color[2] > 0.0f ? me.base_color[2] : 0.8f;
+        md.metallic = me.metallic;
+        md.roughness = me.roughness > 0.0f ? me.roughness : 0.7f;
+        if (me.emissive > 0.0f) {
+            md.emissive_color[0] = md.base_color[0];
+            md.emissive_color[1] = md.base_color[1];
+            md.emissive_color[2] = md.base_color[2];
+            md.emissive_strength = me.emissive;
+        }
+        SageMaterialHandle h = probe_add_material(lib, md, serial);
+        const SageMeshVertex* verts = reinterpret_cast<const SageMeshVertex*>(vb_buf.data());
+        const uint32_t* indices = reinterpret_cast<const uint32_t*>(ib_buf.data());
+        if (sage_rt_scene_add_mesh_mat(sc, verts, me.vertex_count, indices, me.index_count,
+                                       &xf, h) == SAGE_OK) {
+            any = true;
+        }
+    }
+    return any;
+}
+
+static SageRtScene* probe_build_scene(const ProbeBakeSpec& spec,
+                                      SageMaterialLib** out_lib,
+                                      const PackDiagSink& diag) {
+    SageMaterialLib* lib = sage_material_lib_create(nullptr, nullptr);
+    SageRtScene* sc = sage_rt_scene_create(4096u, nullptr);
+    if (!lib || !sc) {
+        if (lib) sage_material_lib_destroy(lib);
+        if (sc) sage_rt_scene_destroy(sc);
+        return nullptr;
+    }
+    sage_rt_scene_set_material_lib(sc, lib);
+    uint32_t serial = 0u;
+    for (const auto& path : spec.scenes) {
+        bool is_bistro = false;
+        FILE* f = std::fopen(path.c_str(), "rb");
+        if (f) {
+            char magic[8] = {};
+            if (std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, SAGE_BISTRO_MAGIC, 8) == 0) {
+                is_bistro = true;
+            }
+            std::fclose(f);
+        }
+        bool ok;
+        if (is_bistro) {
+            ok = add_sagebistro_probe_geometry(sc, lib, path, &serial, diag);
+        } else if (str_ends_with_ci(path, ".obj")) {
+            ok = add_obj_probe_geometry(sc, lib, path, &serial, diag);
+        } else {
+            ok = add_gltf_probe_geometry(sc, lib, path, &serial, diag);
+        }
+        if (!ok) {
+            diag.emit(SAGE_PACK_LOG_ERROR, path.c_str(), 0u, "probe scene geometry failed");
+            sage_rt_scene_destroy(sc);
+            sage_material_lib_destroy(lib);
+            return nullptr;
+        }
+    }
+    if (sage_rt_scene_primitive_count(sc) == 0u || sage_rt_scene_build(sc) != SAGE_OK) {
+        diag.emit(SAGE_PACK_LOG_ERROR, "", 0u, "probe scene has no usable triangles");
+        sage_rt_scene_destroy(sc);
+        sage_material_lib_destroy(lib);
+        return nullptr;
+    }
+    *out_lib = lib;
+    return sc;
+}
+
+static bool pack_probe(const std::string& spec_path,
+                       std::vector<uint8_t>& out_virt,
+                       std::vector<uint8_t>& out_phys,
+                       const PackDiagSink& diag) {
+    ProbeBakeSpec spec;
+    if (!parse_probe_spec(spec_path, spec, diag)) return false;
+    SageMaterialLib* lib = nullptr;
+    SageRtScene* scene = probe_build_scene(spec, &lib, diag);
+    if (!scene) return false;
+
+    SageProbeBakeStats stats = {};
+    SageProbeVolume* vol = nullptr;
+    SageResult res = sage_probe_bake_volume(scene, &spec.cfg, nullptr, &vol, &stats);
+    const uint32_t prims = sage_rt_scene_primitive_count(scene);
+    sage_rt_scene_destroy(scene);
+    sage_material_lib_destroy(lib);
+    if (res != SAGE_OK || !vol) {
+        diag.emit(SAGE_PACK_LOG_ERROR, spec_path.c_str(), 0u,
+                  "probe bake failed (%d)", (int)res);
+        return false;
+    }
+    uint8_t* virt = nullptr;
+    uint8_t* phys = nullptr;
+    size_t virt_size = 0u, phys_size = 0u;
+    res = sage_probe_volume_serialize(vol, nullptr, &virt, &virt_size, &phys, &phys_size);
+    sage_probe_volume_destroy(vol);
+    if (res != SAGE_OK || !virt) {
+        diag.emit(SAGE_PACK_LOG_ERROR, spec_path.c_str(), 0u, "SAGEPRB1 serialization failed");
+        return false;
+    }
+    out_virt.assign(virt, virt + virt_size);
+    out_phys.assign(phys, phys + phys_size);
+    sage_free(nullptr, virt);
+    sage_free(nullptr, phys);
+    diag.emit(SAGE_PACK_LOG_INFO, spec_path.c_str(), 0u,
+              "[SAGEPRB1] baked %ux%ux%u probes (%u valid, %.2f M face rays, %.2f M depth rays) from %u tris",
+              spec.cfg.dim_x, spec.cfg.dim_y, spec.cfg.dim_z, stats.probes_valid,
+              (double)stats.face_rays * 1e-6, (double)stats.depth_rays * 1e-6, prims);
     return true;
 }
 
@@ -2613,6 +3332,9 @@ static bool cook_single_entry(const RegisteredEntry& reg,
             break;
         case EntryKind::Ibl:
             ok = pack_ibl(reg.src_a, out.virt, out.phys, diag);
+            break;
+        case EntryKind::Probe:
+            ok = pack_probe(reg.src_a, out.virt, out.phys, diag);
             break;
         case EntryKind::MeshRaw: {
             /* S7: cook raw authoring vertices through the shared meshopt path. */
@@ -3249,6 +3971,21 @@ SageResult sage_pack_add_ibl(SagePackContext* ctx,
     e.type = SAGE_ASSET_IBL;
     e.preferred_codec = SAGE_PACK_COMP_LZ4;
     e.src_a = source_spec;
+    if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
+    ctx->entries.push_back(std::move(e));
+    return SAGE_OK;
+}
+
+SageResult sage_pack_add_probe(SagePackContext* ctx,
+                               const char* vpath,
+                               const char* spec_path) {
+    if (!ctx || !vpath || !spec_path) return SAGE_ERR_ARGUMENT;
+    RegisteredEntry e;
+    e.kind = EntryKind::Probe;
+    e.vpath = normalize_vpath(vpath);
+    e.type = SAGE_ASSET_PROBE;
+    e.preferred_codec = SAGE_PACK_COMP_LZ4;
+    e.src_a = spec_path;
     if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
     ctx->entries.push_back(std::move(e));
     return SAGE_OK;

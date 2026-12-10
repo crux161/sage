@@ -39,6 +39,14 @@ extern "C" {
 typedef uint32_t SageMesh3D;
 typedef uint32_t SageTexture3D;
 
+/* M24: probe volume data lives in sage_probe.h. Only pointers are used here so
+ * the renderer stays independent of the offline baker. */
+#ifndef SAGE_PROBE_TYPES_DEFINED
+#define SAGE_PROBE_TYPES_DEFINED
+typedef struct SageProbeVolume SageProbeVolume;
+typedef struct SageReflectionProbe SageReflectionProbe;
+#endif
+
 typedef enum SageTonemapMode {
     SAGE_TONEMAP_ACES = 0,
     SAGE_TONEMAP_AGX = 1
@@ -239,6 +247,10 @@ typedef struct SageRender3DStats {
     int32_t dof_active;              /* 1 when this frame ran the depth-of-field gather */
     int32_t motion_blur_active;      /* 1 when this frame ran the motion-blur reconstruction */
     float dof_coc_scale_px;          /* Circle-of-confusion scale used by the DoF pass, at the pass resolution */
+    /* M24 indirect lighting */
+    int32_t probe_gi_active;         /* 1 when this frame sampled the attached probe volume */
+    uint32_t probe_count;            /* Probes in the attached SAGEPRB1 volume */
+    int32_t reflection_probe_active; /* 1 when a local reflection probe replaced the global IBL lookup */
 } SageRender3DStats;
 
 /* Optional shader bundle loaded from SAGEPAK2 via SageAssetManager. */
@@ -291,7 +303,7 @@ typedef struct SageRender3DShaders {
  * and dynamic-resolution steps allocate nothing and build no pipelines (every
  * pipeline is created up front in sage_r3d_create()).
  * =========================================================================*/
-#define SAGE_R3D_QUALITY_PROFILE_VERSION 3u /* 3 = M23 cinematic post fields */
+#define SAGE_R3D_QUALITY_PROFILE_VERSION 4u /* 4 = M24 probe GI tier */
 #define SAGE_R3D_QUALITY_NAME_CAPACITY 32u
 #define SAGE_R3D_RENDER_SCALE_MIN 0.25f
 #define SAGE_R3D_DYNRES_SCALE_STEP 0.05f
@@ -312,6 +324,16 @@ typedef enum SageR3dResTier {
     SAGE_R3D_RES_HALF = 2,
     SAGE_R3D_RES_FULL = 3
 } SageR3dResTier;
+
+/* M24 indirect-lighting tier. STATIC consumes a baked SAGEPRB1 volume; DYNAMIC
+ * additionally permits the host to refresh a bounded number of probes per frame
+ * through sage_probe_dynamic_update() (sage_rt_hw backends). The renderer's
+ * sampling path is identical for both; KUMO_G610 selects STATIC. */
+typedef enum SageR3dProbeGiTier {
+    SAGE_R3D_PROBE_GI_OFF = 0,
+    SAGE_R3D_PROBE_GI_STATIC = 1,
+    SAGE_R3D_PROBE_GI_DYNAMIC = 2
+} SageR3dProbeGiTier;
 
 /* sage_rt tier a host should drive alongside raster (sage_render3d itself only rasterizes). */
 typedef enum SageR3dRtTier {
@@ -383,9 +405,11 @@ typedef struct SageR3dQualityProfile {
     /* M23 cinematic post (landed; see the M23 section below). */
     uint32_t depth_of_field; /* SageR3dResTier of the gather pass; requires a physical camera f_stop > 0 */
     uint32_t motion_blur;    /* 0 = off, 1 = on; needs temporal_aa (runs on the resolved output) */
-    /* Tiers reserved for M24-M25. Must stay 0 (off) until those milestones land. */
+    /* M24: SageR3dProbeGiTier. The host attaches a SAGEPRB1 volume with
+     * sage_r3d_set_probe_volume(); OFF disables its contribution without
+     * reallocating. */
     uint32_t probe_gi;
-    uint32_t decals;
+    uint32_t decals; /* Reserved for M25. Must stay 0 (off). */
 
     uint32_t motion_vectors; /* SageR3dMotionVectors (used only with temporal_aa) */
     float taa_sharpen;       /* 0..1 sharpening folded into the post pass after the resolve */
@@ -720,6 +744,23 @@ SageResult sage_r3d_set_env_map_rgba16f(SageRender3D* r3d,
 SageResult sage_r3d_set_ibl(SageRender3D* r3d,
                             const SageIblAssetView* ibl_view,
                             float intensity);
+
+/* M24: Attaches a SAGEPRB1 irradiance probe volume (borrowed; the renderer
+ * uploads GPU atlases immediately, so the CPU volume may be released after the
+ * call). The volume's bake reference lighting is relit against the sky/sun
+ * passed to sage_r3d_begin_scene() every frame, and its L1 sun term is rotated
+ * from the baked sun direction to the current one. The active quality profile's
+ * probe_gi tier gates the contribution. Passing NULL clears the volume. */
+SageResult sage_r3d_set_probe_volume(SageRender3D* r3d, const SageProbeVolume* volume);
+void sage_r3d_clear_probe_volume(SageRender3D* r3d);
+
+/* M24: Attaches a local reflection probe (parallax-corrected box). Uploads the
+ * SAGEIBL1-style prefiltered radiance chain; the probe blends over the global
+ * IBL specular lookup by its box weight. Borrowed; pass NULL to clear. */
+SageResult sage_r3d_set_reflection_probe(SageRender3D* r3d,
+                                         const SageReflectionProbe* probe,
+                                         float intensity);
+void sage_r3d_clear_reflection_probe(SageRender3D* r3d);
 
 /* M16: Uploads the precomputed 32x32 RGBA16F GGX DFG + Kulla-Conty + Charlie sheen LUT (luts/bsdf_ggx_sheen). */
 SageResult sage_r3d_set_bsdf_lut(SageRender3D* r3d,

@@ -437,6 +437,13 @@ target_compile_features(sage_rt PUBLIC c_std_99)
 set_target_properties(sage_rt PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_rt PUBLIC sage_render3d sage_asset sage_gpu sage_jobs sage_platform sage_ecs)
 
+# M24 Baked Probe GI & Local Reflection Probes (SAGEPRB1)
+add_library(sage_probe STATIC src/sage_probe.c)
+target_include_directories(sage_probe PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_compile_features(sage_probe PUBLIC c_std_99)
+set_target_properties(sage_probe PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_probe PUBLIC sage_rt sage_material sage_asset sage_jobs sage_platform)
+
 # Optional Apple Silicon Metal 3 Hardware RT host plugin (stubbed on non-Apple/KUMO)
 if(APPLE AND NOT CMAKE_CROSSCOMPILING)
     enable_language(OBJCXX)
@@ -471,7 +478,7 @@ add_library(sage_stream STATIC src/sage_stream.c src/sage_terrain.c)
 target_include_directories(sage_stream PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_stream PUBLIC c_std_99)
 set_target_properties(sage_stream PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(sage_stream PUBLIC sage_rt sage_render3d sage_asset sage_phys sage_jobs sage_platform sage_ecs)
+target_link_libraries(sage_stream PUBLIC sage_rt sage_probe sage_render3d sage_asset sage_phys sage_jobs sage_platform sage_ecs)
 
 add_library(sage_ai STATIC src/sage_nav.c src/sage_ai.c)
 target_include_directories(sage_ai PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
@@ -663,6 +670,7 @@ if(NOT CMAKE_CROSSCOMPILING)
             sage_asset
             sage_volume
             sage_platform
+            sage_probe
         PRIVATE
             miniaudio
             sage_lz4_hc
@@ -733,13 +741,14 @@ if(NOT CMAKE_CROSSCOMPILING)
         COMMAND sage_pack
             --output "${SAGE_CELL00_SUBPACK_FILE}"
             --texture textures/terrain_splat "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/terrain_splat.png"
+            --texture textures/spot "${CMAKE_CURRENT_SOURCE_DIR}/resources/models/spot/spot_texture.png"
             --mesh meshes/cell00_prop "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
         DEPENDS
             sage_pack
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/terrain_splat.png"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/pbr_showcase.gltf"
-            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/suzanne.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/models/suzanne/suzanne.obj"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/torus.gltf"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/hollow_bowl.gltf"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/chain_link.gltf"
@@ -754,7 +763,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         set(SAGE_DEMO_COLLIDER_ARGS
             --collider-mesh colliders/arena_cube "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
             --collider-hull colliders/arena_cube_hull "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
-            --collider-dynamic colliders/suzanne_hulls "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/suzanne.gltf" 16
+            --collider-dynamic colliders/suzanne_hulls "${CMAKE_CURRENT_SOURCE_DIR}/resources/models/suzanne/suzanne.obj" 16
             --collider-dynamic colliders/hollow_bowl_hulls "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/hollow_bowl.gltf" 16
             --collider-dynamic colliders/torus_hulls "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/torus.gltf" 16)
     endif()
@@ -885,7 +894,8 @@ if(NOT CMAKE_CROSSCOMPILING)
             --subpack subpacks/cell_0_0.sagepack "${SAGE_CELL00_SUBPACK_FILE}"
             --mesh meshes/arena_cube "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
             --mesh meshes/pbr_showcase "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/pbr_showcase.gltf"
-            --mesh meshes/suzanne "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/suzanne.gltf"
+            --mesh meshes/suzanne "${CMAKE_CURRENT_SOURCE_DIR}/resources/models/suzanne/suzanne.obj"
+            --mesh meshes/spot "${CMAKE_CURRENT_SOURCE_DIR}/resources/models/spot/spot_triangulated.obj"
             --mesh meshes/torus "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/torus.gltf"
             --mesh meshes/hollow_bowl "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/hollow_bowl.gltf"
             --mesh meshes/chain_link "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/chain_link.gltf"
@@ -973,7 +983,7 @@ if(NOT CMAKE_CROSSCOMPILING)
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/image/cloud_map.png"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/cube.gltf"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/pbr_showcase.gltf"
-            "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/suzanne.gltf"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/models/suzanne/suzanne.obj"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/torus.gltf"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/hollow_bowl.gltf"
             "${CMAKE_CURRENT_SOURCE_DIR}/resources/meshes/chain_link.gltf"
@@ -1162,7 +1172,7 @@ if(SAGE_BUILD_SDL3_DEMO)
     sage_apply_cxx_portability(sage_bistro_demo)
     target_compile_definitions(sage_bistro_demo PRIVATE
         SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-    target_link_libraries(sage_bistro_demo PRIVATE sage_platform_sdl3 sage_render3d sage_vfx sage_ui sage_sky sage_asset)
+    target_link_libraries(sage_bistro_demo PRIVATE sage_platform_sdl3 sage_render3d sage_probe sage_vfx sage_ui sage_sky sage_asset)
     if(TARGET sage_demo_pack)
         add_dependencies(sage_bistro_demo sage_demo_pack)
     endif()
@@ -1582,6 +1592,17 @@ if(SAGE_BUILD_TESTS)
                      "${CMAKE_CURRENT_BINARY_DIR}"
                      "demo.sagepack")
 
+        add_executable(sage_m24_test tests/sage_m24_test.cpp)
+        target_compile_features(sage_m24_test PRIVATE cxx_std_17)
+        target_link_libraries(sage_m24_test PRIVATE sage_probe sage_render3d sage_sky sage_rt sage_pack_lib sage_asset sage_material sage_gpu sage_platform sage_stream sage_ecs sage_jobs)
+        if(TARGET sage_demo_pack)
+            add_dependencies(sage_m24_test sage_demo_pack)
+        endif()
+        add_test(NAME sage_m24_test
+                 COMMAND sage_m24_test
+                     "${CMAKE_CURRENT_BINARY_DIR}"
+                     "demo.sagepack")
+
         add_executable(sage_fluid_mesh_test tests/sage_fluid_mesh_test.cpp)
         target_compile_features(sage_fluid_mesh_test PRIVATE cxx_std_17)
         sage_apply_cxx_portability(sage_fluid_mesh_test)
@@ -1626,6 +1647,7 @@ if(SAGE_BUILD_TESTS)
         "$<TARGET_FILE:sage_anim>"
         "$<TARGET_FILE:sage_radio>"
         "$<TARGET_FILE:sage_rt>"
+        "$<TARGET_FILE:sage_probe>"
         "$<TARGET_FILE:sage_stream>"
         "$<TARGET_FILE:sage_ai>"
         "$<TARGET_FILE:sage_script>"
@@ -1677,7 +1699,7 @@ set(SAGE_RUNTIME_CORE_TARGETS
     sage_audio sage_platform sage_material sage_asset sage_sky sage_render3d
     sage_vehicle sage_anim sage_radio sage_rt sage_rt_metal sage_stream
     sage_ai sage_script sage_ui sage_seq sage_vfx sage_fluid sage_fluid_render sage_volume
-    sage_replay sage_player_main
+    sage_replay sage_player_main sage_probe
 )
 
 if(NOT CMAKE_CROSSCOMPILING)
@@ -1798,6 +1820,7 @@ set(SAGE_PUBLIC_HEADERS
     include/sage/sage_platform_kumo.h
     include/sage/sage_platform_sdl3.h
     include/sage/sage_profile.h
+    include/sage/sage_probe.h
     include/sage/sage_radio.h
     include/sage/sage_render3d.h
     include/sage/sage_renderer.h

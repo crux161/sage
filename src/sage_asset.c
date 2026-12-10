@@ -44,6 +44,7 @@ const char* sage_asset_type_name(SageAssetType type) {
         case SAGE_ASSET_MATERIAL:   return "material";
         case SAGE_ASSET_IBL:        return "ibl";
         case SAGE_ASSET_VOLUME:     return "volume";
+        case SAGE_ASSET_PROBE:      return "probe";
         default:                    return "blob";
     }
 }
@@ -2703,6 +2704,25 @@ SageResult sage_asset_get_ibl(const SageAssetManager* mgr,
     out_view->rad_mip_count = hdr.rad_mip_count;
     memcpy(out_view->rad_mips, hdr.rad_mips, sizeof(hdr.rad_mips));
     out_view->physical_base = s->phys_data;
+    out_view->physical_size = s->phys_size;
+    return SAGE_OK;
+}
+
+SageResult sage_asset_get_probe(const SageAssetManager* mgr,
+                                SageAssetHandle h,
+                                SageProbeAssetView* out_view) {
+    AssetSlot* s = lookup_slot(mgr, h);
+    if (!s || s->state != SAGE_ASSET_STATE_READY ||
+        s->type != SAGE_ASSET_PROBE || !out_view) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    if (!s->data || s->data_size < 8u || memcmp(s->data, "SAGEPRB1", 8u) != 0) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    memset(out_view, 0, sizeof(*out_view));
+    out_view->virtual_bytes = s->data;
+    out_view->virtual_size = s->data_size;
+    out_view->physical_bytes = s->phys_data;
     out_view->physical_size = s->phys_size;
     return SAGE_OK;
 }
