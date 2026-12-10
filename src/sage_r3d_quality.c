@@ -75,12 +75,15 @@ SageResult sage_r3d_quality_preset(SageR3dQualityPreset preset, SageR3dQualityPr
         p.vram_budget_bytes = SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES;
         break;
     case SAGE_R3D_QUALITY_DESKTOP:
-        /* Desktop gameplay: 60 Hz target (16.67 ms) with ~10 % headroom. */
+        /* Desktop gameplay: 60 Hz target (16.67 ms) with ~10 % headroom;
+         * half-res depth of field and per-object motion blur. */
         p = q_base(preset, "desktop");
         p.temporal_aa = SAGE_R3D_TAA_ON;
         p.upscaler = SAGE_R3D_UPSCALE_TAAU;
         p.motion_vectors = SAGE_R3D_MOTION_PER_OBJECT;
         p.taa_sharpen = 0.2f;
+        p.depth_of_field = SAGE_R3D_RES_HALF;
+        p.motion_blur = 1u;
         p.dynamic_resolution = 1u;
         p.dynres_min_scale = 0.67f;
         p.dynres_max_scale = 1.0f;
@@ -100,6 +103,8 @@ SageResult sage_r3d_quality_preset(SageR3dQualityPreset preset, SageR3dQualityPr
         p.upscaler = SAGE_R3D_UPSCALE_TAAU;
         p.motion_vectors = SAGE_R3D_MOTION_PER_OBJECT;
         p.taa_sharpen = 0.15f;
+        p.depth_of_field = SAGE_R3D_RES_FULL;
+        p.motion_blur = 1u;
         break;
     case SAGE_R3D_QUALITY_AUTHORING:
         /* SAGE-Lab previews: desktop tiers, fixed resolution and no temporal
@@ -228,8 +233,13 @@ SageResult sage_r3d_quality_validate(const SageR3dQualityProfile* in,
         p.taa_sharpen = 0.0f;
         adj |= SAGE_R3D_QUALITY_ADJ_TEMPORAL;
     }
-    q_force_off(&p.depth_of_field, SAGE_R3D_QUALITY_ADJ_FUTURE_TIER, &adj);
-    q_force_off(&p.motion_blur, SAGE_R3D_QUALITY_ADJ_FUTURE_TIER, &adj);
+    p.depth_of_field = q_clamp_u(p.depth_of_field, 0u, (uint32_t)SAGE_R3D_RES_FULL, &adj);
+    p.motion_blur = q_clamp_u(p.motion_blur, 0u, 1u, &adj);
+    if (!p.temporal_aa && p.motion_blur) {
+        /* Motion blur reconstructs the temporally resolved frame. */
+        p.motion_blur = 0u;
+        adj |= SAGE_R3D_QUALITY_ADJ_TEMPORAL;
+    }
     q_force_off(&p.probe_gi, SAGE_R3D_QUALITY_ADJ_FUTURE_TIER, &adj);
     q_force_off(&p.decals, SAGE_R3D_QUALITY_ADJ_FUTURE_TIER, &adj);
     if (p.reserved0 != 0u) {
@@ -292,6 +302,14 @@ uint64_t sage_r3d_quality_target_bytes(const SageR3dQualityProfile* profile,
         if (profile->motion_vectors == (uint32_t)SAGE_R3D_MOTION_PER_OBJECT) {
             bytes += w * h * 8u; /* RGBA16F per-object motion (its depth reuses the transient HDR depth) */
         }
+    }
+    if (profile->depth_of_field != SAGE_R3D_RES_OFF) {
+        need_stored_depth = 1;
+        bytes += w * h * 8u; /* DoF gather target, rendered at the tier sub-rect */
+    }
+    if (profile->motion_blur) {
+        need_stored_depth = 1;
+        bytes += w * h * 8u; /* Motion-blur reconstruction target */
     }
     if (need_stored_depth) bytes += w * h * 4u;
     return bytes;

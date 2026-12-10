@@ -1,8 +1,9 @@
 /*
  * SAGE Amazon Lumberyard Bistro v5.2 Benchmark Demo (sage_bistro_demo).
  *
- * Pure SAGE public APIs (zero SDL, zero fopen, zero STL streams — loads both
- * demo.sagepack and bistro_exterior.sagebistro exclusively through SageVfs):
+ * Pure SAGE public APIs (zero SDL, zero STL streams — loads both demo.sagepack
+ * and bistro_exterior.sagebistro exclusively through SageVfs; the M23 offline
+ * shot exporter is the one place that writes files, PPM frames with stdio):
  *   - 2.83M-triangle, 132-material textured Parisian Bistro Exterior (or 1.05M
  *     Bistro Interior via --interior) baked offline via sage_bistro_bake
  *   - Full PBR texture set: sRGB BaseColor + Alpha-Cutout, ORM, BC5 Normal Maps,
@@ -27,6 +28,15 @@
  *   R              : Cycle weather (Partly Cloudy / Heavy Rain / Thunderstorm)
  *   H              : Toggle 2-cascade sun shadows
  *   T / F1 / Esc   : ACES-AgX tonemap / Toggle HUD / Quit
+ *
+ * M23 cinematic options:
+ *   --quality=cinematic --fstop=2.8 [--focal-mm=50] engages the physical lens
+ *   (depth of field + tour-target rack focus). --letterbox=2.39, --grain=0.12
+ *   and --ca=1 add the lens/framing post effects.
+ *   --export-shot=<dir> renders fixed-rate frames offscreen (PPM) with
+ *   --export-frames=N (default 48), --export-fps=24 and --accumulate=N
+ *   (subframes averaged across the 180-degree shutter for reference motion
+ *   blur and DoF). Combine with --no-taa for the accumulation reference.
  */
 #include "sage/sage_asset.h"
 #include "sage/sage_bistro_format.h"
@@ -115,6 +125,22 @@ struct BistroState {
     uint32_t rng_state;
     SageTonemapMode tonemap;
     int prev_keys[16];
+
+    /* M23 cinematic lens & offline shot export */
+    float cine_fstop; /* > 0 engages DoF on the cinematic tour with target autofocus */
+    float cine_focal_mm;
+    float letterbox_aspect;
+    float film_grain;
+    float chromatic_aberration;
+    int export_active;
+    int export_frames;
+    int export_accum;
+    float export_fps;
+    int export_done;
+    int32_t export_w, export_h;
+    const char* export_dir;
+    float* export_acc;
+    uint8_t* export_px;
 
     /* HUD widgets */
     SageUiId ui_panel;
@@ -730,6 +756,16 @@ static void submit_bistro_scene(BistroState* st, SageApp* app) {
         cam.far_plane = 280.0f;
     }
 
+    /* M23: the cinematic tour can run a physical lens. Focus is left on auto,
+     * so the pull between tour targets is the shot's rack focus. */
+    if (st->cinematic_tour && st->cine_fstop > 0.0f) {
+        cam.f_stop = st->cine_fstop;
+        cam.focal_length_mm = st->cine_focal_mm;
+        cam.sensor_height_mm = 24.0f;
+        cam.shutter_angle_deg = 180.0f;
+        cam.focus_distance_m = 0.0f;
+    }
+
     SageSunLight3D sun;
     sage_r3d_sun_from_sky(st->sky, &sun);
     sun.shadow_extent = 42.0f;
@@ -741,6 +777,10 @@ static void submit_bistro_scene(BistroState* st, SageApp* app) {
     post.exposure = (st->time_mode == 2) ? 1.50f : ((st->weather_mode >= 1) ? 1.24f : 1.12f);
     post.bloom_threshold = 1.15f;
     post.bloom_strength = (st->time_mode == 2) ? 0.36f : 0.22f;
+    /* M23 lens & framing, folded into the combined post pass. */
+    post.letterbox_aspect = st->letterbox_aspect;
+    post.film_grain = st->film_grain;
+    post.chromatic_aberration = st->chromatic_aberration;
 
     sage_r3d_begin_scene(st->r3d, &cam, &sun, &post);
 
@@ -788,9 +828,85 @@ extern "C" SageResult bistro_ui_overlay(SageGpuDevice* gpu, SageGpuRenderPass pa
     return SAGE_OK;
 }
 
+/* M23 offline shot export: deterministic fixed-rate frames with optional
+ * N-subframe accumulation (reference motion blur / DoF). PPM output, no
+ * encoder dependency. */
+static int bistro_write_ppm(const char* path, const uint8_t* rgba, int32_t w, int32_t h) {
+    FILE* f = std::fopen(path, "wb");
+    if (!f) return 0;
+    std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+    for (int32_t i = 0; i < w * h; ++i) {
+        std::fputc(rgba[(size_t)i * 4u + 0u], f);
+        std::fputc(rgba[(size_t)i * 4u + 1u], f);
+        std::fputc(rgba[(size_t)i * 4u + 2u], f);
+    }
+    std::fclose(f);
+    return 1;
+}
+
+static void bistro_export_frame(BistroState* st, SageApp* app) {
+    int acc = st->export_accum > 0 ? st->export_accum : 1;
+    float fps = st->export_fps > 1.0f ? st->export_fps : 24.0f;
+    float frame_dt = 1.0f / fps;
+    float t0 = (float)st->export_done * frame_dt;
+    int32_t w = st->export_w, h = st->export_h;
+    size_t px = (size_t)w * (size_t)h * 4u;
+    if (w <= 0 || h <= 0) return;
+    if (!st->export_acc) st->export_acc = (float*)sage_calloc(NULL, px * sizeof(float), 1u);
+    if (!st->export_px) st->export_px = (uint8_t*)sage_calloc(NULL, px, 1u);
+    if (!st->export_acc || !st->export_px) return;
+    std::memset(st->export_acc, 0, px * sizeof(float));
+    /* Deterministic shot clock: a fresh history and a fixed temporal seed per
+     * output frame, so reruns are bit-identical regardless of startup frames. */
+    if (st->export_done == 0) sage_r3d_reset_temporal_history(st->r3d);
+    sage_r3d_set_frame_seed(st->r3d, st->export_done);
+    for (int s = 0; s < acc; ++s) {
+        /* 180-degree shutter: subframes span half an output frame. */
+        float u = (acc > 1) ? (((float)s + 0.5f) / (float)acc - 0.5f) : 0.0f;
+        st->tour_time = t0 + u * 0.5f * frame_dt;
+        submit_bistro_scene(st, app);
+        if (sage_r3d_render(st->r3d) != SAGE_OK) {
+            std::fprintf(stderr, "export: render failed at frame %d subframe %d\n", st->export_done, s);
+            return;
+        }
+        if (sage_r3d_readback_rgba8(st->r3d, st->export_px, w * 4) != SAGE_OK) {
+            std::fprintf(stderr, "export: readback failed\n");
+            return;
+        }
+        for (size_t i = 0; i < px; ++i) {
+            st->export_acc[i] += (float)st->export_px[i] / (float)acc;
+        }
+    }
+    for (size_t i = 0; i < px; ++i) {
+        float v = st->export_acc[i] + 0.5f;
+        if (v < 0.0f) v = 0.0f;
+        if (v > 255.0f) v = 255.0f;
+        st->export_px[i] = (uint8_t)v;
+    }
+    {
+        char path[1024];
+        std::snprintf(path, sizeof(path), "%s/frame_%04d.ppm",
+                      st->export_dir ? st->export_dir : ".", st->export_done);
+        if (!bistro_write_ppm(path, st->export_px, w, h)) {
+            std::fprintf(stderr, "export: cannot write %s\n", path);
+        } else {
+            std::printf("[export] frame %d/%d -> %s (%dx%d, %d subframes)\n",
+                        st->export_done + 1, st->export_frames, path, w, h, acc);
+        }
+    }
+}
+
 extern "C" SageResult bistro_gpu_render(SageApp* app, SageGpuDevice*, int32_t w, int32_t h, float, void* ud) {
     BistroState* st = static_cast<BistroState*>(ud);
     if (!st || !st->r3d) return SAGE_ERR_RENDER;
+    if (st->export_active) {
+        if (st->export_done < st->export_frames) {
+            bistro_export_frame(st, app);
+            st->export_done++;
+        }
+        if (st->export_done >= st->export_frames) sage_app_request_quit(app);
+        return SAGE_OK;
+    }
     (void)sage_r3d_resize(st->r3d, w, h);
     submit_bistro_scene(st, app);
     SageResult r = sage_r3d_render(st->r3d);
@@ -955,7 +1071,9 @@ extern "C" void bistro_frame(SageApp* app, float dt, void* ud) {
         st->prev_keys[10] = kf;
     }
 
-    sage_sky_update(st->sky, dt);
+    /* The offline exporter runs on a fixed shot clock: freeze the sky so reruns
+     * are bit-identical. Interactive and bench modes advance weather normally. */
+    sage_sky_update(st->sky, st->export_active ? 0.0f : dt);
 
     /* Step realistic falling rain streaks + cobblestone splashes around viewer when raining */
     if (st->vfx && st->weather_mode >= 1) {
@@ -1037,7 +1155,7 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
     BistroState* st = static_cast<BistroState*>(ud);
     SageGpuDevice* gpu = sage_app_gpu(app);
     st->platform = sage_app_platform(app);
-    st->show_hud = 1;
+    st->show_hud = st->export_active ? 0 : 1;
     st->tonemap = SAGE_TONEMAP_ACES;
     st->cinematic_tour = st->bench_mode ? 1 : 0;
     st->rng_state = 0x5A6EB157u;
@@ -1084,10 +1202,12 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
     }
     /* M22 temporal shaders are optional: without them profiles render single-frame. */
     {
-        static const char* kTaaNames[4] = {"shaders/r3d_blur.vert", "shaders/r3d_taa.frag",
-                                           "shaders/r3d_velocity.vert", "shaders/r3d_velocity.frag"};
-        SageShaderAssetView* tdst[4] = {&sh.blur_vs, &sh.taa_fs, &sh.velocity_vs, &sh.velocity_fs};
-        for (int i = 0; i < 4; ++i) {
+        static const char* kTaaNames[6] = {"shaders/r3d_blur.vert", "shaders/r3d_taa.frag",
+                                           "shaders/r3d_velocity.vert", "shaders/r3d_velocity.frag",
+                                           "shaders/r3d_dof.frag", "shaders/r3d_mblur.frag"};
+        SageShaderAssetView* tdst[6] = {&sh.blur_vs, &sh.taa_fs, &sh.velocity_vs, &sh.velocity_fs,
+                                        &sh.dof_fs, &sh.mblur_fs};
+        for (int i = 0; i < 6; ++i) {
             SageAssetHandle h = 0u;
             if (sage_asset_load(st->assets, kTaaNames[i], SAGE_ASSET_SHADER, &h) != SAGE_OK ||
                 sage_asset_get_shader(st->assets, h, tdst[i]) != SAGE_OK) {
@@ -1116,9 +1236,11 @@ extern "C" SageResult bistro_init(SageApp* app, void* ud) {
         sage_platform_output_size(st->platform, &w, &h, &sc);
         rcfg.width = w > 0 ? w : 1280;
         rcfg.height = h > 0 ? h : 720;
-        rcfg.use_swapchain = 1;
+        rcfg.use_swapchain = st->export_active ? 0 : 1;
         st->r3d = sage_r3d_create(gpu, &rcfg, &sh, NULL);
         if (!st->r3d) return SAGE_ERR_RENDER;
+        st->export_w = rcfg.width;
+        st->export_h = rcfg.height;
         sage_r3d_set_sky(st->r3d, st->sky);
         sage_r3d_set_overlay_callback(st->r3d, bistro_ui_overlay, st);
         sage_app_set_gpu_render(app, bistro_gpu_render, st);
@@ -1243,6 +1365,9 @@ extern "C" void bistro_shutdown(SageApp* app, void* ud) {
                         last_stats.render_width, last_stats.render_height,
                         last_stats.taa_history_valid ? "valid" : "invalid", last_stats.taa_history_resets,
                         last_stats.motion_objects);
+            std::printf("  Cinematic:      DoF %s (CoC scale %.2f px), motion blur %s\n",
+                        last_stats.dof_active ? "on" : "off", last_stats.dof_coc_scale_px,
+                        last_stats.motion_blur_active ? "on" : "off");
             if (st->q_recording && st->sample_count > st->q_first_sample + 1u) {
                 const float* rs = st->frame_ms_samples + st->q_first_sample;
                 uint32_t rn = st->sample_count - st->q_first_sample;
@@ -1310,6 +1435,16 @@ int main(int argc, char** argv) {
     float dynres_target_ms = 0.0f;
     int taa_off = 0;
     float render_scale = 0.0f;
+    float cine_fstop = 0.0f;
+    float cine_focal_mm = 0.0f;
+    float letterbox_aspect = 0.0f;
+    float film_grain = 0.0f;
+    float chromatic_aberration = 0.0f;
+    int export_active = 0;
+    int export_frames = 48;
+    int export_accum = 1;
+    float export_fps = 24.0f;
+    const char* export_dir = "shot_export";
 
     app_cfg.width = 1280;
     app_cfg.height = 720;
@@ -1371,6 +1506,25 @@ int main(int argc, char** argv) {
             render_scale = (float)std::atof(argv[i] + 15);
         } else if (std::strncmp(argv[i], "--gpu-budget-mib=", 17) == 0) {
             app_cfg.gpu_memory_budget_bytes = (uint64_t)std::atoll(argv[i] + 17) * 1024ull * 1024ull;
+        } else if (std::strncmp(argv[i], "--fstop=", 8) == 0) {
+            cine_fstop = (float)std::atof(argv[i] + 8);
+        } else if (std::strncmp(argv[i], "--focal-mm=", 11) == 0) {
+            cine_focal_mm = (float)std::atof(argv[i] + 11);
+        } else if (std::strncmp(argv[i], "--letterbox=", 12) == 0) {
+            letterbox_aspect = (float)std::atof(argv[i] + 12);
+        } else if (std::strncmp(argv[i], "--grain=", 8) == 0) {
+            film_grain = (float)std::atof(argv[i] + 8);
+        } else if (std::strncmp(argv[i], "--ca=", 5) == 0) {
+            chromatic_aberration = (float)std::atof(argv[i] + 5);
+        } else if (std::strncmp(argv[i], "--export-shot=", 14) == 0) {
+            export_dir = argv[i] + 14;
+            export_active = 1;
+        } else if (std::strncmp(argv[i], "--export-frames=", 16) == 0) {
+            export_frames = std::atoi(argv[i] + 16);
+        } else if (std::strncmp(argv[i], "--export-fps=", 13) == 0) {
+            export_fps = (float)std::atof(argv[i] + 13);
+        } else if (std::strncmp(argv[i], "--accumulate=", 13) == 0) {
+            export_accum = std::atoi(argv[i] + 13);
         } else if (std::strncmp(argv[i], "--bench-seconds=", 16) == 0) {
             app_cfg.bench_seconds = std::atof(argv[i] + 16);
         } else if (std::strncmp(argv[i], "--backend=", 10) == 0) {
@@ -1453,6 +1607,20 @@ int main(int argc, char** argv) {
     state.dynres_target_ms = dynres_target_ms;
     state.taa_off = taa_off;
     state.render_scale = render_scale;
+    state.cine_fstop = cine_fstop;
+    state.cine_focal_mm = cine_focal_mm;
+    state.letterbox_aspect = letterbox_aspect;
+    state.film_grain = film_grain;
+    state.chromatic_aberration = chromatic_aberration;
+    state.export_active = export_active;
+    state.export_frames = export_frames > 0 ? export_frames : 1;
+    state.export_accum = export_accum > 0 ? export_accum : 1;
+    state.export_fps = export_fps;
+    state.export_dir = export_dir;
+    if (export_active) {
+        state.bench_mode = 1; /* fixed tour clock, no manual input */
+        state.show_hud = 0;
+    }
 
     const SageResult r = sage_app_run(app, bistro_init, bistro_frame, bistro_shutdown, &state);
     sage_app_destroy(app);

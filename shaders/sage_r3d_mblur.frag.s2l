@@ -1,0 +1,103 @@
+/*
+ * M23 per-object motion blur from the M22 motion stage. Fullscreen pass over
+ * the temporally resolved scene; specification is
+ * sage_r3d_motion_blur_reference() in src/sage_r3d_cinematic.c. Keep the two
+ * in step.
+ *
+ *  1. Velocity at the pixel: per-object motion where the M22 target covers the
+ *     surface, camera reprojection from depth elsewhere.
+ *  2. Tile-max / neighbour-max: the largest velocity within a +/-2 texel tile
+ *     defines the streak (avoids strobing on fast edges).
+ *  3. Integrate shutter_angle/360 of the frame along the streak with a
+ *     per-pixel dithered Reeves-Hinshaw cone (10 taps).
+ */
+@s2l_ubo(0, SageUbo0) {
+    mat4 reproj; /* prev_view_proj * inverse(view_proj), unjittered */
+    vec4 p0;     /* xy = output size (px), zw = render size (px) */
+    vec4 p1;     /* x = near plane, y = far plane, z = GL depth, w = shutter scale */
+    vec4 p2;     /* x = max blur (px), y = frame index, z = per-object motion bound */
+    vec4 p3;     /* xy = color uv scale */
+} mb;
+
+@s2l_tex2d(1, u_color)  /* Resolved HDR color (output resolution) */
+@s2l_tex2d(2, u_depth)  /* Stored D32F scene depth, render sub-rect */
+@s2l_tex2d(3, u_motion) /* Per-object motion: rg = prev_uv - cur_uv, b = view depth, a = 1 */
+
+@s2l_in(0, vec2, v_uv)
+@s2l_frag_out(0, vec4, out_color)
+
+float linear_depth(float raw) {
+    float n = mb.p1.x;
+    float f = mb.p1.y;
+    if (raw >= 0.99999) return f;
+    if (mb.p1.z > 0.5) {
+        float ndc = raw * 2.0 - 1.0;
+        return (2.0 * n * f) / max(f + n - ndc * (f - n), 1e-4);
+    }
+    return (n * f) / max(f - raw * (f - n), 1e-4);
+}
+
+vec2 velocity_at(ivec2 t, vec2 uv) {
+    ivec2 rmax = ivec2(mb.p0.zw) - ivec2(1);
+    t = clamp(t, ivec2(0), rmax);
+    float raw = texelFetch(u_depth, t, 0).r;
+    float ndc_z = (mb.p1.z > 0.5) ? raw * 2.0 - 1.0 : raw;
+    vec4 prev = mb.reproj * vec4(uv * 2.0 - 1.0, ndc_z, 1.0);
+    float pw = (abs(prev.w) < 1e-6) ? 1e-6 : prev.w;
+    vec2 mot = (prev.xy / pw) * 0.5 + 0.5 - uv;
+    if (mb.p2.z > 0.5) {
+        vec4 mv = texelFetch(u_motion, t, 0);
+        float lin = linear_depth(raw);
+        if (mv.a > 0.5 && abs(mv.b - lin) <= 0.02 * lin + 0.05) mot = mv.rg;
+    }
+    return mot;
+}
+
+float len_px(vec2 mot) {
+    vec2 p = mot * mb.p0.xy;
+    return sqrt(dot(p, p));
+}
+
+float hash(uint x, uint y, uint frame) {
+    float fx = float(x & 1023u) + float(frame & 1023u) * 37.0;
+    float fy = float(y & 1023u) + float(frame & 1023u) * 17.0;
+    float s = sin(fx * 12.9898 + fy * 78.233) * 43758.5453;
+    return s - floor(s);
+}
+
+void main() {
+    vec2 uv = (floor(v_uv * mb.p0.xy) + 0.5) / mb.p0.xy;
+    ivec2 t = clamp(ivec2(floor(uv * mb.p0.zw)), ivec2(0), ivec2(mb.p0.zw) - ivec2(1));
+
+    vec2 best = velocity_at(t, uv);
+    float best_len = len_px(best);
+    ivec2 offs[4] = ivec2[4](ivec2(-2, 0), ivec2(2, 0), ivec2(0, -2), ivec2(0, 2));
+    for (int i = 0; i < 4; ++i) {
+        ivec2 nt = clamp(t + offs[i], ivec2(0), ivec2(mb.p0.zw) - ivec2(1));
+        vec2 nuv = (vec2(nt) + 0.5) / mb.p0.zw;
+        vec2 nm = velocity_at(nt, nuv);
+        float nl = len_px(nm);
+        if (nl > best_len) { best = nm; best_len = nl; }
+    }
+
+    float len = clamp(best_len * mb.p1.w, 0.0, mb.p2.x);
+    if (len < 0.75) {
+        out_color = vec4(max(texture(u_color, uv * mb.p3.xy).rgb, vec3(0.0)), 1.0);
+        return;
+    }
+    vec2 dir_px = best * mb.p0.xy;
+    float inv = 1.0 / max(length(dir_px), 1e-6);
+    vec2 dir = dir_px * inv;
+    float dither = hash(uint(t.x), uint(t.y), uint(mb.p2.y));
+
+    vec3 acc = vec3(0.0);
+    float wsum = 0.0;
+    for (int i = 0; i < 10; ++i) {
+        float phase = (float(i) + dither) / 10.0 - 0.5;
+        float w = 1.0 - abs(phase) * 2.0;
+        vec2 suv = uv + dir * len * phase / mb.p0.xy;
+        acc += max(texture(u_color, suv * mb.p3.xy).rgb, vec3(0.0)) * w;
+        wsum += w;
+    }
+    out_color = vec4(acc / max(wsum, 1e-6), 1.0);
+}

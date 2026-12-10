@@ -64,6 +64,14 @@ typedef struct SageSeqCamKey {
     float position[3];
     float target[3];
     float fov_y_degrees;
+    /* M23 physical lens, interpolated with the same smooth Hermite ease as the
+     * pose. Zero keeps the legacy pinhole value at that key. */
+    float focal_length_mm;
+    float sensor_height_mm;
+    float f_stop;
+    float focus_distance_m;  /* keyed focus pulls = rack focus */
+    float shutter_angle_deg;
+    float exposure_multiplier;
 } SageSeqCamKey;
 
 typedef struct SageSeqCue {
@@ -149,6 +157,11 @@ void sage_seq_update(SageSequencer* seq,
 
 /* Evaluates the interpolated camera at current time; returns 1 if camera track has keys. */
 int32_t sage_seq_eval_camera(const SageSequencer* seq, SageCamera3D* out_camera);
+
+/* M23: evaluates the camera track at an arbitrary timeline time without moving
+ * the playhead. Deterministic (same time -> bit-identical camera), used by
+ * offline shot export. Returns 1 if the track has keys. */
+int32_t sage_seq_eval_camera_at(const SageSequencer* seq, float time_s, SageCamera3D* out_camera);
 
 /* =========================================================================
  * M21 render quality cue track.

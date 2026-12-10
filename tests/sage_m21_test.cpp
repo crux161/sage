@@ -91,6 +91,10 @@ static void test_presets_and_validation() {
     CHECK(kumo.dynamic_resolution && desk.dynamic_resolution);
     CHECK(!cine.dynamic_resolution && !auth.dynamic_resolution); /* deterministic images */
     CHECK(kumo.vram_budget_bytes == SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES);
+    /* M23 cinematic tiers: off on Mali gameplay, half on desktop, full in cut-scenes. */
+    CHECK(kumo.depth_of_field == SAGE_R3D_RES_OFF && kumo.motion_blur == 0u);
+    CHECK(desk.depth_of_field == SAGE_R3D_RES_HALF && desk.motion_blur == 1u);
+    CHECK(cine.depth_of_field == SAGE_R3D_RES_FULL && cine.motion_blur == 1u);
 
     /* Validation: wrong version / NULL rejected */
     SageR3dQualityProfile bad = desk, out;
@@ -99,18 +103,30 @@ static void test_presets_and_validation() {
     CHECK(sage_r3d_quality_validate(&bad, &out, &adj) == SAGE_ERR_ARGUMENT);
     CHECK(sage_r3d_quality_validate(nullptr, &out, &adj) == SAGE_ERR_ARGUMENT);
 
-    /* Unavailable GTAO / SSR and reserved M23-M25 tiers are forced off and reported
-     * (temporal_aa landed in M22 and is exercised by sage_m22_test). */
+    /* Unavailable GTAO / SSR and the reserved M24-M25 tiers are forced off and
+     * reported (temporal_aa landed in M22, DoF/motion blur in M23). */
     bad = desk;
     bad.ambient_occlusion = SAGE_R3D_RES_HALF;
     bad.reflections = SAGE_R3D_RES_FULL;
-    bad.depth_of_field = 1u;
+    bad.probe_gi = 1u;
     bad.decals = 2u;
     CHECK(sage_r3d_quality_validate(&bad, &out, &adj) == SAGE_OK);
-    CHECK(out.ambient_occlusion == 0u && out.reflections == 0u && out.depth_of_field == 0u && out.decals == 0u);
+    CHECK(out.ambient_occlusion == 0u && out.reflections == 0u && out.probe_gi == 0u && out.decals == 0u);
     CHECK((adj & SAGE_R3D_QUALITY_ADJ_AO_UNAVAILABLE) != 0u);
     CHECK((adj & SAGE_R3D_QUALITY_ADJ_SSR_UNAVAILABLE) != 0u);
     CHECK((adj & SAGE_R3D_QUALITY_ADJ_FUTURE_TIER) != 0u);
+
+    /* M23 tiers are live: DoF keeps its tier; motion blur needs the temporal resolve. */
+    bad = desk;
+    bad.depth_of_field = SAGE_R3D_RES_FULL;
+    bad.motion_blur = 0u;
+    CHECK(sage_r3d_quality_validate(&bad, &out, &adj) == SAGE_OK);
+    CHECK(out.depth_of_field == SAGE_R3D_RES_FULL && (adj & SAGE_R3D_QUALITY_ADJ_FUTURE_TIER) == 0u);
+    bad = desk;
+    bad.temporal_aa = SAGE_R3D_TAA_OFF;
+    bad.motion_blur = 1u;
+    CHECK(sage_r3d_quality_validate(&bad, &out, &adj) == SAGE_OK);
+    CHECK(out.motion_blur == 0u && (adj & SAGE_R3D_QUALITY_ADJ_TEMPORAL) != 0u);
 
     /* Range clamps, in place */
     bad = desk;
@@ -628,7 +644,18 @@ static void test_vulkan(const Assets& assets, SageMaterialLib* lib, const SageSk
             CHECK(region_mean_luma(img, W, 0, 0, W, H) > 0.05);
             CHECK(st.quality_reallocations == 0u);
 
-            /* Volumetric pass pins the scale to 1.0 */
+            /* Volumetric pass pins the scale to 1.0. Pin the dynamic-resolution
+             * scale at 0.5 first so the pin is observable regardless of GPU time. */
+            {
+                SageR3dQualityProfile pin = preset(SAGE_R3D_QUALITY_DESKTOP);
+                pin.dynamic_resolution = 1u;
+                pin.render_scale = 0.5f;
+                pin.dynres_min_scale = 0.5f;
+                pin.dynres_max_scale = 0.5f;
+                pin.dynres_target_gpu_ms = 15.0f;
+                CHECK(sage_r3d_set_quality_profile(s.r3d, &pin) == SAGE_OK);
+            }
+            render_frame(s, 0.0f, nullptr);
             int seen_w = 0;
             sage_r3d_set_volumetric_pass(s.r3d, dummy_volumetric, &seen_w);
             render_frame(s, 0.0f, &img);

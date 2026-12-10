@@ -1,0 +1,90 @@
+/*
+ * M23 depth of field: gather bokeh with signed thin-lens circle of confusion
+ * and near/far separation. Fullscreen pass; specification is
+ * sage_r3d_dof_resolve_reference() in src/sage_r3d_cinematic.c. Keep the two
+ * in step.
+ *
+ * The pass runs after the temporal resolve (or the raw scene when TAA is off)
+ * and before the combined post pass, at the profile's depth_of_field tier.
+ *
+ *  1. CoC at the pixel: c = A f |S - Sf| / (S (Sf - f)) on the sensor, in dst px.
+ *  2. Centre tap at full weight.
+ *  3. 16 golden-angle taps inside the centre CoC disc. A tap contributes only
+ *     where its own CoC disc reaches the pixel; background taps never bleed
+ *     over in-focus or near-field pixels (near/far separation).
+ */
+@s2l_ubo(0, SageUbo0) {
+    vec4 p0; /* xy = source color size (px), zw = dst size (px) */
+    vec4 p1; /* xy = color uv scale, zw = depth render size (px) */
+    vec4 p2; /* x = near plane, y = far plane, z = GL depth, w = max CoC radius (dst px) */
+    vec4 p3; /* x = focus distance (m), y = aperture diameter (mm), z = focal length (mm), w = sensor height (mm) */
+} dof;
+
+@s2l_tex2d(1, u_color) /* HDR scene color, content in the top-left sub-rect of its target */
+@s2l_tex2d(2, u_depth) /* Stored D32F scene depth (nearest sampling) */
+
+@s2l_in(0, vec2, v_uv)
+@s2l_frag_out(0, vec4, out_color)
+
+float linear_depth(float raw) {
+    float n = dof.p2.x;
+    float f = dof.p2.y;
+    if (raw >= 0.99999) return f;
+    if (dof.p2.z > 0.5) {
+        float ndc = raw * 2.0 - 1.0;
+        return (2.0 * n * f) / max(f + n - ndc * (f - n), 1e-4);
+    }
+    return (n * f) / max(f - raw * (f - n), 1e-4);
+}
+
+float texel_depth(vec2 uv) {
+    ivec2 size = ivec2(dof.p1.zw);
+    ivec2 t = clamp(ivec2(floor(uv * dof.p1.zw)), ivec2(0), size - ivec2(1));
+    return texelFetch(u_depth, t, 0).r;
+}
+
+vec3 texel_color(vec2 uv) {
+    /* View uv -> content uv inside the target's sub-rect. */
+    vec2 c = clamp(uv * dof.p1.xy, vec2(0.0), dof.p1.xy);
+    return max(texture(u_color, c).rgb, vec3(0.0));
+}
+
+float coc_radius(float depth_m) {
+    float focal = dof.p3.z * 0.001; /* mm -> m */
+    float focus = max(dof.p3.x, 1e-3);
+    float sensor_h = max(dof.p3.w, 1e-3);
+    float denom = depth_m * (focus - focal);
+    if (focus <= focal || depth_m <= 1e-4 || denom <= 1e-6) return 0.0;
+    /* Thin lens in mm: c = A f |S - Sf| / (S (Sf - f)); distances in m. */
+    float coc_mm = dof.p3.y * dof.p3.z * abs(depth_m - focus) / (1000.0 * denom);
+    return clamp(0.5 * (coc_mm / sensor_h) * dof.p0.w, 0.0, dof.p2.w);
+}
+
+void main() {
+    vec2 uv = (floor(v_uv * dof.p0.zw) + 0.5) / dof.p0.zw;
+    float raw = texel_depth(uv);
+    float lin_c = linear_depth(raw);
+    float center_r = coc_radius(lin_c);
+
+    vec3 acc = texel_color(uv);
+    float wsum = 1.0;
+
+    for (int i = 0; i < 16; ++i) {
+        float r = sqrt((float(i) + 0.5) / 16.0);
+        float ang = float(i) * 2.39996323;
+        float off = r * center_r; /* dst pixels */
+        vec2 ouv = uv + vec2(cos(ang) * off / dof.p0.z, sin(ang) * off / dof.p0.w);
+        vec3 c = texel_color(ouv);
+        float tap_lin = linear_depth(texel_depth(ouv));
+        float tap_r = coc_radius(tap_lin);
+
+        /* Near/far separation + disc coverage. */
+        float w = 1.0;
+        if ((center_r < 0.5 || lin_c < dof.p3.x) && tap_lin > lin_c * 1.02) w = 0.0;
+        if (w > 0.0 && tap_r < off - 1.0) w = 0.0;
+
+        acc += c * w;
+        wsum += w;
+    }
+    out_color = vec4(acc / max(wsum, 1e-6), 1.0);
+}

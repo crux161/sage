@@ -93,7 +93,24 @@ typedef struct SageCamera3D {
     float fov_y_degrees;
     float near_plane;
     float far_plane;
+    /* M23 physical lens. All-zero keeps the legacy pinhole camera above. */
+    float focal_length_mm;     /* > 0 (with sensor_height_mm) overrides fov_y_degrees */
+    float sensor_height_mm;    /* 0 = 24.0 (full-frame vertical) when focal_length_mm > 0 */
+    float f_stop;              /* 0 = pinhole (depth of field disengaged); 1.2..22 typical */
+    float focus_distance_m;    /* 0 = auto: distance from position to target */
+    float shutter_angle_deg;   /* 0 = 180; motion blur integrates shutter_angle/360 of the frame */
+    float exposure_multiplier; /* 0 = 1; per-shot exposure applied on top of SagePostConfig3D.exposure */
 } SageCamera3D;
+
+/* M23 physical-lens helpers. Pure, deterministic; zero fields resolve to the legacy defaults. */
+float sage_camera_fov_y_deg(const SageCamera3D* camera);
+float sage_camera_focus_distance_m(const SageCamera3D* camera);
+float sage_camera_exposure_multiplier(const SageCamera3D* camera);
+/* shutter_angle / 360, clamped to [0,1]; 0.5 for the default 180 deg shutter. */
+float sage_camera_shutter_scale(const SageCamera3D* camera);
+/* Signed thin-lens circle-of-confusion diameter in image pixels (negative = near
+ * field). 0 when the camera has no aperture (f_stop = 0) or no focal length. */
+float sage_camera_coc_px(const SageCamera3D* camera, float subject_distance_m, int32_t image_height_px);
 
 typedef struct SageMaterial3D {
     float base_color[4]; /* Linear RGBA */
@@ -130,6 +147,10 @@ typedef struct SagePostConfig3D {
     float bloom_strength;  /* Default 0.28 */
     float saturation;      /* Color grading saturation, default 1.06 */
     float vignette;        /* Default 0.18 */
+    /* M23 lens & framing, folded into the combined post pass (no extra pass). */
+    float chromatic_aberration; /* 0 = off; radial RGB split growing to ~3 px at the corner at 1080p */
+    float film_grain;           /* 0 = off; 0..1 luma-weighted temporal grain */
+    float letterbox_aspect;     /* 0 = off; e.g. 2.39 letterboxes the frame to that width/height */
 } SagePostConfig3D;
 
 /* M17 Two-Tier Subsurface Scattering mode (runtime switchable). */
@@ -214,6 +235,10 @@ typedef struct SageRender3DStats {
     uint32_t taa_history_resets;     /* Cumulative history restarts */
     uint32_t motion_objects;         /* Items drawn into the per-object motion target this frame */
     float jitter_px[2];              /* Sub-pixel jitter applied this frame, in internal-resolution pixels */
+    /* M23 cinematic post */
+    int32_t dof_active;              /* 1 when this frame ran the depth-of-field gather */
+    int32_t motion_blur_active;      /* 1 when this frame ran the motion-blur reconstruction */
+    float dof_coc_scale_px;          /* Circle-of-confusion scale used by the DoF pass, at the pass resolution */
 } SageRender3DStats;
 
 /* Optional shader bundle loaded from SAGEPAK2 via SageAssetManager. */
@@ -248,6 +273,10 @@ typedef struct SageRender3DShaders {
     SageShaderAssetView taa_fs;      /* "shaders/r3d_taa.frag" (fullscreen, uses blur_vs) */
     SageShaderAssetView velocity_vs; /* "shaders/r3d_velocity.vert" */
     SageShaderAssetView velocity_fs; /* "shaders/r3d_velocity.frag" */
+    /* Optional M23 cinematic post shaders (zero = DoF / motion blur unavailable;
+     * the profile tiers validate off). Both are fullscreen passes using blur_vs. */
+    SageShaderAssetView dof_fs;      /* "shaders/r3d_dof.frag" */
+    SageShaderAssetView mblur_fs;    /* "shaders/r3d_mblur.frag" */
 } SageRender3DShaders;
 
 /* =========================================================================
@@ -262,7 +291,7 @@ typedef struct SageRender3DShaders {
  * and dynamic-resolution steps allocate nothing and build no pipelines (every
  * pipeline is created up front in sage_r3d_create()).
  * =========================================================================*/
-#define SAGE_R3D_QUALITY_PROFILE_VERSION 2u /* 2 = M22 temporal fields */
+#define SAGE_R3D_QUALITY_PROFILE_VERSION 3u /* 3 = M23 cinematic post fields */
 #define SAGE_R3D_QUALITY_NAME_CAPACITY 32u
 #define SAGE_R3D_RENDER_SCALE_MIN 0.25f
 #define SAGE_R3D_DYNRES_SCALE_STEP 0.05f
@@ -296,7 +325,7 @@ typedef enum SageR3dQualityAdjust {
     SAGE_R3D_QUALITY_ADJ_RANGE = 1u << 0,         /* A value was clamped into its valid range */
     SAGE_R3D_QUALITY_ADJ_AO_UNAVAILABLE = 1u << 1, /* GTAO is not implemented yet: forced OFF */
     SAGE_R3D_QUALITY_ADJ_SSR_UNAVAILABLE = 1u << 2, /* SSR is not implemented yet: forced OFF */
-    SAGE_R3D_QUALITY_ADJ_FUTURE_TIER = 1u << 3,    /* An unlanded M23-M25 tier (or FSR 2) was requested */
+    SAGE_R3D_QUALITY_ADJ_FUTURE_TIER = 1u << 3,    /* An unlanded M24-M25 tier (or FSR 2) was requested */
     SAGE_R3D_QUALITY_ADJ_TEMPORAL = 1u << 4        /* Upscaler/motion settings made consistent with temporal_aa */
 } SageR3dQualityAdjust;
 
@@ -351,9 +380,10 @@ typedef struct SageR3dQualityProfile {
     uint32_t temporal_aa; /* SageR3dTemporalAA */
     uint32_t upscaler;    /* SageR3dUpscaler; TAAU needs temporal_aa */
 
-    /* Tiers reserved for M23-M25. Must stay 0 (off) until those milestones land. */
-    uint32_t depth_of_field;
-    uint32_t motion_blur;
+    /* M23 cinematic post (landed; see the M23 section below). */
+    uint32_t depth_of_field; /* SageR3dResTier of the gather pass; requires a physical camera f_stop > 0 */
+    uint32_t motion_blur;    /* 0 = off, 1 = on; needs temporal_aa (runs on the resolved output) */
+    /* Tiers reserved for M24-M25. Must stay 0 (off) until those milestones land. */
     uint32_t probe_gi;
     uint32_t decals;
 
@@ -451,6 +481,13 @@ SageResult sage_r3d_submit_motion(SageRender3D* r3d, const SageTransform* prev_t
 /* Restarts the temporal history on the next frame (camera cuts, teleports). */
 void sage_r3d_reset_temporal_history(SageRender3D* r3d);
 
+/* M23 offline-shot determinism: overrides the temporal frame seed used by the
+ * TAA jitter phase, the motion-blur dither and the film grain, so a shot
+ * re-rendered from the same state produces identical frames regardless of how
+ * many frames the host rendered before. `seed` < 0 restores the internal
+ * counters (interactive default). */
+void sage_r3d_set_frame_seed(SageRender3D* r3d, int32_t seed);
+
 /* Forces a sub-pixel offset (internal-resolution pixels) on frames without TAA;
  * used to build supersampled references. enabled = 0 clears it. */
 void sage_r3d_set_subpixel_offset(SageRender3D* r3d, int32_t enabled, float x_px, float y_px);
@@ -499,6 +536,70 @@ SageResult sage_r3d_taa_resolve_reference(const SageR3dTaaReferenceInput* in, fl
 
 /* Column-major 4x4 helpers used by the temporal path (exposed for hosts/tests). */
 int sage_mat4_inverse(const SageMat4* m, SageMat4* out);
+
+/* =========================================================================
+ * M23 Cinematic Post: Depth of Field & Per-Object Motion Blur
+ *
+ * Pipeline order per frame: scene HDR -> [M22 TAA resolve] -> [motion blur]
+ * -> [depth of field] -> combined post pass (lens effects folded in).
+ *
+ * Depth of field engages only with a physical camera (f_stop > 0 and a focal
+ * length); it is a single gather pass at the profile's depth_of_field tier
+ * (OFF / QUARTER / HALF / FULL of the output). Samples use the signed thin-lens
+ * circle of confusion, a golden-angle disc, and near/far separation: a tap
+ * contributes only where its own CoC disc reaches the pixel, and background
+ * taps are rejected over in-focus or near-field pixels.
+ *
+ * Motion blur reconstructs velocity per pixel from the M22 motion stage
+ * (per-object vectors where the target covers the surface, camera reprojection
+ * from depth elsewhere), takes the neighbourhood maximum per tile, and
+ * integrates `shutter_angle / 360` of the frame along the vector with a
+ * dithered Reeves-Hinshaw cone. It requires the temporal resolve, which owns
+ * the resolved frame it blurs.
+ *
+ * Both references below are the specification of shaders/sage_r3d_dof.frag.s2l
+ * and shaders/sage_r3d_mblur.frag.s2l: same steps in the same order, pure C99,
+ * deterministic. Row 0 of every image is uv.y = 0.
+ * =========================================================================*/
+typedef struct SageR3dDofReferenceInput {
+    const float* color;   /* src_w x src_h RGBA scene HDR */
+    const float* depth;   /* src_w x src_h raw depth; NULL = far plane everywhere */
+    int32_t src_w, src_h;
+    int32_t dst_w, dst_h; /* pass resolution (the profile tier over the output) */
+    float focus_m;        /* resolved focus distance (> 0) */
+    float aperture_mm;    /* entrance pupil diameter: focal_mm / f_stop */
+    float focal_mm;
+    float sensor_height_mm;
+    float near_plane, far_plane;
+    int32_t gl_depth;     /* 1 = raw depth from GL [-1,1] NDC, 0 = Vulkan [0,1] */
+    float max_radius_px;  /* CoC radius clamp at dst resolution */
+} SageR3dDofReferenceInput;
+
+/* Writes dst_w x dst_h RGBA HDR (alpha = 1). */
+SageResult sage_r3d_dof_resolve_reference(const SageR3dDofReferenceInput* in, float* out_rgba);
+
+typedef struct SageR3dMotionBlurReferenceInput {
+    const float* color;  /* out_w x out_h RGBA resolved scene (alpha ignored) */
+    const float* depth;  /* render_w x render_h raw depth; NULL = far plane everywhere */
+    const float* motion; /* render_w x render_h RGBA: rg = prev_uv - cur_uv, b = view depth,
+                          * a = 1; NULL or a < 0.5 selects camera reprojection */
+    int32_t render_w, render_h;
+    int32_t out_w, out_h;
+    float reproj[16];    /* prev_view_proj * inverse(view_proj), column-major, unjittered */
+    float near_plane, far_plane;
+    int32_t gl_depth;
+    float shutter_scale; /* shutter_angle / 360 in [0,1] */
+    float max_blur_px;   /* blur length clamp at out resolution */
+    uint32_t frame_index;
+} SageR3dMotionBlurReferenceInput;
+
+/* Writes out_w x out_h RGBA HDR (alpha = 1). */
+SageResult sage_r3d_motion_blur_reference(const SageR3dMotionBlurReferenceInput* in, float* out_rgba);
+
+/* The M22 motion target's layout, for hosts reusing it (see SageR3dTemporalView). */
+float sage_r3d_motion_blur_length_px(float velocity_uv_x, float velocity_uv_y,
+                                     int32_t width, int32_t height,
+                                     float shutter_scale, float max_blur_px);
 
 /* NULL disables the M20 volumetric pass and restores the direct HDR -> post path. */
 void sage_r3d_set_volumetric_pass(SageRender3D* r3d,

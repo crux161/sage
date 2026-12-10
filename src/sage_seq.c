@@ -408,33 +408,45 @@ void sage_seq_update(SageSequencer* seq, float dt_seconds,
     seq_sync_quality(seq);
 }
 
-int32_t sage_seq_eval_camera(const SageSequencer* seq, SageCamera3D* out_camera) {
+static int32_t seq_eval_camera_at(const SageSequencer* seq, float time_s, SageCamera3D* out_camera) {
     if (!seq || !out_camera || seq->cam_key_count == 0u) return 0;
     *out_camera = sage_r3d_camera_default();
 
-    if (seq->cam_key_count == 1u || seq->time_s <= seq->cam_keys[0].time_s) {
+    if (seq->cam_key_count == 1u || time_s <= seq->cam_keys[0].time_s) {
         const SageSeqCamKey* k = &seq->cam_keys[0];
         memcpy(out_camera->position, k->position, sizeof(float) * 3u);
         memcpy(out_camera->target, k->target, sizeof(float) * 3u);
         out_camera->fov_y_degrees = k->fov_y_degrees > 10.0f ? k->fov_y_degrees : 55.0f;
+        out_camera->focal_length_mm = k->focal_length_mm;
+        out_camera->sensor_height_mm = k->sensor_height_mm;
+        out_camera->f_stop = k->f_stop;
+        out_camera->focus_distance_m = k->focus_distance_m;
+        out_camera->shutter_angle_deg = k->shutter_angle_deg;
+        out_camera->exposure_multiplier = k->exposure_multiplier;
         return 1;
     }
-    if (seq->time_s >= seq->cam_keys[seq->cam_key_count - 1u].time_s) {
+    if (time_s >= seq->cam_keys[seq->cam_key_count - 1u].time_s) {
         const SageSeqCamKey* k = &seq->cam_keys[seq->cam_key_count - 1u];
         memcpy(out_camera->position, k->position, sizeof(float) * 3u);
         memcpy(out_camera->target, k->target, sizeof(float) * 3u);
         out_camera->fov_y_degrees = k->fov_y_degrees > 10.0f ? k->fov_y_degrees : 55.0f;
+        out_camera->focal_length_mm = k->focal_length_mm;
+        out_camera->sensor_height_mm = k->sensor_height_mm;
+        out_camera->f_stop = k->f_stop;
+        out_camera->focus_distance_m = k->focus_distance_m;
+        out_camera->shutter_angle_deg = k->shutter_angle_deg;
+        out_camera->exposure_multiplier = k->exposure_multiplier;
         return 1;
     }
 
     uint32_t idx = 0u;
-    while (idx + 1u < seq->cam_key_count && seq->cam_keys[idx + 1u].time_s < seq->time_s) {
+    while (idx + 1u < seq->cam_key_count && seq->cam_keys[idx + 1u].time_s < time_s) {
         idx++;
     }
     const SageSeqCamKey* a = &seq->cam_keys[idx];
     const SageSeqCamKey* b = &seq->cam_keys[idx + 1u];
     float span = b->time_s - a->time_s;
-    float u = (span > 1e-5f) ? ((seq->time_s - a->time_s) / span) : 0.0f;
+    float u = (span > 1e-5f) ? ((time_s - a->time_s) / span) : 0.0f;
     if (u < 0.0f) u = 0.0f; else if (u > 1.0f) u = 1.0f;
     /* Smooth cubic Hermite ease-in/out for cinematic camera glide */
     float s = u * u * (3.0f - 2.0f * u);
@@ -445,7 +457,27 @@ int32_t sage_seq_eval_camera(const SageSequencer* seq, SageCamera3D* out_camera)
     float fa = a->fov_y_degrees > 10.0f ? a->fov_y_degrees : 55.0f;
     float fb = b->fov_y_degrees > 10.0f ? b->fov_y_degrees : 55.0f;
     out_camera->fov_y_degrees = fa + (fb - fa) * s;
+    /* M23 physical lens: rack focus and dolly zoom interpolate with the pose. */
+    out_camera->focal_length_mm =
+        a->focal_length_mm + (b->focal_length_mm - a->focal_length_mm) * s;
+    out_camera->sensor_height_mm =
+        a->sensor_height_mm + (b->sensor_height_mm - a->sensor_height_mm) * s;
+    out_camera->f_stop = a->f_stop + (b->f_stop - a->f_stop) * s;
+    out_camera->focus_distance_m =
+        a->focus_distance_m + (b->focus_distance_m - a->focus_distance_m) * s;
+    out_camera->shutter_angle_deg =
+        a->shutter_angle_deg + (b->shutter_angle_deg - a->shutter_angle_deg) * s;
+    out_camera->exposure_multiplier =
+        a->exposure_multiplier + (b->exposure_multiplier - a->exposure_multiplier) * s;
     return 1;
+}
+
+int32_t sage_seq_eval_camera(const SageSequencer* seq, SageCamera3D* out_camera) {
+    return seq ? seq_eval_camera_at(seq, seq->time_s, out_camera) : 0;
+}
+
+int32_t sage_seq_eval_camera_at(const SageSequencer* seq, float time_s, SageCamera3D* out_camera) {
+    return seq_eval_camera_at(seq, time_s, out_camera);
 }
 
 /* =========================================================================

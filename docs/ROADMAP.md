@@ -144,7 +144,7 @@ pins down concrete requirements that shape M1–M4:
 | AI, Navigation & Population (`sage_ai`) | **M10 scoped implementation complete** — navigation, utility behavior and ambient population; production-scale upgrades in M49 |
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` rendering and the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
-| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23–M30 planned** |
+| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24–M30 planned** |
 | Production capability & shipping qualification | **M31–M60 planned** — assessed below; no engine-wide parity claim |
 
 ## RAGE feature map
@@ -1038,26 +1038,95 @@ switch-in frames of 1.00–1.31×.
    Bistro's swapchain demo has no offscreen readback mode yet. KUMO-in-128 MiB on
    Bistro remains the M21 gap (M45 streaming).
 
-#### M23 — Physical Camera, Cinematic Post & Offline Shot Export
+#### M23 — Physical Camera, Cinematic Post & Offline Shot Export ✅ (2026-12-09)
 
-- [ ] **Physical camera in `SageCamera3D`:** focal length, sensor size,
-      f-stop, focus distance, shutter angle and per-shot exposure, all keyable
-      on `sage_seq` camera tracks (rack focus, dolly zoom).
-- [ ] **Depth of field:** gather-based bokeh with near/far separation; off in
-      `KUMO_G610` gameplay, half resolution in `DESKTOP`, full in `CINEMATIC`.
-- [ ] **Per-object motion blur** from M22 vectors (tile-max / neighbor-max
-      reconstruction).
-- [ ] **Lens & framing:** vignette, chromatic aberration, film grain and
-      letterbox, folded into the combined post pass to avoid extra passes on
-      tile-based GPUs.
-- [ ] **Offline shot export:** `sage_seq` plays a shot deterministically and
-      writes frames. Optional N-subframe accumulation gives reference motion
-      blur and DoF; an optional `sage_rt` path-traced output serves trailers.
+- [x] **Physical camera in `SageCamera3D` ([sage_render3d.h](../include/sage/sage_render3d.h)):**
+      focal length, sensor height, f-stop, focus distance (0 = track the
+      look-at target), shutter angle and a per-shot exposure multiplier, all
+      keyable on `SageSeqCamKey` tracks with the same smooth Hermite pose ease
+      (rack focus, dolly zoom). `sage_camera_fov_y_deg()` resolves focal length
+      over `fov_y_degrees`; `sage_camera_coc_px()` is the thin-lens CoC used by
+      both the GPU pass and the C reference; `sage_seq_eval_camera_at()`
+      evaluates the camera track at an arbitrary time without moving the
+      playhead, so offline export is deterministic.
+- [x] **Depth of field ([sage_r3d_dof.frag.s2l](../shaders/sage_r3d_dof.frag.s2l)):**
+      one gather pass between the temporal resolve and the combined post pass,
+      tiers `OFF` / `QUARTER` / `HALF` / `FULL` (`KUMO_G610` off, `DESKTOP`
+      half, `CINEMATIC` full). Signed per-pixel CoC radius from the physical
+      lens, 16 golden-angle disc taps, and near/far separation: a tap
+      contributes only where its own CoC disc reaches the pixel, and
+      background taps never bleed over in-focus or near-field pixels. Requires
+      an aperture (`f_stop > 0`); pinhole cameras skip the pass entirely.
+- [x] **Per-object motion blur ([sage_r3d_mblur.frag.s2l](../shaders/sage_r3d_mblur.frag.s2l)):**
+      per-pixel velocity from the M22 motion stage (the per-object target where
+      it covers the surface, camera reprojection from depth elsewhere),
+      ±2-texel neighbour-max reconstruction, and a 10-tap per-pixel dithered
+      Reeves-Hinshaw cone integrating `shutter_angle / 360` of the frame. It
+      reconstructs the temporally resolved frame, so the profile requires TAA.
+- [x] **Lens & framing folded into the combined post pass:** chromatic
+      aberration (radial R/B split before tonemapping), luma-weighted temporal
+      film grain, letterbox to a target aspect, on top of the existing
+      vignette — no extra pass on tile-based GPUs.
+- [x] **Offline shot export:** `sage_bistro_demo --export-shot=<dir>` renders
+      fixed-rate frames offscreen and writes PPM, with `--accumulate=N`
+      averaging N subframes across the 180-degree shutter interval for
+      reference motion blur and DoF. `sage_r3d_dof_resolve_reference()` and
+      `sage_r3d_motion_blur_reference()` are step-for-step C specifications of
+      the shaders (golden images and analytic checks).
 
 **Exit:** a scripted Bistro cut-scene with rack focus and a moving vehicle
 plays in real time under `CINEMATIC`; the same shot exported with 64-subframe
-accumulation is the reference, and the real-time frames reach ≥ 28 dB against
+accumulation is the reference, and the real-time frames reach >= 28 dB against
 it.
+
+**M23 evidence (Apple M4 Pro, MoltenVK; 2026-12-09):** `sage_m23_test` passes within
+the **47/47 CTest** suite together with `sage_boundary_check`,
+`sage_sdk_smoke_test` (regenerated SDK zip) and the KUMO sandbox build test.
+Live Mali/KUMO-QEMU execution of the new GPU passes was not part of this run
+(see gaps).
+
+| Check | Result |
+| --- | --- |
+| Camera model: focal/fov/sensor round trips, focus resolution, shutter, exposure | exact within 1e-4 |
+| Thin-lens CoC at 2x the focus distance | matches the closed form within 1 % |
+| DoF reference (3-band 128x192 scene, f/1.4, focus 3 m, far 30 m) | in-focus and near bands stay sharp (MAE < 0.02 / 0.06), the far edge blurs over the predicted CoC, near/far separation holds, reruns bit-identical |
+| Motion-blur reference: per-object / camera reprojection / zero motion | streak 1.00 -> 0.93/0.73/0.47/0.27 over the predicted ~5 px; constant background unchanged; zero-motion passthrough < 1e-4 MAE; reruns bit-identical |
+| `sage_seq` physical keys | rack focus 2 -> 6 m, dolly zoom 35 -> 85 mm, f-stop/shutter/exposure mid-points; `sage_seq_eval_camera_at()` bit-identical to playhead evaluation without moving it |
+| Profile v3 | DoF OFF/HALF/FULL and MB off/on per preset; MB without TAA adjusts to off (`ADJ_TEMPORAL`); DoF/MB targets counted in the budget |
+| Reserved CINEMATIC switching including DoF+MB targets | 8+ switches, 0 reallocations |
+| GPU DoF (CINEMATIC, f/1.2, focus 1 m) | floor detail 0.0070 vs 0.0123 sharp (0.57x); `stats.dof_active`, CoC scale 3.26 px |
+| GPU motion-blur trail vs no-MB | 0.00296 MAE in the trail band; `stats.motion_blur_active`, 1 motion object |
+| Lens post | letterbox bars pure black at 2.0:1; CA raises floor |R-B| from 528 to 4599 with zero centre split; grain adds luma-weighted variance |
+| **Scripted shot: real-time CINEMATIC (TAA+DoF+MB) vs 64-subframe accumulated reference (DoF, no TAA/MB)** | **36.9 / 35.5 / 32.5 / 32.8 dB; mean 34.4, worst 32.5 >= 28 dB** |
+| Same comparison on the Bistro cut-scene export (960x540, frames 2-7) | **30.6-31.5 dB, mean 31.1, worst 30.6 >= 28 dB** |
+| Bistro exterior, `--quality=cinematic --fstop=2.8 --bench-seconds=8` (1280x720) | ~96 fps avg, p50 10.19 ms, GPU 9.09 ms, 136.2 MiB targets; TAA on with DoF and motion blur on |
+
+The offline export (`sage_bistro_demo --export-shot=<dir> --accumulate=N`, PPM) is
+deterministic: with the shot clock (`sage_r3d_set_frame_seed()`), a frozen sky and a
+camera-cut on the first frame, reruns are bit-identical, and the real-time run of
+the same 8-frame Bistro shot reaches the PSNR above against its 64-subframe
+accumulation.
+
+**Gaps found and recorded:**
+1. The Bistro tour's "rack focus" is autofocus on the moving tour target; explicit
+   keyed focus pulls exist on `sage_seq` camera tracks and are covered by
+   `sage_m23_test`, but the Bistro scene has no authored focus keys.
+2. DoF is one gather pass with a per-pixel CoC; there is no tile-max CoC
+   prefilter, so very thin out-of-focus geometry can shimmer at its edges.
+3. Motion blur integrates straight-line velocity over the shutter (no curved
+   paths or rolling shutter). Per-object vectors exist only for items submitted
+   with `sage_r3d_submit_motion()`; everything else uses camera reprojection
+   from depth, which covers static-world parallax but not unsubmitted movers.
+4. The 64-subframe reference disables TAA and analytic motion blur per subframe;
+   subframe averaging also provides anti-aliasing, so the comparison includes
+   AA differences (intended for a ground-truth shot).
+5. The new GPU passes were verified on Apple M4 Pro (MoltenVK) only; the
+   `KUMO_G610` preset keeps both stages off. The code is C99 and the shaders
+   compile to SPIR-V/ESSL310, but no Mali or KUMO-QEMU execution of the DoF/MB
+   passes was run this milestone.
+6. A profile cannot express "motion blur without TAA" by design: the blur
+   reconstructs the resolved frame. `--no-taa` gives the same tiers without the
+   temporal resolve for reference rendering.
 
 #### M24 — Indirect Lighting: Baked Probe GI & Reflection Probes
 
