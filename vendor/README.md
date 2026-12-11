@@ -20,6 +20,7 @@ with their code and update the revision below when refreshing a snapshot.
 | `bc7enc_rdo/` | <https://github.com/richgel999/bc7enc_rdo> | `b9438627eef73a1157e84201b6fa6eb2ffd6d9f0` | Public Domain / MIT | Host (`sage_pack`) |
 | `astc-encoder/` | <https://github.com/ARM-software/astc-encoder> | `81e5c226290870dfdb64dda428837326b7a671f8` | Apache-2.0 | Host (`sage_pack`) |
 | `vibrant/` | <https://github.com/crux161/vibrant> | `60efcbbd21765b4cec6baee5c2fa836d0ac1dd7e` (M5) | Apache-2.0 | Runtime (`.vbr` tier-3, `SAGE_ENABLE_VIBRANT`) + Host (`.vbr` cook) |
+| `raylib/` | <https://github.com/raysan5/raylib> | Prebuilt `libraylib.a`; build revision not recorded (`resources/examples/raylib` gitlink pins `914034f1880b53e8c861a7dc68762e7655f2192d`) | zlib | Reference only (not linked by the CMake build) |
 
 ## Notes
 
