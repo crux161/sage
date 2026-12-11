@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * SAGE M26 Incompressible Flow Reference & Numerical Contracts.
+ * SAGE M26 flow reference and M27 pressure solver portfolio.
  *
  * A pure-C99 CPU reference for single-phase, constant-density, incompressible
  * Navier-Stokes flow, and the numerical contract every production fluid
@@ -58,9 +58,9 @@
  *     six of their faces. Backtraces and interpolants that reach a closed face
  *     or a solid cell read the zero velocity stored there; scalar ghost values
  *     clamp to the nearest fluid cell (zero-gradient extrapolation).
- *   - Disconnected fluid regions are supported: each is projected with its own
- *     solvability handling through the global mean-gauge removal (documented;
- *     per-island gauges are an M27 solver-portfolio concern).
+ *   - Disconnected fluid regions are supported. The M27 portfolio removes the
+ *     compatible RHS mean and fixes the pressure gauge per fluid island.
+ *     The M26 Jacobi reference retains its global mean-gauge behavior.
  *
  * Determinism: the reference is single-threaded and has no global state; equal
  * configs and inputs produce bit-identical steps on the same platform.
@@ -78,6 +78,7 @@ extern "C" {
 #endif
 
 #define SAGE_FLOW_ABI_VERSION 1u
+#define SAGE_FLOW_PRESSURE_SOLVER_ABI_VERSION 1u
 #define SAGE_FLOW_MAX_DIM 256u
 
 typedef enum SageFlowBoundary {
@@ -111,7 +112,7 @@ typedef struct SageFlowConfig {
 
 typedef struct SageFlowStats {
     uint64_t steps;
-    uint32_t pressure_iterations;     /* Jacobi sweeps used by the last step */
+    uint32_t pressure_iterations;     /* Solver iterations used by the last step */
     int32_t pressure_converged;       /* 1 when the normalized residual hit the tolerance */
     float pressure_residual;          /* ||b - Ap|| / ||b||, 0 when ||b|| == 0 */
     float pre_projection_divergence_l2; /* RMS of div u* before the solve, 1/s */
@@ -151,7 +152,8 @@ void sage_flow_destroy(SageFlowGrid *grid);
 SageResult sage_flow_view(SageFlowGrid *grid, SageFlowView *out_view);
 SageResult sage_flow_get_stats(const SageFlowGrid *grid, SageFlowStats *out_stats);
 
-/* Marks a cell solid (blocking all its faces) or fluid. Clears the cell velocity. */
+/* Marks a cell solid (blocking all its faces) or fluid. Invalidates the next
+ * pressure warm start; boundary enforcement clears closed-face velocities. */
 SageResult sage_flow_set_solid_cell(SageFlowGrid *grid, uint32_t x, uint32_t y, uint32_t z,
                                     int32_t solid);
 
@@ -181,6 +183,67 @@ typedef struct SageFlowPressureReport {
     float residual;      /* final ||b - A p|| / ||b|| (0 when ||b|| == 0) */
     int32_t converged;   /* 1 when the residual reached the configured tolerance */
 } SageFlowPressureReport;
+
+/* M27 pressure portfolio. All methods solve the same M26 MAC-grid Laplacian.
+ * FFT is restricted to power-of-two periodic boxes without solid cells or
+ * coefficient arrays. The iterative methods accept wall, periodic, weighted
+ * and disconnected fluid regions.
+ * A tolerance is required for the portfolio; cap/stagnation are failures.
+ * Sweep order is row-major (x fastest), red then black for RBGS/SOR. */
+typedef enum SageFlowPressureMethod {
+    SAGE_FLOW_PRESSURE_JACOBI = 0,
+    SAGE_FLOW_PRESSURE_RBGS = 1,
+    SAGE_FLOW_PRESSURE_SOR = 2,
+    SAGE_FLOW_PRESSURE_PCG = 3,
+    SAGE_FLOW_PRESSURE_FFT = 4
+} SageFlowPressureMethod;
+
+typedef struct SageFlowPressureSolverConfig {
+    uint32_t abi_version; /* SAGE_FLOW_PRESSURE_SOLVER_ABI_VERSION */
+    SageFlowPressureMethod method;
+    uint32_t max_iterations; /* 0 selects 400; FFT uses one transform pair */
+    float tolerance; /* relative L2 residual, in (0, 1] */
+    float sor_omega; /* SOR only: (1, 2); 0 uses a grid-size heuristic */
+    uint32_t stagnation_window; /* 0 disables; otherwise successive residual checks */
+    /* Optional face weights for variable-coefficient projection. All three
+     * must be supplied together, in SageFlowView u/v/w order and lengths.
+     * Nonnegative finite values; 0 closes a face. Periodic alias layers must
+     * equal their first layers. Arrays are borrowed until the next set call
+     * or the grid is destroyed. Call set again after changing their contents
+     * to invalidate the warm start. FFT rejects any coefficient arrays. */
+    const float *face_coeff_u;
+    const float *face_coeff_v;
+    const float *face_coeff_w;
+} SageFlowPressureSolverConfig;
+
+typedef struct SageFlowPressureSolveReport {
+    uint32_t abi_version;
+    SageFlowPressureMethod method;
+    uint32_t iterations;
+    float residual; /* ||compatible_rhs - A p|| / ||compatible_rhs|| */
+    int32_t converged;
+    int32_t stagnated;
+    uint64_t topology_epoch;
+    size_t scratch_bytes; /* peak solver scratch allocation */
+    float rhs_removed_l2; /* RMS incompatible island-mean RHS, in RHS units */
+} SageFlowPressureSolveReport;
+
+SageFlowPressureSolverConfig sage_flow_pressure_solver_default(void);
+SageResult sage_flow_pressure_solver_set(SageFlowGrid *grid,
+                                         const SageFlowPressureSolverConfig *config);
+/* Returns SAGE_ERR_NOT_FOUND until set() opts the grid into the portfolio. */
+SageResult sage_flow_pressure_solver_get(const SageFlowGrid *grid,
+                                         SageFlowPressureSolverConfig *out_config);
+SageResult sage_flow_pressure_solve_ex(SageFlowGrid *grid, const float *rhs,
+                                       const float *guess, float *out_pressure,
+                                       const SageFlowPressureSolverConfig *config,
+                                       SageFlowPressureSolveReport *out_report);
+SageResult sage_flow_pressure_apply_ex(SageFlowGrid *grid, const float *pressure_in,
+                                       float *out_ap,
+                                       const SageFlowPressureSolverConfig *config);
+/* Last portfolio solve, including a failed solve inside sage_flow_step(). */
+SageResult sage_flow_pressure_last_report(const SageFlowGrid *grid,
+                                          SageFlowPressureSolveReport *out_report);
 
 /* Iterative damped-Jacobi (omega = 2/3) reference solve of A p = rhs, warm-started from
  * `guess` (may be NULL for zero), writing the solution to out_pressure and a

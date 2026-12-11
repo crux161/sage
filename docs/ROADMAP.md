@@ -144,7 +144,7 @@ pins down concrete requirements that shape M1–M4:
 | AI, Navigation & Population (`sage_ai`) | **M10 scoped implementation complete** — navigation, utility behavior and ambient population; production-scale upgrades in M49 |
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path + M20.5 Vibrant `.vbr` complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` and Vibrant HDDA cinematic rendering with the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
-| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26–M30 planned** |
+| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done; M27 in progress; M28–M30 planned** |
 | Production capability & shipping qualification | **M31–M60 planned** — assessed below; no engine-wide parity claim |
 
 ## RAGE feature map
@@ -1381,7 +1381,7 @@ synthetic per-profile cost table.
 
 ### M26–M30 — Fluid Numerics, Hybrid Liquids & Surface-Water Upgrades
 
-**Status: M26 done (2026-12-10); M27–M30 planned, 2026-12-08.** These milestones upgrade M20's fluid systems and
+**Status: M26 done; M27 in progress (2026-12-10); M28–M30 planned.** These milestones upgrade M20's fluid systems and
 cover the numerical methods that its original scope did not specify. They do
 **not** defer M20's existing exits: the portable CPU/Vulkan liquid solver,
 material-aware liquid rendering, sparse Eulerian fire/smoke with thermal
@@ -1537,12 +1537,35 @@ precision parity: CPU/GPU comparison tolerances and units are part of each test.
 
 #### M27 — Pressure Solver Portfolio & Scalable Projection
 
+**CPU reference slice in progress (2026-12-10):** `sage_flow` now exposes a
+versioned pressure solver configuration and report, with selectable damped
+Jacobi, red–black Gauss–Seidel, SOR, diagonal-preconditioned CG, and a native
+radix-2 FFT. `sage_flow_pressure_solver_set` opts a grid into the portfolio;
+existing M26 grids retain the legacy Jacobi path. The portfolio shares the MAC
+open-face operator, supports nonnegative per-face coefficients, projects each
+disconnected fluid island independently, and reports residual, convergence,
+stagnation, iteration count, topology epoch, and solver scratch bytes. A failed
+step returns `SAGE_ERR_LIMIT` before velocity correction. FFT accepts only
+power-of-two, periodic, uniform-coefficient grids without solids; unsupported
+cases return `SAGE_ERR_UNSUPPORTED`. The SDK manifest lists the new CPU
+capability and leaves GPU methods empty.
+
+The two-color sweeps process parity 0 then parity 1; each color sees all writes
+from the preceding color. Odd-length periodic cycles are rejected because they
+are not two-colorable. Jacobi uses separate read/write arrays and damping 2/3.
+SOR accepts `1 < omega < 2` for the symmetric nonnegative face-weight operator;
+`omega = 0` selects a grid-size estimate capped at 1.9. The estimate is a
+starting point, and the residual gate determines whether a particular scene
+actually converged. PCG uses a diagonal preconditioner and is the portfolio's
+provisional CPU default; the grid's legacy default remains M26 Jacobi until
+explicitly changed.
+
 - [ ] Add a versioned pressure-solver interface sharing M26's operator and
       boundary description. Implement **Jacobi, Red–Black Gauss–Seidel and SOR**
       as selectable, tested paths; document sweep ordering and synchronization.
       Validate relaxation parameters against the operator class rather than
       applying one global SOR constant to all scenes.
-- [ ] Implement an **FFT pressure solver** for uniform, constant-coefficient,
+- [x] Implement an **FFT pressure solver** for uniform, constant-coefficient,
       periodic rectangular domains. Match its Fourier eigenvalues to the chosen
       discrete Laplacian, remove the compatible RHS mean, and fix the zero mode.
       Reject unsupported solid masks, coefficients or boundary conditions
@@ -1552,7 +1575,7 @@ precision parity: CPU/GPU comparison tolerances and units are part of each test.
       path against these baselines for large sparse domains. Select defaults by
       measured time to a common residual and divergence target, not by iterations
       per second. A supported backend need not be the default on every GPU.
-- [ ] Add residual/stagnation monitoring, bounded iteration budgets, warm-start
+- [x] Add residual/stagnation monitoring, bounded iteration budgets, warm-start
       invalidation when topology changes, and explicit failed-solve behavior.
       No high-quality mode may disguise an unconverged pressure field as success.
 
@@ -1564,6 +1587,45 @@ peak RAM/VRAM and p50/p95 timestep costs at increasing resolutions on named
 hardware. KUMO results require actual device execution; cross-compilation alone
 cannot satisfy its performance gate. Audit the chosen FFT implementation and
 all transitive dependencies before including them in permissive core archives.
+
+**M27 CPU evidence (Apple M4 Pro, 24 GiB, macOS 27.0, `RelWithDebInfo`,
+2026-12-10):** `sage_m27_test` passes manufactured pressure in 2D/3D, wall and
+periodic domains, disconnected solid-wall islands, and variable face weights
+including zero-weight splits. FFT's 2D/3D relative pressure error is below
+`1e-5`; rejected combinations, topology invalidation, iteration cap failure,
+and step integration are exercised. `sage_m26_test` also passes after the
+closed-face divergence/operator consistency fix. The FFT is implemented in
+the core without an external FFT dependency.
+
+`sage_m27_test --bench` used five cold pressure solves per case at a shared
+`1e-4` relative residual target. Entries are p50/p95 milliseconds; p95 is the
+highest of five samples. `—` means FFT is inapplicable to walls.
+
+| Grid | Jacobi | RBGS | SOR | PCG | FFT |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32² walls | 17.89/21.24 | 10.29/10.44 | 0.68/0.78 | 0.34/0.41 | — |
+| 64² walls | 279.43/282.06 | 166.01/167.04 | 8.49/8.56 | 2.82/2.85 | — |
+| 128² walls | 4616.85/4626.04 | 2729.59/2740.62 | 175.84/176.49 | 20.48/20.70 | — |
+| 32² periodic | 2.44/2.48 | 1.45/1.49 | 0.70/0.71 | 0.11/0.14 | 0.04/0.04 |
+| 64² periodic | 37.99/38.75 | 23.58/23.69 | 6.51/6.57 | 0.46/0.49 | 0.13/0.16 |
+| 128² periodic | 614.10/614.84 | 373.54/374.77 | 26.22/26.62 | 1.83/1.88 | 0.92/0.97 |
+
+Full wall-grid PCG steps used a repeated cold projection workload (pressure
+cleared before each of five samples), including transport and projection:
+
+| Grid | Step p50/p95 ms | PCG iterations | Solver scratch |
+| --- | ---: | ---: | ---: |
+| 32² | 1.11/1.12 | 40 | 56 KiB |
+| 64² | 5.84/5.88 | 80 | 224 KiB |
+| 128² | 35.00/35.05 | 160 | 896 KiB |
+| 16³ | 4.16/4.20 | 32 | 224 KiB |
+| 32³ | 41.55/41.69 | 56 | 1.75 MiB |
+| 64³ | 462.99/508.96 | 96 | 14 MiB |
+
+The reported scratch excludes the grid itself and allocator overhead, so it
+is not peak process RAM. Remaining exit work: large sparse production scenes,
+total RAM/VRAM and GPU timing, target-specific default selection, and actual
+KUMO execution. Cross-compilation or this macOS CPU run does not qualify KUMO.
 
 #### M28 — Hybrid PIC/FLIP Liquids
 

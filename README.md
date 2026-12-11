@@ -213,29 +213,11 @@ cmake --build build-kumo-sdk --target sage_platform miniaudio
 
 ## Roadmap
 
-1. **Foundation and ECS — complete.** Shared units, C-friendly dense component
-   pools, fixed phase ordering, an Eshi material bridge, and an SDL3 reference
-   host are in place. The host owns the window and frame loop while SAGE owns
-   scene state.
-2. **Scoped Bullet3 physics — first slice complete.** `sage_phys` uses only the
-   vendored `LinearMath`, `BulletCollision`, and `BulletDynamics` modules. It
-   supports primitive rigid bodies, fixed-step transform sync, contact points,
-   normals, relative speeds, material tags, applied impulses, and raycasts.
-   Constraints, shape queries, and additional Bullet modules can be added when
-   a SAGE feature needs them.
-3. **Adaptive audio and physics feedback — in progress.** The mixer, SDL3
-   playback adapter, ECS audio-trigger helpers, and a Bullet contact-to-sound
-   reference scene are in place. The mixer supports synchronized stems,
-   smoothed parameters and buses, named one-shot events, and material-tag
-   contact profiles driven by relative speed or impulse. Next, add a small
-   runtime audio asset loader and drive stem parameters from gameplay state.
-4. **Volumetric sky and reference sandbox — planned.** Add the cloud pass with
-   multi-octave noise, wind advection, raymarched lighting, fractional
-   resolution, and temporal reprojection; then grow the demo into a reference
-   sandbox that combines physics, audio, and atmosphere.
-
-Subsystem headers keep Bullet, Eshi, and SDL implementation types behind their
-boundaries so game code can use plain C-compatible data — and so SAGE can port
-cleanly to non-desktop targets such as a `relibc`-based custom OS on RK3588
-(Arm Mali-G610); see [docs/ROADMAP.md](docs/ROADMAP.md) for the full milestone
-and backend plan.
+The foundation, scoped physics, audio, sky, and subsequent engine milestones
+through **M26** are complete. **M27, Pressure Solver Portfolio & Scalable
+Projection, is in progress:** a versioned CPU pressure interface now selects
+Jacobi, red–black Gauss–Seidel, SOR, PCG, or restricted periodic FFT. The M26
+flow reference remains available. Qualification across larger sparse scenes and
+target devices is still open. M28–M30 cover hybrid liquids, terrain water, and
+fluid integration. See [the detailed roadmap](docs/ROADMAP.md) for milestones,
+exit criteria, measurements, and backend plans.

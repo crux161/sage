@@ -1851,6 +1851,12 @@ if(SAGE_BUILD_TESTS)
         add_test(NAME sage_m26_test COMMAND sage_m26_test)
         set_tests_properties(sage_m26_test PROPERTIES TIMEOUT 300)
 
+        add_executable(sage_m27_test tests/sage_m27_test.cpp)
+        target_compile_features(sage_m27_test PRIVATE cxx_std_17)
+        target_link_libraries(sage_m27_test PRIVATE sage_flow)
+        add_test(NAME sage_m27_test COMMAND sage_m27_test)
+        set_tests_properties(sage_m27_test PROPERTIES TIMEOUT 300)
+
         add_executable(sage_fluid_mesh_test tests/sage_fluid_mesh_test.cpp)
         target_compile_features(sage_fluid_mesh_test PRIVATE cxx_std_17)
         sage_apply_cxx_portability(sage_fluid_mesh_test)
