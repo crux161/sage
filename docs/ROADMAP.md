@@ -3232,6 +3232,121 @@ Bullet `sage_m19_test` gap excluded), KUMO cross-build clean with
 
 ---
 
+## Shared demo harness & raylib-derived helpers (examples only)
+
+**Status: in progress, 2026-12-10.** This section implements the SAGE-example
+part of *SAGE & Waka Architecture Proposal: Scripting, Authoring, and Engine
+Integration* (§3 and Phase 2). The rest of that proposal covers scripting and
+authoring in Waka and other projects and is not tracked here. Everything below
+lives in `examples/` and `vendor/raylib/`. None of it is part of the SDK,
+installed, or linked into core archives.
+
+**Decisions (from the proposal):**
+
+- Raylib's single-header helpers are vendored **unmodified**. Their
+  standalone and inline switches are set by the SAGE-owned wrappers:
+  - `rcamera.h` and `raymath.h` v2.1 from raylib `6.5-dev` `src/`;
+  - `reasings.h`, raylib's renamed `easings.h`;
+  - raygui `5.1-dev` `raygui.h`.
+  - License: zlib, plus BSD-3-Clause for the Robert Penner equations in
+    `reasings.h`, recorded in `vendor/README.md`.
+- `rlgl.h` / `rcore.c` are **excluded**. Rendering stays on `sage_render3d`
+  and `sage_ui`. The unused prebuilt `vendor/raylib/libraylib.a` (it bundles
+  rcore/rlgl) was removed.
+- raygui is only for lightweight milestone demos and KUMO/Ink diagnostics. It
+  is not the product UI: react-lua remains the authored UI path.
+
+**Done:**
+
+- [x] **Layout:** everything that uses the harness lives in `examples/raylib/`.
+  The harness is in `examples/raylib/common/`, the migrated demos sit beside it,
+  and `examples/raylib/README.md` indexes them. The raylib headers stay in
+  `vendor/raylib/`. A demo moves into this folder when it adopts the harness.
+- [x] **`examples/raylib/common/sage_demo.h` harness**, built as the
+  `sage_demo_harness` static library, with five parts:
+  - `sage_demo_camera`: a SAGE-owned facade over rcamera. One-line ORBITAL,
+    FREE and FIRST_PERSON modes:
+    - goal poses come from `CameraYaw`/`CameraPitch`/`CameraMove*`;
+    - the rendered pose chases the goal with half-life exponential damping.
+      Orbital damping swings on the sphere, so it never cuts through the
+      subject;
+    - there is an elevation clamp and a multiplicative wheel zoom;
+    - mode cycling (C), a reset key, and eased mode/reset transitions;
+    - GUI pointer capture.
+  - `sage_demo_easing`: normalised reasings curves plus a frame-rate
+    independent damping factor.
+  - `sage_demo_gui`: a raygui standalone backend that draws through new
+    `sage_ui` immediate quads, so raygui renders on Vulkan, GL and the CPU Ink
+    rasterizer in the HUD's single draw call.
+  - `sage_demo_hud`: the standard status strip (title, FPS/ms, camera mode,
+    hint) plus a back-out/cubic-in eased camera-mode toast.
+  - `sage_demo_kit`: mounts `demo_kit.sagepack` and loads fitted meshes
+    (recentred and scaled to a common half-extent).
+- [x] **Engine seams the harness needed**, all additive:
+  - `SageInput.mouse_wheel`, `sage_input_feed_mouse_wheel` and SDL3
+    `SDL_EVENT_MOUSE_WHEEL`;
+  - `sage_ui` immediate drawing: `sage_ui_draw_rect`, `_rect_gradient`
+    (per-corner colours, also in the Ink rasterizer), `_draw_text`,
+    `sage_ui_text_width`/`_height` and `sage_ui_set_scissor`;
+  - `sage_ui_get_stats` now reports the live batch.
+- [x] **`demo_kit.sagepack`** (`sage_demo_kit_pack` target) with
+  `meshes/suzanne` (Blender Suzanne, CC0), `meshes/spot` and `textures/spot`
+  (Keenan Crane's Spot, public domain).
+- [x] **`sage_material_demo` migrated** as the reference user:
+  - the procedural "sculpted bust" stand-in is replaced by the real Suzanne
+    from the kit;
+  - the bespoke yaw/pitch camera is replaced by the damped rig (orbital and
+    free, drag and wheel);
+  - it gains raygui live-material sliders and the shared HUD strip;
+  - `--screenshot=<file.ppm>` writes a frame for visual checks.
+- [x] **Orbit demos migrated** (`sage_fluid_demo`, `sage_explosion_demo`,
+  `sage_mesh_phys_demo`, `sage_sky_demo`):
+  - each one's bespoke yaw/pitch/distance math is replaced by the shared rig,
+    starting from the same framing and limits;
+  - WASD/arrows orbit and Q/E zoom (the existing key scheme, now part of the
+    rig's orbital mode), plus drag, wheel and C mode cycling;
+  - each gains the shared HUD strip. `sky_demo` previously had no HUD.
+  - **Fix:** fluid, explosion and mesh_phys never called `sage_ui_update`, so
+    their `sage_ui` panels were created but never drawn. They now rebuild the
+    batch every frame.
+  - The explosion headless bench keeps its 0.0035 rad/frame spin through the
+    rig's auto-orbit.
+- [x] **`sage_demo_harness_test`** (headless): easing endpoints and
+  monotonicity, the damping half-life, the orbital distance invariant and
+  no-cut chase, the zoom and elevation clamps, pointer capture, FREE and
+  FIRST_PERSON movement, mode masks, the reset blend, gradient/scissor/text
+  raster, and a raygui button click plus slider drag on the Ink raster.
+
+**Open:**
+
+- [ ] Migrate the remaining 13 demos (`arena3d`, `audio`, `bistro`, `city`,
+  `cube_lines`, `mission`, `openworld`, `ragdoll`, `rainforest`, `rt`,
+  `sandbox`, `sdl3`, `vehicle`):
+  - none of them is a plain orbit viewer;
+  - chase, fly-through and gameplay cameras keep their own rigs and adopt only
+    the HUD strip and easing;
+  - the rest have no 3D camera to migrate.
+
+  Exit: no demo carries its own orbit math (met for the orbit-style demos).
+- [ ] Add a CC0 **shader ball** to the demo kit. None is available locally;
+  candidates need a verified CC0 source before downloading. Exit: material
+  demo hero toggle uses it instead of the procedural torus.
+- [ ] Expose the easing vocabulary to `sage_seq` keyframe interpolation, so
+  cinematic curves and HUD/camera curves share one definition.
+- [ ] Text input for raygui text-entry widgets: `SageInput` has no text and
+  character events, so `GetCharPressed` returns 0.
+- [ ] Ink 3D path: `sage_material_demo --backend=ink` shows the hero as a
+  large shaded sphere (seen before and after this work). Check whether this
+  is the Ink tier's intended stand-in or a fallback bug.
+- [ ] The `resources/examples/raylib` gitlink has no `.gitmodules` entry.
+  Either add the submodule URL or drop the gitlink; the vendored headers do
+  not depend on it.
+- [ ] Phase 2 exit: unified damped camera modes and HUD across the existing
+  demos, the bust replaced by CC0 Suzanne (done), and `sage_boundary_check`
+  passing (passes).
+
+---
+
 ## Cross-cutting tracks (every milestone)
 
 - **Portability gate:** `-fno-exceptions -fno-rtti`, no unguarded OS/libc++ headers,

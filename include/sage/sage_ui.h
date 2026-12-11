@@ -179,6 +179,31 @@ void sage_ui_rasterize_rgba8(const SageUiContext* ui,
 
 void sage_ui_get_stats(const SageUiContext* ui, SageUiStats* out_stats);
 
+/*
+ * Immediate-mode drawing (demo harness, raygui backend, diagnostics).
+ * Call after sage_ui_update() and before sage_ui_render_gpu() /
+ * sage_ui_rasterize_rgba8() in the same frame: these quads are appended to the
+ * batch on top of the retained widgets and cleared by the next sage_ui_update().
+ * Quads beyond SAGE_UI_MAX_QUADS are dropped. Text uses the built-in 5x7 SDF
+ * font (ASCII, rendered upper-case); one glyph advances 10 px at scale 1.
+ */
+void sage_ui_draw_rect(SageUiContext* ui, SageUiRect rect, const float rgba[4]);
+/* Corner colours in order top-left, top-right, bottom-right, bottom-left. */
+void sage_ui_draw_rect_gradient(SageUiContext* ui,
+                                SageUiRect rect,
+                                const float top_left[4],
+                                const float top_right[4],
+                                const float bottom_right[4],
+                                const float bottom_left[4]);
+/* '\n' starts a new line at x. */
+void sage_ui_draw_text(SageUiContext* ui, float x, float y, float scale, const char* text, const float rgba[4]);
+/* Width in pixels of the longest line of `text` at `scale`. */
+float sage_ui_text_width(float scale, const char* text);
+/* Glyph cell height at `scale` (14 px at scale 1); lines advance by this plus 3 px * scale. */
+float sage_ui_text_height(float scale);
+/* Clips subsequent immediate draws to `rect` (NULL clears). Reset by sage_ui_update(). */
+void sage_ui_set_scissor(SageUiContext* ui, const SageUiRect* rect);
+
 #ifdef __cplusplus
 } /* extern "C" */
 #endif

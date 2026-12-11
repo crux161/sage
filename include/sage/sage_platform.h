@@ -170,6 +170,9 @@ typedef struct SageInput {
     uint8_t gamepad_pressed[SAGE_GAMEPAD_BUTTON_COUNT];
     uint8_t gamepad_released[SAGE_GAMEPAD_BUTTON_COUNT];
     float gamepad_axes[SAGE_GAMEPAD_AXIS_COUNT];
+
+    /* Vertical wheel / trackpad scroll accumulated this frame (+ = away from the user). */
+    float mouse_wheel;
 } SageInput;
 
 void sage_input_reset(SageInput* input);
@@ -177,6 +180,7 @@ void sage_input_begin_frame(SageInput* input);
 void sage_input_feed_key(SageInput* input, SageKey key, int down);
 void sage_input_feed_mouse_button(SageInput* input, SageMouseButton button, int down);
 void sage_input_feed_mouse_motion(SageInput* input, float x, float y, float dx, float dy);
+void sage_input_feed_mouse_wheel(SageInput* input, float delta);
 void sage_input_feed_gamepad_button(SageInput* input, SageGamepadButton button, int down);
 void sage_input_feed_gamepad_axis(SageInput* input, SageGamepadAxis axis, float value);
 

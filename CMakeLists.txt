@@ -1114,6 +1114,48 @@ if(NOT CMAKE_CROSSCOMPILING)
         VERBATIM
     )
     add_custom_target(sage_demo_pack ALL DEPENDS "${SAGE_DEMO_PACK_FILE}")
+
+    # Shared demo kit (proposal Phase 2): CC0 / public-domain reference models
+    # every demo harness user loads through examples/raylib/common/sage_demo_kit.h.
+    set(SAGE_DEMO_KIT_PACK_FILE "${CMAKE_CURRENT_BINARY_DIR}/demo_kit.sagepack")
+    add_custom_command(
+        OUTPUT "${SAGE_DEMO_KIT_PACK_FILE}"
+        COMMAND sage_pack
+            --output "${SAGE_DEMO_KIT_PACK_FILE}"
+            --mesh meshes/suzanne "${CMAKE_CURRENT_SOURCE_DIR}/resources/models/suzanne/suzanne.obj"
+            --mesh meshes/spot "${CMAKE_CURRENT_SOURCE_DIR}/resources/models/spot/spot_triangulated.obj"
+            --texture textures/spot "${CMAKE_CURRENT_SOURCE_DIR}/resources/models/spot/spot_texture.png"
+        DEPENDS
+            sage_pack
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/models/suzanne/suzanne.obj"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/models/spot/spot_triangulated.obj"
+            "${CMAKE_CURRENT_SOURCE_DIR}/resources/models/spot/spot_texture.png"
+        COMMENT "Packing demo_kit.sagepack (CC0 Suzanne, public-domain Spot)"
+        VERBATIM
+    )
+    add_custom_target(sage_demo_kit_pack ALL DEPENDS "${SAGE_DEMO_KIT_PACK_FILE}")
+endif()
+
+# ---------------------------------------------------------------------------
+# Shared demo harness (examples only; never installed or linked into the SDK).
+# Damped rcamera rig, reasings curves, raygui-over-sage_ui and the demo kit.
+# The raylib headers in vendor/raylib are used unmodified; rlgl/rcore are not.
+# ---------------------------------------------------------------------------
+add_library(sage_demo_harness STATIC
+    examples/raylib/common/sage_demo_camera.c
+    examples/raylib/common/sage_demo_easing.c
+    examples/raylib/common/sage_demo_gui.c
+    examples/raylib/common/sage_demo_hud.c
+    examples/raylib/common/sage_demo_kit.c)
+target_include_directories(sage_demo_harness
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/examples/raylib/common"
+        "${CMAKE_CURRENT_SOURCE_DIR}/vendor/raylib")
+target_compile_features(sage_demo_harness PUBLIC c_std_99)
+set_target_properties(sage_demo_harness PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_demo_harness PUBLIC sage_platform sage_ui sage_asset sage_render3d)
+if(NOT MSVC AND SAGE_MATH_LIBRARY)
+    target_link_libraries(sage_demo_harness PUBLIC "${SAGE_MATH_LIBRARY}")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -1167,13 +1209,13 @@ if(SAGE_BUILD_SDL3_DEMO)
         add_dependencies(sage_arena3d_demo sage_demo_pack)
     endif()
 
-    add_executable(sage_sky_demo examples/sky_demo.cpp)
+    add_executable(sage_sky_demo examples/raylib/sky_demo.cpp)
     target_compile_features(sage_sky_demo PRIVATE cxx_std_11)
     set_target_properties(sage_sky_demo PROPERTIES CXX_EXTENSIONS OFF)
     sage_apply_cxx_portability(sage_sky_demo)
     target_compile_definitions(sage_sky_demo PRIVATE
         SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-    target_link_libraries(sage_sky_demo PRIVATE sage_platform_sdl3 sage_render3d sage_sky sage_asset)
+    target_link_libraries(sage_sky_demo PRIVATE sage_platform_sdl3 sage_render3d sage_sky sage_asset sage_demo_harness)
     if(TARGET sage_demo_pack)
         add_dependencies(sage_sky_demo sage_demo_pack)
     endif()
@@ -1303,29 +1345,29 @@ if(SAGE_BUILD_SDL3_DEMO)
         add_dependencies(sage_bistro_demo sage_demo_pack)
     endif()
 
-    add_executable(sage_material_demo examples/material_demo.cpp)
+    add_executable(sage_material_demo examples/raylib/material_demo.cpp)
     target_compile_features(sage_material_demo PRIVATE cxx_std_11)
     set_target_properties(sage_material_demo PROPERTIES CXX_EXTENSIONS OFF)
     sage_apply_cxx_portability(sage_material_demo)
     target_compile_definitions(sage_material_demo PRIVATE
         SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-    target_link_libraries(sage_material_demo PRIVATE sage_platform_sdl3 sage_render3d sage_material sage_ui sage_sky sage_asset)
+    target_link_libraries(sage_material_demo PRIVATE sage_platform_sdl3 sage_render3d sage_material sage_ui sage_sky sage_asset sage_demo_harness)
     if(TARGET sage_demo_pack)
-        add_dependencies(sage_material_demo sage_demo_pack)
+        add_dependencies(sage_material_demo sage_demo_pack sage_demo_kit_pack)
     endif()
 
-    add_executable(sage_mesh_phys_demo examples/mesh_phys_demo.cpp)
+    add_executable(sage_mesh_phys_demo examples/raylib/mesh_phys_demo.cpp)
     target_compile_features(sage_mesh_phys_demo PRIVATE cxx_std_17)
     set_target_properties(sage_mesh_phys_demo PROPERTIES CXX_EXTENSIONS OFF)
     sage_apply_cxx_portability(sage_mesh_phys_demo)
     target_compile_definitions(sage_mesh_phys_demo PRIVATE
         SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
-    target_link_libraries(sage_mesh_phys_demo PRIVATE sage_platform_sdl3 sage_render3d sage_material sage_phys sage_ui sage_sky sage_asset)
+    target_link_libraries(sage_mesh_phys_demo PRIVATE sage_platform_sdl3 sage_render3d sage_material sage_phys sage_ui sage_sky sage_asset sage_demo_harness)
     if(TARGET sage_demo_pack)
         add_dependencies(sage_mesh_phys_demo sage_demo_pack)
     endif()
 
-    add_executable(sage_fluid_demo examples/fluid_demo.cpp)
+    add_executable(sage_fluid_demo examples/raylib/fluid_demo.cpp)
     target_compile_features(sage_fluid_demo PRIVATE cxx_std_17)
     set_target_properties(sage_fluid_demo PROPERTIES CXX_EXTENSIONS OFF)
     sage_apply_cxx_portability(sage_fluid_demo)
@@ -1333,7 +1375,7 @@ if(SAGE_BUILD_SDL3_DEMO)
         SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
     target_link_libraries(sage_fluid_demo PRIVATE
         sage_platform_sdl3 sage_render3d sage_material sage_phys sage_ui sage_sky sage_asset
-        sage_fluid sage_fluid_render sage_volume sage_seq sage_pack_lib)
+        sage_fluid sage_fluid_render sage_volume sage_seq sage_pack_lib sage_demo_harness)
     if(TARGET sage_demo_pack)
         add_dependencies(sage_fluid_demo sage_demo_pack)
     endif()
@@ -1348,7 +1390,7 @@ if(SAGE_BUILD_SDL3_DEMO)
     # tier-3 path. Cook with scripts/cook_ground_explosion.sh, then point the
     # ctest at it with -DSAGE_EXPLOSION_VBR=/path/ground_explosion.vbr.
     if(TARGET sage_vibrant_runtime)
-        add_executable(sage_explosion_demo examples/explosion_demo.cpp)
+        add_executable(sage_explosion_demo examples/raylib/explosion_demo.cpp)
         target_compile_features(sage_explosion_demo PRIVATE cxx_std_17)
         set_target_properties(sage_explosion_demo PROPERTIES CXX_EXTENSIONS OFF)
         sage_apply_cxx_portability(sage_explosion_demo)
@@ -1356,7 +1398,7 @@ if(SAGE_BUILD_SDL3_DEMO)
             SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
         target_link_libraries(sage_explosion_demo PRIVATE
             sage_platform_sdl3 sage_render3d sage_material sage_ui sage_sky sage_asset
-            sage_fluid sage_fluid_render sage_volume sage_seq)
+            sage_fluid sage_fluid_render sage_volume sage_seq sage_demo_harness)
         if(TARGET sage_demo_pack)
             add_dependencies(sage_explosion_demo sage_demo_pack)
         endif()
@@ -1383,6 +1425,12 @@ target_link_libraries(sage_sandbox_kumo PRIVATE sage_vfx sage_seq sage_ui sage_s
 # ---------------------------------------------------------------------------
 if(SAGE_BUILD_TESTS)
     enable_testing()
+
+    # Shared demo harness: damped camera modes, easing, raygui on the Ink raster.
+    add_executable(sage_demo_harness_test tests/sage_demo_harness_test.c)
+    target_compile_features(sage_demo_harness_test PRIVATE c_std_99)
+    target_link_libraries(sage_demo_harness_test PRIVATE sage_demo_harness)
+    add_test(NAME sage_demo_harness_test COMMAND sage_demo_harness_test)
 
     add_executable(sage_ecs_test tests/sage_ecs_test.c)
     target_compile_features(sage_ecs_test PRIVATE c_std_99)
@@ -2271,3 +2319,22 @@ if(SAGE_ENABLE_VIBRANT AND SAGE_BUILD_TESTS AND TARGET sage_vibrant_runtime)
         "${SAGE_VIBRANT_TEST_FIXTURE}" "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(sage_vibrant_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
+
+# ---------------------------------------------------------------------------
+# Collect every demo executable (sage_*_demo) in one folder, <build>/demos,
+# instead of the build root next to tests, tools and libraries. Demos locate
+# their packs through the absolute SAGE_DEFAULT_PACK_DIR, so they run from
+# here unchanged; ctest resolves them by target name.
+# ---------------------------------------------------------------------------
+set(SAGE_DEMO_OUTPUT_DIR "${CMAKE_BINARY_DIR}/demos" CACHE PATH
+    "Output folder for the sage_*_demo executables")
+get_property(_sage_all_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(_sage_t IN LISTS _sage_all_targets)
+    if(_sage_t MATCHES "^sage_[a-z0-9_]+_demo$")
+        get_target_property(_sage_t_type ${_sage_t} TYPE)
+        if(_sage_t_type STREQUAL "EXECUTABLE")
+            set_target_properties(${_sage_t} PROPERTIES
+                RUNTIME_OUTPUT_DIRECTORY "${SAGE_DEMO_OUTPUT_DIR}")
+        endif()
+    endif()
+endforeach()

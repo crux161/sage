@@ -37,6 +37,8 @@
 #include "sage/sage_sky.h"
 #include "sage/sage_ui.h"
 
+#include "sage_demo.h" /* examples/raylib/common shared harness (camera rig, HUD, raygui, demo kit) */
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -59,10 +61,12 @@ struct MaterialDemoState {
     SageShaderAssetView sh_ui_vs, sh_ui_fs;
     int ui_gpu_inited;
     int show_hud;
+    int gui_dirty_mat; /* raygui slider edited hero_desc this frame */
 
     SageGpuDevice* ink_gpu;
     uint8_t* ink_readback;
     int32_t ink_w, ink_h;
+    const char* screenshot_path; /* --screenshot=<file.ppm>: Ink readback written after warm-up, then quit */
 
     /* Loaded assets */
     SageIblAssetView studio_ibl;
@@ -95,9 +99,7 @@ struct MaterialDemoState {
     float wetness;
     SageTonemapMode tonemap;
 
-    float cam_yaw;
-    float cam_pitch;
-    float cam_dist;
+    SageDemoCamera camera; /* shared damped rig: orbital (drag / wheel) + free fly, C cycles */
     float spin_angle;
     int prev_keys[24];
 
@@ -124,149 +126,8 @@ struct MaterialDemoState {
 };
 
 /* =========================================================================
- * Procedural Calibration Geometry: Thin-Eared Bust + Shader-Ball Torus
+ * Calibration Geometry: Suzanne Bust (packed CC0 asset) + Shader-Ball Torus
  * =========================================================================*/
-static void v3_norm(float v[3]) {
-    float l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-    if (l > 1e-6f) { float inv = 1.0f / l; v[0] *= inv; v[1] *= inv; v[2] *= inv; }
-}
-
-static void bust_displace(float nx, float ny, float nz, float out_p[3]) {
-    /* Smooth organic head + thin protruding ears + nose bridge + brow ridge (Suzanne-inspired) */
-    float r = 0.62f;
-    /* Elongate skull slightly along Y and taper jaw */
-    float sx = 0.90f - 0.14f * (ny < 0.0f ? -ny : 0.0f);
-    float sy = 1.08f;
-    float sz = 0.94f;
-    float px = nx * r * sx;
-    float py = ny * r * sy;
-    float pz = nz * r * sz;
-
-    /* Protruding thin ears at (+/-0.92, +0.06, -0.05) — ideal for backlit BSSRDF ear glow! */
-    float ear_side = std::fabs(nx) - 0.80f;
-    if (ear_side > 0.0f) {
-        float ey = (ny - 0.06f) / 0.34f;
-        float ez = (nz + 0.04f) / 0.22f;
-        float d2 = ey * ey + ez * ez;
-        if (d2 < 1.0f) {
-            float lobe = (1.0f - d2);
-            lobe = lobe * lobe * (ear_side / 0.20f);
-            px += (nx >= 0.0f ? 1.0f : -1.0f) * lobe * 0.28f;
-            pz -= lobe * 0.05f;
-        }
-    }
-    /* Nose bridge (+Z) */
-    if (nz > 0.55f) {
-        float nx_d = nx / 0.16f;
-        float ny_d = (ny + 0.04f) / 0.24f;
-        float d2 = nx_d * nx_d + ny_d * ny_d;
-        if (d2 < 1.0f) {
-            float nose = (1.0f - d2) * (1.0f - d2) * ((nz - 0.55f) / 0.45f);
-            pz += nose * 0.20f;
-            py -= nose * 0.04f;
-        }
-    }
-    /* Subtle brow ridge & eye sockets for SSSS shadow-terminator bleed */
-    if (nz > 0.40f) {
-        float brow_y = (ny - 0.24f) / 0.14f;
-        float brow_x = nx / 0.48f;
-        float bd2 = brow_x * brow_x + brow_y * brow_y;
-        if (bd2 < 1.0f) pz += (1.0f - bd2) * 0.07f;
-
-        float eye_x = (std::fabs(nx) - 0.22f) / 0.14f;
-        float eye_y = (ny - 0.08f) / 0.12f;
-        float ed2 = eye_x * eye_x + eye_y * eye_y;
-        if (ed2 < 1.0f) pz -= (1.0f - ed2) * 0.06f;
-    }
-    out_p[0] = px;
-    out_p[1] = py;
-    out_p[2] = pz;
-}
-
-static SageResult create_sculpted_bust_mesh(SageRender3D* r3d, SageMesh3D* out_mesh) {
-    const uint32_t stacks = 44u;
-    const uint32_t slices = 64u;
-    const uint32_t vcount = (stacks + 1u) * (slices + 1u);
-    const uint32_t icount = stacks * slices * 6u;
-    SageMeshVertex* verts = static_cast<SageMeshVertex*>(sage_alloc(NULL, (size_t)vcount * sizeof(SageMeshVertex)));
-    uint32_t* idx = static_cast<uint32_t*>(sage_alloc(NULL, (size_t)icount * sizeof(uint32_t)));
-    if (!verts || !idx) {
-        sage_free(NULL, verts);
-        sage_free(NULL, idx);
-        return SAGE_ERR_NOMEM;
-    }
-    std::memset(verts, 0, (size_t)vcount * sizeof(SageMeshVertex));
-
-    float mn[3] = { 1e9f, 1e9f, 1e9f }, mx[3] = { -1e9f, -1e9f, -1e9f };
-    uint32_t vi = 0u;
-    for (uint32_t r = 0u; r <= stacks; ++r) {
-        float v = (float)r / (float)stacks;
-        float phi = v * kPi;
-        float sp = std::sin(phi), cp = std::cos(phi);
-        for (uint32_t s = 0u; s <= slices; ++s) {
-            float u = (float)s / (float)slices;
-            float theta = u * 2.0f * kPi;
-            float nx = sp * std::cos(theta);
-            float ny = cp;
-            float nz = sp * std::sin(theta);
-            float p[3];
-            bust_displace(nx, ny, nz, p);
-            verts[vi].position[0] = p[0];
-            verts[vi].position[1] = p[1];
-            verts[vi].position[2] = p[2];
-            verts[vi].uv[0] = u;
-            verts[vi].uv[1] = v;
-            for (int c = 0; c < 3; ++c) {
-                if (p[c] < mn[c]) mn[c] = p[c];
-                if (p[c] > mx[c]) mx[c] = p[c];
-            }
-            vi++;
-        }
-    }
-    uint32_t ii = 0u;
-    for (uint32_t r = 0u; r < stacks; ++r) {
-        for (uint32_t s = 0u; s < slices; ++s) {
-            uint32_t a = r * (slices + 1u) + s;
-            uint32_t b = a + slices + 1u;
-            idx[ii++] = a; idx[ii++] = b; idx[ii++] = a + 1u;
-            idx[ii++] = a + 1u; idx[ii++] = b; idx[ii++] = b + 1u;
-        }
-    }
-    /* Accumulate smooth area-weighted vertex normals */
-    for (uint32_t t = 0u; t < icount; t += 3u) {
-        SageMeshVertex& v0 = verts[idx[t + 0u]];
-        SageMeshVertex& v1 = verts[idx[t + 1u]];
-        SageMeshVertex& v2 = verts[idx[t + 2u]];
-        float e1[3] = { v1.position[0] - v0.position[0], v1.position[1] - v0.position[1], v1.position[2] - v0.position[2] };
-        float e2[3] = { v2.position[0] - v0.position[0], v2.position[1] - v0.position[1], v2.position[2] - v0.position[2] };
-        float fn[3] = {
-            e1[1] * e2[2] - e1[2] * e2[1],
-            e1[2] * e2[0] - e1[0] * e2[2],
-            e1[0] * e2[1] - e1[1] * e2[0]
-        };
-        for (int c = 0; c < 3; ++c) {
-            v0.normal[c] += fn[c];
-            v1.normal[c] += fn[c];
-            v2.normal[c] += fn[c];
-        }
-    }
-    for (uint32_t i = 0u; i < vcount; ++i) {
-        v3_norm(verts[i].normal);
-    }
-
-    SageMeshAssetView mv = {};
-    mv.vertices = verts;
-    mv.vertex_count = vcount;
-    mv.indices = idx;
-    mv.index_count = icount;
-    std::memcpy(mv.aabb_min, mn, sizeof(mn));
-    std::memcpy(mv.aabb_max, mx, sizeof(mx));
-    SageResult res = sage_r3d_mesh_create_from_view(r3d, &mv, out_mesh);
-    sage_free(NULL, verts);
-    sage_free(NULL, idx);
-    return res;
-}
-
 static SageResult create_shader_ball_torus_mesh(SageRender3D* r3d, SageMesh3D* out_mesh) {
     const uint32_t seg_u = 64u;
     const uint32_t seg_v = 32u;
@@ -369,11 +230,7 @@ static void apply_time_of_day(MaterialDemoState* st) {
 
 static void submit_material_scene(MaterialDemoState* st) {
     SageCamera3D cam = sage_r3d_camera_default();
-    cam.target[0] = 0.0f; cam.target[1] = 0.85f; cam.target[2] = 0.0f;
-    cam.position[0] = cam.target[0] + st->cam_dist * std::cos(st->cam_pitch) * std::sin(st->cam_yaw);
-    cam.position[1] = cam.target[1] + st->cam_dist * std::sin(st->cam_pitch);
-    cam.position[2] = cam.target[2] + st->cam_dist * std::cos(st->cam_pitch) * std::cos(st->cam_yaw);
-    cam.fov_y_degrees = 42.0f;
+    sage_demo_camera_apply(&st->camera, &cam);
 
     SageSunLight3D sun = sage_r3d_sun_default();
     if (st->white_furnace) {
@@ -459,13 +316,33 @@ static void submit_material_scene(MaterialDemoState* st) {
     }
 }
 
-extern "C" SageResult demo_gpu_render(SageApp*, SageGpuDevice*, int32_t w, int32_t h, float, void* ud) {
+/* --screenshot: writes the readback buffer as binary PPM after a short warm-up, then quits. */
+static void maybe_write_screenshot(MaterialDemoState* st, SageApp* app) {
+    if (!st->screenshot_path || st->frames_rendered != 24u || !st->ink_readback) return;
+    std::FILE* f = std::fopen(st->screenshot_path, "wb");
+    if (f) {
+        std::fprintf(f, "P6\n%d %d\n255\n", st->ink_w, st->ink_h);
+        for (int32_t i = 0; i < st->ink_w * st->ink_h; ++i) std::fwrite(&st->ink_readback[(size_t)i * 4u], 1u, 3u, f);
+        std::fclose(f);
+        std::printf("sage_material_demo: wrote %s\n", st->screenshot_path);
+    }
+    sage_app_request_quit(app);
+}
+
+extern "C" SageResult demo_gpu_render(SageApp* app, SageGpuDevice*, int32_t w, int32_t h, float, void* ud) {
     MaterialDemoState* st = static_cast<MaterialDemoState*>(ud);
     if (!st || !st->r3d) return SAGE_ERR_RENDER;
     (void)sage_r3d_resize(st->r3d, w, h);
     submit_material_scene(st);
     SageResult r = sage_r3d_render(st->r3d);
-    if (r == SAGE_OK) st->frames_rendered++;
+    if (r == SAGE_OK) {
+        st->frames_rendered++;
+        /* Screenshot mode renders offscreen (use_swapchain = 0) so the frame can be read back. */
+        if (st->screenshot_path && st->ink_readback && w == st->ink_w && h == st->ink_h &&
+            sage_r3d_readback_rgba8(st->r3d, st->ink_readback, st->ink_w * 4) == SAGE_OK) {
+            maybe_write_screenshot(st, app);
+        }
+    }
     return r;
 }
 
@@ -515,9 +392,26 @@ extern "C" SageResult demo_init(SageApp* app, void* ud) {
     st->platform = sage_app_platform(app);
     st->show_hud = 1;
     st->tonemap = SAGE_TONEMAP_ACES;
-    st->cam_yaw = 0.25f;
-    st->cam_pitch = 0.14f;
-    st->cam_dist = 3.2f;
+    {
+        /* Same framing as before the harness: yaw 0.25, pitch 0.14, 3.2 m from the bust. */
+        SageDemoCameraConfig cc = sage_demo_camera_config_default();
+        const float yaw = 0.25f, pitch = 0.14f, dist = 3.2f;
+        cc.target[0] = 0.0f; cc.target[1] = 0.85f; cc.target[2] = 0.0f;
+        cc.position[0] = dist * std::cos(pitch) * std::sin(yaw);
+        cc.position[1] = cc.target[1] + dist * std::sin(pitch);
+        cc.position[2] = dist * std::cos(pitch) * std::cos(yaw);
+        cc.fov_y_degrees = 42.0f;
+        cc.min_distance = 1.8f;
+        cc.max_distance = 12.0f;
+        cc.min_elevation_deg = -20.0f;
+        cc.max_elevation_deg = 49.0f;
+        /* Letters and arrows already drive presets / toggles here: mouse only. */
+        cc.input_flags = SAGE_DEMO_CAMERA_INPUT_DRAG_LEFT | SAGE_DEMO_CAMERA_INPUT_DRAG_RIGHT |
+                         SAGE_DEMO_CAMERA_INPUT_WHEEL;
+        cc.allowed_modes = SAGE_DEMO_CAMERA_MODE_BIT(SAGE_DEMO_CAMERA_ORBITAL) |
+                           SAGE_DEMO_CAMERA_MODE_BIT(SAGE_DEMO_CAMERA_FREE);
+        sage_demo_camera_init(&st->camera, &cc);
+    }
     st->backlit_mode = 1; /* Start with backlit rim light so Human Skin ear glow shines immediately! */
 
     /* Mount demo.sagepack via SageVfs */
@@ -527,7 +421,8 @@ extern "C" SageResult demo_init(SageApp* app, void* ud) {
     SageAssetManagerConfig ac = sage_asset_manager_config_default();
     ac.job_pool = sage_app_jobs(app);
     st->assets = sage_asset_manager_create(&ac, NULL);
-    if (!st->assets || sage_asset_mount_pack(st->assets, vfs, "demo.sagepack") != SAGE_OK) {
+    if (!st->assets || sage_asset_mount_pack(st->assets, vfs, "demo.sagepack") != SAGE_OK ||
+        sage_demo_kit_mount(st->assets, vfs) != SAGE_OK) {
         return SAGE_ERR_NOT_FOUND;
     }
 
@@ -597,7 +492,11 @@ extern "C" SageResult demo_init(SageApp* app, void* ud) {
     rcfg.width = w;
     rcfg.height = h;
     rcfg.shadow_map_size = 1024;
-    rcfg.use_swapchain = (st->ink_gpu == NULL) ? 1 : 0;
+    rcfg.use_swapchain = (st->ink_gpu == NULL && !st->screenshot_path) ? 1 : 0;
+    if (!st->ink_gpu && st->screenshot_path) {
+        st->ink_w = w; st->ink_h = h;
+        st->ink_readback = static_cast<uint8_t*>(sage_alloc(NULL, (size_t)w * (size_t)h * 4u));
+    }
     st->r3d = sage_r3d_create(gpu, &rcfg, &sh, NULL);
     if (!st->r3d) return SAGE_ERR_RENDER;
 
@@ -618,7 +517,10 @@ extern "C" SageResult demo_init(SageApp* app, void* ud) {
     }
 
     /* Create calibration geometry */
-    if (create_sculpted_bust_mesh(st->r3d, &st->m_bust) != SAGE_OK ||
+    /* Hero bust: the real CC0 Blender Suzanne from demo_kit.sagepack, recentred and
+     * fitted to a 0.85-unit half-extent (ears span ~1.7 units at scale 1). Its thin
+     * ears keep the backlit BSSRDF translucency check meaningful. */
+    if (sage_demo_kit_load_mesh(st->assets, st->r3d, SAGE_DEMO_KIT_SUZANNE, 0.85f, &st->m_bust) != SAGE_OK ||
         create_shader_ball_torus_mesh(st->r3d, &st->m_torus) != SAGE_OK ||
         sage_r3d_mesh_create_sphere(st->r3d, 0.72f, 28u, 44u, &st->m_sphere) != SAGE_OK ||
         sage_r3d_mesh_create_plane(st->r3d, 18.0f, 18.0f, &st->m_plinth) != SAGE_OK ||
@@ -726,7 +628,7 @@ extern "C" void demo_frame(SageApp* app, float dt, void* ud) {
         if (key_just_pressed(st, 2, sage_input_key_down(in, SAGE_KEY_G)) ||
             (st->ui && sage_ui_button_clicked(st->ui, st->ui_btn_gallery))) {
             st->gallery_mode = !st->gallery_mode;
-            st->cam_dist = st->gallery_mode ? 7.8f : 3.2f;
+            sage_demo_camera_set_distance(&st->camera, st->gallery_mode ? 7.8f : 3.2f);
         }
         if (key_just_pressed(st, 3, sage_input_key_down(in, SAGE_KEY_M))) {
             st->hero_mesh_mode = (st->hero_mesh_mode + 1) % 3;
@@ -765,7 +667,8 @@ extern "C" void demo_frame(SageApp* app, float dt, void* ud) {
             st->show_hud = !st->show_hud;
         }
 
-        bool dirty_mat = false;
+        bool dirty_mat = st->gui_dirty_mat != 0;
+        st->gui_dirty_mat = 0;
         auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
         if (sage_input_key_down(in, SAGE_KEY_1)) { st->hero_desc.roughness = clamp01(st->hero_desc.roughness - 0.5f * fdt); dirty_mat = true; }
         if (sage_input_key_down(in, SAGE_KEY_2)) { st->hero_desc.roughness = clamp01(st->hero_desc.roughness + 0.5f * fdt); dirty_mat = true; }
@@ -780,19 +683,15 @@ extern "C" void demo_frame(SageApp* app, float dt, void* ud) {
             if (st->white_furnace) apply_white_furnace_env(st);
             else (void)sage_material_lib_update(st->mat_lib, st->h_hero_live, &st->hero_desc);
         }
-
-        if (sage_input_key_down(in, SAGE_KEY_A)) st->cam_yaw -= 1.4f * fdt;
-        if (sage_input_key_down(in, SAGE_KEY_D)) st->cam_yaw += 1.4f * fdt;
-        if (sage_input_key_down(in, SAGE_KEY_UP)) st->cam_pitch += 1.0f * fdt;
-        if (sage_input_key_down(in, SAGE_KEY_DOWN)) st->cam_pitch -= 1.0f * fdt;
-        if (sage_input_key_down(in, SAGE_KEY_Q)) st->cam_dist -= 2.2f * fdt;
-        if (sage_input_key_down(in, SAGE_KEY_E)) st->cam_dist += 2.2f * fdt;
     }
 
-    if (st->cam_pitch < -0.35f) st->cam_pitch = -0.35f;
-    if (st->cam_pitch >  0.85f) st->cam_pitch =  0.85f;
-    if (st->cam_dist  <  1.8f)  st->cam_dist  =  1.8f;
-    if (st->cam_dist  > 12.0f)  st->cam_dist  = 12.0f;
+    /* Mouse over the retained M17 panel or a raygui widget belongs to the GUI. */
+    int pointer_on_gui = sage_demo_gui_pointer_captured();
+    if (in && st->show_hud && in->mouse_x >= 16.0f && in->mouse_x < 396.0f &&
+        in->mouse_y >= 16.0f && in->mouse_y < 348.0f) {
+        pointer_on_gui = 1;
+    }
+    sage_demo_camera_update(&st->camera, in, fdt, pointer_on_gui);
     st->spin_angle += 0.35f * fdt;
 
     if (st->sky) sage_sky_update(st->sky, fdt);
@@ -831,6 +730,40 @@ extern "C" void demo_frame(SageApp* app, float dt, void* ud) {
         sage_ui_set_progress(st->ui, st->ui_metal_bar, st->hero_desc.metallic);
         sage_ui_set_progress(st->ui, st->ui_sss_bar, st->hero_desc.subsurface_weight);
         sage_ui_set_progress(st->ui, st->ui_trans_bar, st->hero_desc.transmission);
+
+        if (st->show_hud && in) {
+            /* Shared harness: raygui live-material sliders (drawn through sage_ui, so
+             * they also work on Ink) and the standard status strip + camera toast. */
+            sage_demo_gui_begin(st->ui, in, w, h);
+            const float px = (float)w - 16.0f - 300.0f;
+            GuiPanel(Rectangle{ px, 16.0f, 300.0f, 172.0f }, "LIVE MATERIAL");
+            struct { const char* label; float* value; } sliders[4] = {
+                { "ROUGH", &st->hero_desc.roughness },
+                { "METAL", &st->hero_desc.metallic },
+                { "SSS",   &st->hero_desc.subsurface_weight },
+                { "TRANS", &st->hero_desc.transmission },
+            };
+            for (int i = 0; i < 4; ++i) {
+                char val[16];
+                std::snprintf(val, sizeof(val), "%.2f", (double)*sliders[i].value);
+                const float before = *sliders[i].value;
+                GuiSliderBar(Rectangle{ px + 72.0f, 54.0f + 32.0f * (float)i, 160.0f, 18.0f },
+                             sliders[i].label, val, sliders[i].value, 0.0f, 1.0f);
+                if (*sliders[i].value != before) st->gui_dirty_mat = 1;
+            }
+            sage_demo_gui_end();
+
+            SageDemoHud hud = {};
+            hud.title = "M17 MATERIAL LAB";
+            hud.fps = (float)st->hud_fps;
+            hud.frame_ms = (float)st->hud_frame_ms;
+            hud.camera_mode = sage_demo_camera_mode_name(st->camera.mode);
+            hud.camera_key = "C";
+            hud.mode_age_s = st->camera.mode_age_s;
+            hud.hint = st->camera.mode == SAGE_DEMO_CAMERA_ORBITAL ? "DRAG ORBIT  WHEEL ZOOM  F1 HUD"
+                                                                  : "DRAG LOOK  WHEEL FLY  F1 HUD";
+            sage_demo_hud_draw(st->ui, w, h, &hud);
+        }
     }
 
     if (!sage_app_gpu(app) && st->r3d && st->ink_readback) {
@@ -841,6 +774,7 @@ extern "C" void demo_frame(SageApp* app, float dt, void* ud) {
                 sage_ui_rasterize_rgba8(st->ui, st->ink_readback, st->ink_w, st->ink_h, st->ink_w * 4);
             }
             st->frames_rendered++;
+            maybe_write_screenshot(st, app);
         }
     }
 }
@@ -878,6 +812,7 @@ int main(int argc, char** argv) {
     app_cfg.gpu_memory_budget_bytes = SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES;
 
     const char* pack_dir = SAGE_DEFAULT_PACK_DIR;
+    const char* screenshot_path = NULL;
     SageGpuBackend requested_gpu = SAGE_GPU_BACKEND_AUTO;
     int vsync_explicit = 0;
 
@@ -894,6 +829,8 @@ int main(int argc, char** argv) {
             app_cfg.height = std::atoi(argv[i] + 9);
         } else if (std::strncmp(argv[i], "--bench-seconds=", 16) == 0) {
             app_cfg.bench_seconds = std::atof(argv[i] + 16);
+        } else if (std::strncmp(argv[i], "--screenshot=", 13) == 0) {
+            screenshot_path = argv[i] + 13; /* Ink backend only (CPU readback) */
         } else if (std::strncmp(argv[i], "--backend=", 10) == 0) {
             const char* v = argv[i] + 10;
             if (std::strcmp(v, "vulkan") == 0 || std::strcmp(v, "vk") == 0) requested_gpu = SAGE_GPU_BACKEND_VULKAN;
@@ -956,10 +893,11 @@ int main(int argc, char** argv) {
     if (!app) return 1;
 
     std::printf("Build: %s\n", sage_build_id_string());
-    std::printf("Controls: Left/Right preset, G 20-grid, M mesh, S SSS-tier, W white-furnace, B backlit, 1-8 sliders, T tonemap, F1 HUD, Esc quit\n");
+    std::printf("Controls: Left/Right preset, G 20-grid, M mesh, S SSS-tier, W white-furnace, B backlit, 1-8 sliders, T tonemap, drag/wheel camera, C camera mode, F1 HUD, Esc quit\n");
 
     MaterialDemoState state = {};
     state.pack_dir = pack_dir;
+    state.screenshot_path = screenshot_path;
     state.bench_mode = (app_cfg.bench_seconds > 0.0) ? 1 : 0;
 
     const SageResult r = sage_app_run(app, demo_init, demo_frame, demo_shutdown, &state);

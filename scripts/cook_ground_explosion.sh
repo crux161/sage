@@ -46,5 +46,5 @@ echo "cooking ${#files[@]} frames -> $out (HAAR_Q8 ${budget} B bricks @ ${fps} f
 "$build/sage_vdb_import" --output "$out" --volume-format=vbr --brick-budget "$budget" \
     --fps "$fps" --density-grid density "${files[@]}"
 echo "done. Run:"
-echo "  $build/sage_explosion_demo --volume=$out"
-echo "  $build/sage_explosion_demo --volume=$out --bench --frames 90 --ppm /tmp/ground_explosion.ppm"
+echo "  $build/demos/sage_explosion_demo --volume=$out"
+echo "  $build/demos/sage_explosion_demo --volume=$out --bench --frames 90 --ppm /tmp/ground_explosion.ppm"

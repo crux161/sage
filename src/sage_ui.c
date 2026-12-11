@@ -73,6 +73,10 @@ struct SageUiContext {
     int32_t gpu_ready;
 
     SageUiStats stats;
+
+    /* Immediate-mode scissor (CPU-clipped quads). */
+    int32_t scissor_on;
+    SageUiRect scissor;
 };
 
 static void ui_copy_str(char* dst, size_t cap, const char* src) {
@@ -231,6 +235,25 @@ static void push_quad(SageUiContext* ui,
     }
     ui->vert_count += 6u;
     ui->quad_count += 1u;
+}
+
+/* Clips an axis-aligned quad to the active scissor, adjusting UVs proportionally.
+ * Returns 0 when nothing remains. */
+static int clip_quad(const SageUiContext* ui, float* x, float* y, float* w, float* h,
+                     float* u0, float* v0, float* u1, float* v1) {
+    if (!ui->scissor_on) return 1;
+    float x0 = *x, y0 = *y, x1 = *x + *w, y1 = *y + *h;
+    const float sx0 = ui->scissor.x, sy0 = ui->scissor.y;
+    const float sx1 = ui->scissor.x + ui->scissor.w, sy1 = ui->scissor.y + ui->scissor.h;
+    float cx0 = x0 > sx0 ? x0 : sx0, cy0 = y0 > sy0 ? y0 : sy0;
+    float cx1 = x1 < sx1 ? x1 : sx1, cy1 = y1 < sy1 ? y1 : sy1;
+    if (cx1 <= cx0 || cy1 <= cy0) return 0;
+    const float du = (*u1 - *u0) / (x1 - x0), dv = (*v1 - *v0) / (y1 - y0);
+    float nu0 = *u0 + (cx0 - x0) * du, nu1 = *u0 + (cx1 - x0) * du;
+    float nv0 = *v0 + (cy0 - y0) * dv, nv1 = *v0 + (cy1 - y0) * dv;
+    *x = cx0; *y = cy0; *w = cx1 - cx0; *h = cy1 - cy0;
+    *u0 = nu0; *u1 = nu1; *v0 = nv0; *v1 = nv1;
+    return 1;
 }
 
 static void push_solid_rect(SageUiContext* ui, float x, float y, float w, float h, const float rgba[4]) {
@@ -512,6 +535,7 @@ void sage_ui_update(SageUiContext* ui, const SageInput* input,
     ui->anim_time_s += dt_seconds;
     ui->vert_count = 0u;
     ui->quad_count = 0u;
+    ui->scissor_on = 0;
 
     uint32_t active_w = 0u;
     uint32_t clicked_b = 0u;
@@ -672,6 +696,12 @@ void sage_ui_rasterize_rgba8(const SageUiContext* ui, uint8_t* rgba8_buf,
         float inv_w = (v2->pos_xy[0] > v0->pos_xy[0]) ? 1.0f / (v2->pos_xy[0] - v0->pos_xy[0]) : 0.0f;
         float inv_h = (v2->pos_xy[1] > v0->pos_xy[1]) ? 1.0f / (v2->pos_xy[1] - v0->pos_xy[1]) : 0.0f;
 
+        const SageUiVertex* v1 = &ui->verts[q * 6u + 1u];
+        const SageUiVertex* v5 = &ui->verts[q * 6u + 5u];
+        const int gradient = memcmp(v0->color_rgba, v1->color_rgba, sizeof(v0->color_rgba)) != 0 ||
+                             memcmp(v0->color_rgba, v2->color_rgba, sizeof(v0->color_rgba)) != 0 ||
+                             memcmp(v0->color_rgba, v5->color_rgba, sizeof(v0->color_rgba)) != 0;
+
         for (int y = y0; y < y1; ++y) {
             uint8_t* row = rgba8_buf + (size_t)y * (size_t)stride_bytes;
             float tv = ((float)y + 0.5f - v0->pos_xy[1]) * inv_h;
@@ -682,7 +712,18 @@ void sage_ui_rasterize_rgba8(const SageUiContext* ui, uint8_t* rgba8_buf,
                 float u_coord = v0->uv[0] + (v2->uv[0] - v0->uv[0]) * tu;
                 int ax = (int)(ui_clampf(u_coord, 0.0f, 0.9999f) * (float)UI_ATLAS_W);
                 float sample_a = (float)ui->atlas_rgba[((size_t)ay * UI_ATLAS_W + (size_t)ax) * 4u + 3u] * (1.0f / 255.0f);
-                float a = v0->color_rgba[3];
+                float col[4];
+                if (gradient) {
+                    float fu = ui_clampf(tu, 0.0f, 1.0f), fv = ui_clampf(tv, 0.0f, 1.0f);
+                    for (int c = 0; c < 4; ++c) {
+                        float top = v0->color_rgba[c] + (v1->color_rgba[c] - v0->color_rgba[c]) * fu;
+                        float bot = v5->color_rgba[c] + (v2->color_rgba[c] - v5->color_rgba[c]) * fu;
+                        col[c] = top + (bot - top) * fv;
+                    }
+                } else {
+                    memcpy(col, v0->color_rgba, sizeof(col));
+                }
+                float a = col[3];
                 if (v0->is_sdf > 0.5f) {
                     float s = ui_clampf((sample_a - 0.44f) / 0.12f, 0.0f, 1.0f);
                     a *= s * s * (3.0f - 2.0f * s);
@@ -692,9 +733,9 @@ void sage_ui_rasterize_rgba8(const SageUiContext* ui, uint8_t* rgba8_buf,
                 if (a <= 0.005f) continue;
                 uint8_t* px = row + (size_t)x * 4u;
                 float inv_a = 1.0f - a;
-                px[0] = (uint8_t)ui_clampf(v0->color_rgba[0] * 255.0f * a + (float)px[0] * inv_a, 0.0f, 255.0f);
-                px[1] = (uint8_t)ui_clampf(v0->color_rgba[1] * 255.0f * a + (float)px[1] * inv_a, 0.0f, 255.0f);
-                px[2] = (uint8_t)ui_clampf(v0->color_rgba[2] * 255.0f * a + (float)px[2] * inv_a, 0.0f, 255.0f);
+                px[0] = (uint8_t)ui_clampf(col[0] * 255.0f * a + (float)px[0] * inv_a, 0.0f, 255.0f);
+                px[1] = (uint8_t)ui_clampf(col[1] * 255.0f * a + (float)px[1] * inv_a, 0.0f, 255.0f);
+                px[2] = (uint8_t)ui_clampf(col[2] * 255.0f * a + (float)px[2] * inv_a, 0.0f, 255.0f);
                 px[3] = 255u;
             }
         }
@@ -704,4 +745,94 @@ void sage_ui_rasterize_rgba8(const SageUiContext* ui, uint8_t* rgba8_buf,
 void sage_ui_get_stats(const SageUiContext* ui, SageUiStats* out_stats) {
     if (!ui || !out_stats) return;
     *out_stats = ui->stats;
+    /* Live batch size: includes immediate draws appended after sage_ui_update(). */
+    out_stats->batched_quads = ui->quad_count;
+    out_stats->batched_vertices = ui->vert_count;
+}
+
+/* =========================================================================
+ * Immediate-mode drawing
+ * =========================================================================*/
+void sage_ui_draw_rect(SageUiContext* ui, SageUiRect rect, const float rgba[4]) {
+    if (!ui || !rgba || rgba[3] <= 0.0f) return;
+    float x = rect.x, y = rect.y, w = rect.w, h = rect.h;
+    float u0 = 4.0f / (float)UI_ATLAS_W, v0 = 4.0f / (float)UI_ATLAS_H, u1 = u0, v1 = v0;
+    if (w <= 0.0f || h <= 0.0f || !clip_quad(ui, &x, &y, &w, &h, &u0, &v0, &u1, &v1)) return;
+    push_quad(ui, x, y, w, h, u0, v0, u1, v1, rgba, 0.0f);
+}
+
+void sage_ui_draw_rect_gradient(SageUiContext* ui, SageUiRect rect,
+                                const float top_left[4], const float top_right[4],
+                                const float bottom_right[4], const float bottom_left[4]) {
+    if (!ui || !top_left || !top_right || !bottom_right || !bottom_left) return;
+    if (rect.w <= 0.0f || rect.h <= 0.0f) return;
+    float x = rect.x, y = rect.y, w = rect.w, h = rect.h;
+    float u0 = 4.0f / (float)UI_ATLAS_W, v0 = 4.0f / (float)UI_ATLAS_H, u1 = u0, v1 = v0;
+    if (!clip_quad(ui, &x, &y, &w, &h, &u0, &v0, &u1, &v1)) return;
+    /* Re-evaluate the corner colours at the clipped corners (bilinear). */
+    const float* corner[4] = { top_left, top_right, bottom_right, bottom_left };
+    float fx[2] = { (x - rect.x) / rect.w, (x + w - rect.x) / rect.w };
+    float fy[2] = { (y - rect.y) / rect.h, (y + h - rect.y) / rect.h };
+    float c[4][4];
+    const int ix[4] = { 0, 1, 1, 0 }, iy[4] = { 0, 0, 1, 1 };
+    for (int k = 0; k < 4; ++k) {
+        for (int ch = 0; ch < 4; ++ch) {
+            float top = corner[0][ch] + (corner[1][ch] - corner[0][ch]) * fx[ix[k]];
+            float bot = corner[3][ch] + (corner[2][ch] - corner[3][ch]) * fx[ix[k]];
+            c[k][ch] = top + (bot - top) * fy[iy[k]];
+        }
+    }
+    uint32_t base = ui->vert_count;
+    push_quad(ui, x, y, w, h, u0, v0, u1, v1, c[0], 0.0f);
+    if (ui->vert_count == base) return;
+    /* push_quad order: v0 TL, v1 TR, v2 BR, v3 TL, v4 BR, v5 BL */
+    SageUiVertex* v = &ui->verts[base];
+    memcpy(v[1].color_rgba, c[1], sizeof(c[1]));
+    memcpy(v[2].color_rgba, c[2], sizeof(c[2]));
+    memcpy(v[4].color_rgba, c[2], sizeof(c[2]));
+    memcpy(v[5].color_rgba, c[3], sizeof(c[3]));
+}
+
+void sage_ui_draw_text(SageUiContext* ui, float x, float y, float scale, const char* text, const float rgba[4]) {
+    if (!ui || !text || !rgba || scale <= 0.0f) return;
+    const float gw = 12.0f * scale, gh = 14.0f * scale, adv = 10.0f * scale;
+    float cx = x;
+    for (size_t i = 0u; text[i]; ++i) {
+        unsigned char ch = (unsigned char)text[i];
+        if (ch == '\n') { cx = x; y += gh + 3.0f * scale; continue; }
+        if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - 'a' + 'A');
+        if (ch > 32u && ch < 127u) {
+            uint32_t ci = (uint32_t)(ch - 32u);
+            float u0 = (float)((ci % UI_ATLAS_COLS) * UI_CELL_W) / (float)UI_ATLAS_W;
+            float v0 = (float)((ci / UI_ATLAS_COLS) * UI_CELL_H) / (float)UI_ATLAS_H;
+            float u1 = u0 + (float)UI_CELL_W / (float)UI_ATLAS_W;
+            float v1 = v0 + (float)UI_CELL_H / (float)UI_ATLAS_H;
+            float qx = cx, qy = y, qw = gw, qh = gh;
+            if (clip_quad(ui, &qx, &qy, &qw, &qh, &u0, &v0, &u1, &v1)) {
+                push_quad(ui, qx, qy, qw, qh, u0, v0, u1, v1, rgba, 1.0f);
+            }
+        }
+        cx += adv;
+    }
+}
+
+float sage_ui_text_width(float scale, const char* text) {
+    if (!text || scale <= 0.0f) return 0.0f;
+    uint32_t line = 0u, longest = 0u;
+    for (size_t i = 0u; text[i]; ++i) {
+        if (text[i] == '\n') { line = 0u; continue; }
+        if (++line > longest) longest = line;
+    }
+    /* Last glyph draws 12 px wide at a 10 px advance. */
+    return longest ? ((float)(longest - 1u) * 10.0f + 12.0f) * scale : 0.0f;
+}
+
+float sage_ui_text_height(float scale) {
+    return 14.0f * (scale > 0.0f ? scale : 1.0f);
+}
+
+void sage_ui_set_scissor(SageUiContext* ui, const SageUiRect* rect) {
+    if (!ui) return;
+    ui->scissor_on = rect ? 1 : 0;
+    if (rect) ui->scissor = *rect;
 }

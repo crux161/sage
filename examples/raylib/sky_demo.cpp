@@ -9,7 +9,9 @@
  *   R          : Cycle regional timecycle override (GLOBAL / URBAN / COASTAL)
  *   L          : Trigger branching storm lightning + delayed thunder
  *   Space      : Pause / resume 24-hour time-lapse
- *   WASD/Arrows: Orbit camera yaw & elevation
+ *   WASD/Arrows/Drag: Orbit camera (shared examples/raylib/common damped rig), Q/E/Wheel zoom
+ *   C          : Cycle camera mode (orbital / free / first person)
+ *   F1         : Toggle HUD strip
  *   G / T / V  : Debug physics wireframes / ACES-AgX tonemap / V-Sync
  */
 #include "sage/sage_asset.h"
@@ -17,6 +19,9 @@
 #include "sage/sage_platform_sdl3.h"
 #include "sage/sage_render3d.h"
 #include "sage/sage_sky.h"
+#include "sage/sage_ui.h"
+
+#include "sage_demo.h" /* examples/raylib/common shared harness: damped camera rig + HUD strip */
 
 #include <cmath>
 #include <cstdio>
@@ -60,9 +65,12 @@ struct SkyDemoState {
     float* thunder_pcm;
     float* impact_pcm;
 
-    float cam_yaw;
-    float cam_pitch;
-    float cam_dist;
+    SageDemoCamera camera; /* damped orbit rig with idle auto-orbit */
+    SageUiContext* ui;     /* shared HUD strip (sage_demo_hud) */
+    SageShaderAssetView sh_ui_vs, sh_ui_fs;
+    int ui_gpu_inited;
+    int show_hud;
+    float fps_ema;
     float sim_time;
     float time_scale;
     int paused_time;
@@ -80,24 +88,12 @@ static void submit_sky_scene(SkyDemoState* st, SageApp* app) {
     SageWorld* world = sage_app_world(app);
     SageCamera3D cam = sage_r3d_camera_default();
     SageSunLight3D sun;
+    sage_demo_camera_apply(&st->camera, &cam);
     SagePostConfig3D post = sage_r3d_post_default();
     SagePointLight3D pl;
     SageTransform tf;
     SageMaterial3D mat;
     const SageWeatherState* ws = sage_sky_state(st->sky);
-    const float cy = std::cos(st->cam_yaw);
-    const float sy = std::sin(st->cam_yaw);
-    const float cp = std::cos(st->cam_pitch);
-    const float sp = std::sin(st->cam_pitch);
-
-    /* Slightly upward gaze so volumetric clouds, sun/moon, and lightning fill the upper frame */
-    cam.position[0] = st->cam_dist * cp * sy;
-    cam.position[1] = 2.0f + st->cam_dist * sp * 0.45f;
-    cam.position[2] = st->cam_dist * cp * cy;
-    cam.target[0] = 0.0f;
-    cam.target[1] = 3.2f;
-    cam.target[2] = 0.0f;
-    cam.fov_y_degrees = 56.0f;
 
     sage_r3d_sun_from_sky(st->sky, &sun);
     post.tonemap = st->tonemap;
@@ -172,6 +168,20 @@ static void submit_sky_scene(SkyDemoState* st, SageApp* app) {
     }
 }
 
+extern "C" SageResult sky_overlay_cb(SageGpuDevice* gpu,
+                                     SageGpuRenderPass pass,
+                                     int32_t width,
+                                     int32_t height,
+                                     void* user_data) {
+    SkyDemoState* st = static_cast<SkyDemoState*>(user_data);
+    if (!st || !st->ui || !st->show_hud) return SAGE_OK;
+    if (!st->ui_gpu_inited &&
+        sage_ui_init_gpu(st->ui, gpu, pass, &st->sh_ui_vs, &st->sh_ui_fs) == SAGE_OK) {
+        st->ui_gpu_inited = 1;
+    }
+    return st->ui_gpu_inited ? sage_ui_render_gpu(st->ui, gpu, width, height) : SAGE_OK;
+}
+
 extern "C" SageResult sky_gpu_render(SageApp* app,
                                      SageGpuDevice* /*gpu*/,
                                      int32_t width,
@@ -221,13 +231,9 @@ extern "C" void sky_frame(SageApp* app, float dt, void* user_data) {
 
     st->sim_time += dt;
 
-    /* Handle keyboard controls */
-    float yaw_in = 0.0f, pitch_in = 0.0f;
+    /* Handle keyboard controls (camera keys belong to the shared rig below) */
     if (in) {
-        if (sage_input_key_down(in, SAGE_KEY_A) || sage_input_key_down(in, SAGE_KEY_LEFT))  yaw_in -= 1.0f;
-        if (sage_input_key_down(in, SAGE_KEY_D) || sage_input_key_down(in, SAGE_KEY_RIGHT)) yaw_in += 1.0f;
-        if (sage_input_key_down(in, SAGE_KEY_W) || sage_input_key_down(in, SAGE_KEY_UP))    pitch_in += 1.0f;
-        if (sage_input_key_down(in, SAGE_KEY_S) || sage_input_key_down(in, SAGE_KEY_DOWN))  pitch_in -= 1.0f;
+        if (sage_input_key_pressed(in, SAGE_KEY_F1)) st->show_hud = !st->show_hud;
 
         const SageKey pkeys[5] = { SAGE_KEY_1, SAGE_KEY_2, SAGE_KEY_3, SAGE_KEY_4, SAGE_KEY_5 };
         for (int p = 0; p < 5; ++p) {
@@ -250,7 +256,10 @@ extern "C" void sky_frame(SageApp* app, float dt, void* user_data) {
 
         int l_down = sage_input_key_down(in, SAGE_KEY_L);
         if (l_down && !st->prev_keys[6]) {
-            sage_sky_trigger_lightning(st->sky, st->cam_yaw + 3.14159f, 380.0f);
+            /* Strike behind the subject, opposite the camera's current orbit angle. */
+            const float* cp = st->camera.out_position;
+            const float* ct = st->camera.out_target;
+            sage_sky_trigger_lightning(st->sky, std::atan2(cp[0] - ct[0], cp[2] - ct[2]) + 3.14159f, 380.0f);
             st->lightning_count++;
         }
         st->prev_keys[6] = l_down;
@@ -273,11 +282,26 @@ extern "C" void sky_frame(SageApp* app, float dt, void* user_data) {
         st->prev_keys[9] = t_down;
     }
 
-    /* Gentle camera orbit + time-lapse weather showcase */
-    st->cam_yaw += (std::fabs(yaw_in) > 0.01f ? yaw_in * 1.3f : 0.16f) * dt;
-    st->cam_pitch += pitch_in * 0.8f * dt;
-    if (st->cam_pitch < -0.15f) st->cam_pitch = -0.15f;
-    if (st->cam_pitch > 0.85f)  st->cam_pitch = 0.85f;
+    /* Gentle camera orbit (rig auto-orbit) + time-lapse weather showcase */
+    sage_demo_camera_update(&st->camera, in, dt, 0);
+    if (dt > 0.0f) st->fps_ema = st->fps_ema > 0.0f ? st->fps_ema + (1.0f / dt - st->fps_ema) * 0.1f : 1.0f / dt;
+    int32_t hud_w = st->ink_readback ? st->ink_w : 1280, hud_h = st->ink_readback ? st->ink_h : 720;
+    if (!st->ink_readback) sage_platform_output_size(st->platform, &hud_w, &hud_h, NULL);
+    if (st->ui && in) {
+        char title[96];
+        std::snprintf(title, sizeof(title), "M5 SKY  %s",
+                      sage_sky_preset_name(sage_sky_state(st->sky)->target_preset));
+        sage_ui_update(st->ui, in, hud_w, hud_h, dt);
+        SageDemoHud hud = {};
+        hud.title = title;
+        hud.fps = st->fps_ema;
+        hud.frame_ms = st->fps_ema > 0.0f ? 1000.0f / st->fps_ema : 0.0f;
+        hud.camera_mode = sage_demo_camera_mode_name(st->camera.mode);
+        hud.camera_key = "C";
+        hud.mode_age_s = st->camera.mode_age_s;
+        hud.hint = "1-5 WEATHER  L LIGHTNING  SPACE PAUSE  F1 HUD";
+        sage_demo_hud_draw(st->ui, hud_w, hud_h, &hud);
+    }
 
     if (st->auto_weather_cycle) {
         st->weather_cycle_timer += dt;
@@ -320,6 +344,9 @@ extern "C" void sky_frame(SageApp* app, float dt, void* user_data) {
         submit_sky_scene(st, app);
         if (sage_r3d_render(st->r3d) == SAGE_OK &&
             sage_r3d_readback_rgba8(st->r3d, st->ink_readback, st->ink_w * 4) == SAGE_OK) {
+            if (st->show_hud && st->ui) {
+                sage_ui_rasterize_rgba8(st->ui, st->ink_readback, st->ink_w, st->ink_h, st->ink_w * 4);
+            }
             sage_r3d_update_residency(st->r3d, st->assets);
             st->frames_rendered++;
         }
@@ -334,9 +361,25 @@ extern "C" SageResult sky_init(SageApp* app, void* user_data) {
 
     st->audio = audio;
     st->platform = sage_app_platform(app);
-    st->cam_yaw = 0.55f;
-    st->cam_pitch = 0.12f;
-    st->cam_dist = 14.5f;
+    {
+        /* Pre-harness framing: yaw .55, pitch .12, 14.5 m, slightly upward gaze so
+         * volumetric clouds, sun/moon and lightning fill the upper frame. */
+        SageDemoCameraConfig cc = sage_demo_camera_config_default();
+        const float yaw = 0.55f, pitch = 0.12f, dist = 14.5f;
+        cc.position[0] = dist * std::cos(pitch) * std::sin(yaw);
+        cc.position[1] = 2.0f + dist * std::sin(pitch) * 0.45f;
+        cc.position[2] = dist * std::cos(pitch) * std::cos(yaw);
+        cc.target[1] = 3.2f;
+        cc.fov_y_degrees = 56.0f;
+        cc.min_distance = 6.0f;
+        cc.max_distance = 40.0f;
+        cc.min_elevation_deg = -10.0f;
+        cc.max_elevation_deg = 35.0f;
+        cc.key_turn_speed = 1.3f;
+        cc.auto_orbit_speed = 0.16f;
+        sage_demo_camera_init(&st->camera, &cc);
+    }
+    st->show_hud = 1;
     st->time_scale = 0.80f; /* 30 seconds per full 24h cycle */
     st->auto_weather_cycle = 1;
     st->show_debug = 0;
@@ -369,6 +412,17 @@ extern "C" SageResult sky_init(SageApp* app, void* user_data) {
     if (sage_asset_load(st->assets, "config/timecycle", SAGE_ASSET_SCHEMA, &h_tc) == SAGE_OK &&
         sage_asset_get_schema(st->assets, h_tc, &tc_view) == SAGE_OK) {
         (void)sage_sky_load_schema(st->sky, &tc_view);
+    }
+
+    /* Shared HUD strip shaders (optional: the demo runs without a HUD if missing) */
+    {
+        SageAssetHandle hv = 0u, hf = 0u;
+        if (sage_asset_load(st->assets, "shaders/ui.vert", SAGE_ASSET_SHADER, &hv) == SAGE_OK &&
+            sage_asset_get_shader(st->assets, hv, &st->sh_ui_vs) == SAGE_OK &&
+            sage_asset_load(st->assets, "shaders/ui.frag", SAGE_ASSET_SHADER, &hf) == SAGE_OK &&
+            sage_asset_get_shader(st->assets, hf, &st->sh_ui_fs) == SAGE_OK) {
+            st->ui = sage_ui_create(NULL);
+        }
     }
 
     /* Load all 12 M4+M5 shaders */
@@ -537,6 +591,7 @@ extern "C" SageResult sky_init(SageApp* app, void* user_data) {
     st->r3d = sage_r3d_create(r3d_gpu, &rcfg, &sh, NULL);
     if (!st->r3d) return SAGE_ERR_RENDER;
     sage_r3d_set_sky(st->r3d, st->sky);
+    sage_r3d_set_overlay_callback(st->r3d, sky_overlay_cb, st);
 
     /* Upload SAGETEX1 CloudMapA/B from demo.sagepack */
     SageAssetHandle h_cm = 0u;
@@ -592,6 +647,7 @@ extern "C" void sky_shutdown(SageApp* /*app*/, void* user_data) {
                     (double)stats.vram_budget_bytes / (1024.0 * 1024.0),
                     stats.gpu_time_ms);
     }
+    if (st->ui) sage_ui_destroy(st->ui);
     sage_r3d_destroy(st->r3d);
     sage_sky_destroy(st->sky);
     sage_gpu_device_destroy(st->ink_gpu);
@@ -696,7 +752,7 @@ int main(int argc, char** argv) {
     } else {
         std::printf("GPU backend: %s (CPU Ink fallback)\n", sage_gpu_backend_name(active_backend));
     }
-    std::printf("Controls: 1-5 weather, R region, L lightning, Space pause 24h, WASD orbit, G debug, T ACES/AgX, Esc quit\n");
+    std::printf("Controls: 1-5 weather, R region, L lightning, Space pause 24h, WASD/drag orbit, Q/E/wheel zoom, C camera, F1 HUD, G debug, T ACES/AgX, Esc quit\n");
 
     SkyDemoState state = {};
     state.pack_dir = pack_dir;

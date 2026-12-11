@@ -146,6 +146,10 @@ static SageResult sdl3_poll_events(void* raw,
                 sage_input_feed_mouse_motion(input, ev.motion.x, ev.motion.y,
                                              ev.motion.xrel, ev.motion.yrel);
                 break;
+            case SDL_EVENT_MOUSE_WHEEL:
+                sage_input_feed_mouse_wheel(input, ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED
+                                                       ? -ev.wheel.y : ev.wheel.y);
+                break;
             case SDL_EVENT_GAMEPAD_ADDED:
                 open_first_gamepad_if_none(sdl);
                 break;

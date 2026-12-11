@@ -367,6 +367,7 @@ void sage_input_begin_frame(SageInput* input) {
     memset(input->gamepad_released, 0, sizeof(input->gamepad_released));
     input->mouse_dx = 0.0f;
     input->mouse_dy = 0.0f;
+    input->mouse_wheel = 0.0f;
 }
 
 void sage_input_feed_key(SageInput* input, SageKey key, int down) {
@@ -392,6 +393,11 @@ void sage_input_feed_mouse_motion(SageInput* input, float x, float y, float dx, 
     input->mouse_y = y;
     input->mouse_dx += dx;
     input->mouse_dy += dy;
+}
+
+void sage_input_feed_mouse_wheel(SageInput* input, float delta) {
+    if (!input) return;
+    input->mouse_wheel += delta;
 }
 
 void sage_input_feed_gamepad_button(SageInput* input, SageGamepadButton button, int down) {

@@ -26,6 +26,8 @@
 #include "sage/sage_ui.h"
 #include "sage/sage_volume.h"
 
+#include "sage_demo.h" /* examples/raylib/common shared harness: damped camera rig + HUD strip */
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -95,9 +97,7 @@ struct ExplosionDemo {
     SageUiId ui_panel = 0, ui_title = 0, ui_stats = 0, ui_hint = 0;
     int ui_gpu_inited = 0;
 
-    float cam_yaw = .9f, cam_pitch = .28f;
-    float cam_dist = 40.0f, cam_dist_min = 5.0f, cam_dist_max = 200.0f;
-    float cam_target[3] = {0, 0, 0};
+    SageDemoCamera camera = {}; /* damped orbit rig framed on the volume in init_scene() */
     float floor_y = -5.0f;
     float vol_center[3] = {0, 0, 0};
     float vol_extent = 10.0f;
@@ -145,16 +145,29 @@ bool open_volume(ExplosionDemo* st) {
     for (int k = 0; k < 3; ++k)
         ext[k] = (float)info.dimensions[k] * info.voxel_size_m;
     st->vol_extent = std::max(ext[0], std::max(ext[1], ext[2]));
-    for (int k = 0; k < 3; ++k) {
+    for (int k = 0; k < 3; ++k)
         st->vol_center[k] = info.origin[k] + ext[k] * .5f;
-        st->cam_target[k] = st->vol_center[k];
-    }
     st->floor_y = info.origin[1] - .01f * st->vol_extent;
-    st->cam_target[1] = info.origin[1] + ext[1] * .52f;
-    st->cam_dist = st->vol_extent * 1.55f;
-    st->cam_dist_min = st->vol_extent * .45f;
-    st->cam_dist_max = st->vol_extent * 5.0f;
-    st->cam_pitch = .22f;
+    {
+        /* Pre-harness framing: yaw .9, pitch .22, 1.55 extents from the plume. */
+        SageDemoCameraConfig cc = sage_demo_camera_config_default();
+        const float yaw = .9f, pitch = .22f, dist = st->vol_extent * 1.55f;
+        cc.target[0] = st->vol_center[0];
+        cc.target[1] = info.origin[1] + ext[1] * .52f;
+        cc.target[2] = st->vol_center[2];
+        cc.position[0] = cc.target[0] + dist * std::sin(yaw) * std::cos(pitch);
+        cc.position[1] = cc.target[1] + dist * std::sin(pitch);
+        cc.position[2] = cc.target[2] + dist * std::cos(yaw) * std::cos(pitch);
+        cc.fov_y_degrees = 45.0f;
+        cc.min_distance = st->vol_extent * .45f;
+        cc.max_distance = st->vol_extent * 5.0f;
+        cc.min_elevation_deg = 1.0f;
+        cc.max_elevation_deg = 77.0f;
+        cc.key_turn_speed = .9f;
+        cc.key_zoom_speed = .6f;
+        cc.move_speed = st->vol_extent * .5f; /* free-fly scale follows the volume */
+        sage_demo_camera_init(&st->camera, &cc);
+    }
 
     st->seq = sage_seq_create(nullptr);
     if (!st->seq)
@@ -290,16 +303,9 @@ bool init_scene(ExplosionDemo* st, SageGpuDevice* gpu, int use_swapchain) {
 
 void submit_scene(ExplosionDemo* st) {
     SageCamera3D cam = sage_r3d_camera_default();
-    const float cp = std::cos(st->cam_pitch), sp = std::sin(st->cam_pitch);
-    cam.position[0] = st->cam_target[0] + st->cam_dist * std::sin(st->cam_yaw) * cp;
-    cam.position[1] = st->cam_target[1] + st->cam_dist * sp;
-    cam.position[2] = st->cam_target[2] + st->cam_dist * std::cos(st->cam_yaw) * cp;
-    cam.target[0] = st->cam_target[0];
-    cam.target[1] = st->cam_target[1];
-    cam.target[2] = st->cam_target[2];
-    cam.fov_y_degrees = 45.0f;
+    sage_demo_camera_apply(&st->camera, &cam);
     cam.near_plane = .1f;
-    cam.far_plane = std::max(500.0f, st->cam_dist * 30.0f);
+    cam.far_plane = std::max(500.0f, sage_demo_camera_distance(&st->camera) * 30.0f);
 
     SageSunLight3D sun = sage_r3d_sun_default();
     sun.direction[0] = .42f;
@@ -413,20 +419,8 @@ void update_input(ExplosionDemo* st, const SageInput* in, float dt) {
         sage_seq_play(st->seq);
         st->paused = 0;
     }
-    if (sage_input_key_down(in, SAGE_KEY_A) || sage_input_key_down(in, SAGE_KEY_LEFT))
-        st->cam_yaw -= .9f * dt;
-    if (sage_input_key_down(in, SAGE_KEY_D) || sage_input_key_down(in, SAGE_KEY_RIGHT))
-        st->cam_yaw += .9f * dt;
-    if (sage_input_key_down(in, SAGE_KEY_W) || sage_input_key_down(in, SAGE_KEY_UP))
-        st->cam_pitch += .6f * dt;
-    if (sage_input_key_down(in, SAGE_KEY_S) || sage_input_key_down(in, SAGE_KEY_DOWN))
-        st->cam_pitch -= .6f * dt;
-    if (sage_input_key_down(in, SAGE_KEY_Q))
-        st->cam_dist -= st->vol_extent * .9f * dt;
-    if (sage_input_key_down(in, SAGE_KEY_E))
-        st->cam_dist += st->vol_extent * .9f * dt;
-    st->cam_pitch = clampf(st->cam_pitch, .02f, 1.35f);
-    st->cam_dist = clampf(st->cam_dist, st->cam_dist_min, st->cam_dist_max);
+    const int on_panel = st->show_hud && in->mouse_x < 774.0f && in->mouse_y < 136.0f;
+    sage_demo_camera_update(&st->camera, in, dt, on_panel);
 }
 
 /* ------------------------------------------------------------ app mode --- */
@@ -457,8 +451,8 @@ SageResult demo_init(SageApp* app, void* ud) {
         st->ui_hint =
             sage_ui_add_label(st->ui, 26, 76, 1.0f, "", gold);
         sage_ui_set_text(st->ui, st->ui_hint,
-                         "CC0 VDB · EmberGen/JangaFX  |  A/D:Orbit  W/S:Pitch  Q/E:Zoom  "
-                         "Space:Pause  R:Restart  F1:HUD");
+                         "CC0 VDB · EmberGen/JangaFX  |  WASD/Drag:Orbit  Q/E/Wheel:Zoom  "
+                         "C:Camera  Space:Pause  R:Restart  F1:HUD");
     }
     return SAGE_OK;
 }
@@ -474,6 +468,19 @@ void demo_frame(SageApp* app, float dt, void* ud) {
         return;
     }
     update_input(st, in, fdt);
+    if (st->ui && in) {
+        /* Rebuild the retained panel batch every frame (before the harness port it
+         * was never built, so the panel did not draw), then the shared strip. */
+        sage_ui_update(st->ui, in, st->width, st->height, fdt);
+        SageDemoHud hud = {};
+        hud.fps = st->fps;
+        hud.frame_ms = (float)st->last_frame_ms;
+        hud.camera_mode = sage_demo_camera_mode_name(st->camera.mode);
+        hud.camera_key = "C";
+        hud.mode_age_s = st->camera.mode_age_s;
+        hud.hint = "WASD/DRAG ORBIT  Q/E/WHEEL ZOOM";
+        sage_demo_hud_draw(st->ui, st->width, st->height, &hud);
+    }
     (void)render_frame(st, fdt);
     update_hud(st);
 }
@@ -568,9 +575,10 @@ int run_bench(ExplosionDemo* st) {
                     vi.frame_count, vi.frames_per_second, vi.dimensions[0], vi.voxel_size_m,
                     st->vol_extent);
     }
+    st->camera.config.auto_orbit_speed = .0035f * 30.0f;
     /* Warm-up (pipeline/atlas creation, first-frame uploads) is excluded. */
     for (int i = 0; i < 10; ++i) {
-        st->cam_yaw += .0035f;
+        sage_demo_camera_update(&st->camera, nullptr, 1.0f / 30.0f, 0); /* .0035 rad/frame spin */
         if (render_frame(st, 1.0f / 30.0f) != SAGE_OK) {
             std::fprintf(stderr, "warm-up frame %d failed\n", i);
             demo_shutdown(nullptr, st);
@@ -579,7 +587,7 @@ int run_bench(ExplosionDemo* st) {
         }
     }
     for (int i = 0; i < st->bench_frames; ++i) {
-        st->cam_yaw += .0035f;
+        sage_demo_camera_update(&st->camera, nullptr, 1.0f / 30.0f, 0); /* .0035 rad/frame spin */
         if (render_frame(st, 1.0f / 30.0f) != SAGE_OK) {
             std::fprintf(stderr, "frame %d failed\n", i);
             demo_shutdown(nullptr, st);

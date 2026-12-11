@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Host-only synthetic VBR1 fixture generator for the M20.5 demo and tests.
-// Mirrors examples/fluid_demo.cpp's procedural explosion in the native index
+// Mirrors examples/raylib/fluid_demo.cpp's procedural explosion in the native index
 // topology so no input .vdb files are required at build time.
 #include "sage_vbr_import.h"
 

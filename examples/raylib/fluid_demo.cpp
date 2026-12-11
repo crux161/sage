@@ -11,8 +11,8 @@
  *   Tier 3  Cinematic— sage_seq volume track scrubbing a streamed SAGEVDB1
  *                      explosion cache with depth-aware raymarch.
  *
- * Keys: 1/2/3 tier, R reset, Space pause, F1 HUD, WASD/arrows orbit,
- *       Q/E dolly.  `--bench [dir] [pack] [frames]` runs headless acceptance.
+ * Keys: 1/2/3 tier, R reset, Space pause, F1 HUD, WASD/arrows/drag orbit,
+ *       Q/E/wheel dolly, C camera mode (shared examples/raylib/common harness rig).  `--bench [dir] [pack] [frames]` runs headless acceptance.
  */
 #include "sage/sage_asset.h"
 #include "sage/sage_build_info.h"
@@ -28,6 +28,8 @@
 #include "sage/sage_ui.h"
 #include "sage/sage_volume.h"
 #include "sage/sage_volume_pack.h"
+
+#include "sage_demo.h" /* examples/raylib/common shared harness: damped camera rig + HUD strip */
 
 #include <algorithm>
 #include <chrono>
@@ -89,7 +91,7 @@ struct DemoState {
     int paused = 0;
     int show_hud = 1;
     int prev_keys[8] = {};
-    float cam_yaw = .55f, cam_pitch = .28f, cam_dist = 4.2f;
+    SageDemoCamera camera = {}; /* damped orbit rig, initialised in init_common() */
     float emit_timer = 0;
     float sim_time = 0;
     uint32_t liquid_emitted = 0;
@@ -437,14 +439,7 @@ static void step_active(DemoState* st, float dt) {
 
 static void submit_scene(DemoState* st) {
     SageCamera3D cam = sage_r3d_camera_default();
-    float yaw = st->cam_yaw, pitch = st->cam_pitch;
-    cam.position[0] = st->cam_dist * std::sin(yaw) * std::cos(pitch);
-    cam.position[1] = st->cam_dist * std::sin(pitch);
-    cam.position[2] = st->cam_dist * std::cos(yaw) * std::cos(pitch);
-    cam.target[0] = 0;
-    cam.target[1] = -.35f;
-    cam.target[2] = 0;
-    cam.fov_y_degrees = 50.0f;
+    sage_demo_camera_apply(&st->camera, &cam);
 
     SageSunLight3D sun = sage_r3d_sun_default();
     sun.direction[0] = -.35f;
@@ -552,7 +547,25 @@ extern "C" SageResult demo_overlay(SageGpuDevice* gpu, SageGpuRenderPass pass, i
     return SAGE_OK;
 }
 
+static void init_camera(DemoState* st) {
+    /* Pre-harness framing: yaw .55, pitch .28, 4.2 m, looking at the bowl. */
+    SageDemoCameraConfig cc = sage_demo_camera_config_default();
+    const float yaw = .55f, pitch = .28f, dist = 4.2f;
+    cc.position[0] = dist * std::sin(yaw) * std::cos(pitch);
+    cc.position[1] = dist * std::sin(pitch);
+    cc.position[2] = dist * std::cos(yaw) * std::cos(pitch);
+    cc.target[1] = -.35f;
+    cc.fov_y_degrees = 50.0f;
+    cc.min_distance = 2.0f;
+    cc.max_distance = 12.0f;
+    cc.min_elevation_deg = 2.0f;
+    cc.max_elevation_deg = 72.0f;
+    /* 1/2/3, R, Space are demo keys; WASD/arrows/QE orbit, drag + wheel too. */
+    sage_demo_camera_init(&st->camera, &cc);
+}
+
 static bool init_common(DemoState* st, SageGpuDevice* gpu, int use_swapchain) {
+    init_camera(st);
     SageRender3DShaders sh = {};
     struct ShMap {
         const char* name;
@@ -743,23 +756,26 @@ extern "C" void demo_frame(SageApp* app, float dt, void* ud) {
         }
         if (key_pressed(st, 4, sage_input_key_down(in, SAGE_KEY_SPACE))) st->paused = !st->paused;
         if (key_pressed(st, 5, sage_input_key_down(in, SAGE_KEY_F1))) st->show_hud = !st->show_hud;
-        if (sage_input_key_down(in, SAGE_KEY_A) || sage_input_key_down(in, SAGE_KEY_LEFT))
-            st->cam_yaw -= 1.3f * fdt;
-        if (sage_input_key_down(in, SAGE_KEY_D) || sage_input_key_down(in, SAGE_KEY_RIGHT))
-            st->cam_yaw += 1.3f * fdt;
-        if (sage_input_key_down(in, SAGE_KEY_W) || sage_input_key_down(in, SAGE_KEY_UP))
-            st->cam_pitch += .9f * fdt;
-        if (sage_input_key_down(in, SAGE_KEY_S) || sage_input_key_down(in, SAGE_KEY_DOWN))
-            st->cam_pitch -= .9f * fdt;
-        if (sage_input_key_down(in, SAGE_KEY_Q)) st->cam_dist -= 2.2f * fdt;
-        if (sage_input_key_down(in, SAGE_KEY_E)) st->cam_dist += 2.2f * fdt;
     }
-    st->cam_pitch = clampf(st->cam_pitch, .05f, 1.3f);
-    st->cam_dist = clampf(st->cam_dist, 2.0f, 12.0f);
+    const int on_panel = st->show_hud && in && in->mouse_x < 574.0f && in->mouse_y < 136.0f;
+    sage_demo_camera_update(&st->camera, in, fdt, on_panel);
     if (st->fps_accum >= .5f) {
         update_hud(st);
         st->fps_accum = 0;
         st->fps_frames = 0;
+    }
+    if (st->ui && in) {
+        /* Rebuild the retained panel batch every frame (it was never built before
+         * the harness port, so the M20 panel did not draw), then the shared strip. */
+        sage_ui_update(st->ui, in, st->width, st->height, fdt);
+        SageDemoHud hud = {};
+        hud.fps = st->fps;
+        hud.frame_ms = (float)st->last_frame_ms;
+        hud.camera_mode = sage_demo_camera_mode_name(st->camera.mode);
+        hud.camera_key = "C";
+        hud.mode_age_s = st->camera.mode_age_s;
+        hud.hint = "WASD/DRAG ORBIT  Q/E/WHEEL ZOOM";
+        sage_demo_hud_draw(st->ui, st->width, st->height, &hud);
     }
 }
 
