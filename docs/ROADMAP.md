@@ -143,7 +143,7 @@ pins down concrete requirements that shape M1–M4:
 | Open-World Streaming & LOD (`sage_stream`) | **M9 Done** — async cell streaming (`SageJobPool` + nested `.sagepack` sub-packs), multi-tier LOD0..LOD2 + HLOD/imposter horizon, per-cell `SAGESDF1` RT proxies, MLO interior portal culling, 6-plane frustum + 64×36 Hi-Z occlusion culling, heightfield terrain + ASTC splat + Jolt/Bullet tiles |
 | AI, Navigation & Population (`sage_ai`) | **M10 scoped implementation complete** — navigation, utility behavior and ambient population; production-scale upgrades in M49 |
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
-| Fluids & volumes | **M20 open-core path complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` rendering and the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
+| Fluids & volumes | **M20 open-core path + M20.5 Vibrant `.vbr` complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` and Vibrant HDDA cinematic rendering with the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
 | Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26–M30 planned** |
 | Production capability & shipping qualification | **M31–M60 planned** — assessed below; no engine-wide parity claim |
 
@@ -735,13 +735,10 @@ Tracked in detail in [docs/MATERIALS_ROADMAP.md](MATERIALS_ROADMAP.md):
   the portable backend fulfills the Tier 2 gameplay fire/smoke requirements.
 - [ ] Optional SPlisHSPlasH adapter and dependency/portability qualification
   (desktop reference oracle, not required by the portable core).
-- **Dropped by user (2026-12-09): ZibraVDB → Vibrant.** M20's cinematic completion
+- **Dropped by user (2026-12-09): ZibraVDB → Vibrant.** M20's portable completion
   path is the open OpenVDB-to-`SAGEVDB1` pipeline. The reserved backend slot is now
-  `SAGE_VOLUME_VIBRANT`, for the in-house Apache-2.0 Vibrant codec (`../vibrant`).
-  Vibrant is at its M1 scaffold: the core codec and OpenVDB ingest pass their unit
-  tests, and the Vulkan layer decodes RAW_FP16 bricks. A SAGE adapter through
-  `SageVolumePlaybackOps` will be added once Vibrant's HAAR_Q8 benchmarks (its M3)
-  land. No proprietary SDK is planned.
+  `SAGE_VOLUME_VIBRANT`, filled by the in-house Apache-2.0 Vibrant `.vbr` tier-3
+  cinematic path (M20.5 below). No proprietary SDK is planned.
 - **Deferred: NVIDIA NvFlow vendor adapter.** The public BSD-3-Clause SDK requires
   an NVIDIA CUDA/Vulkan host; it cannot execute on the verified Apple M4 Pro or
   KUMO QEMU targets. The plugin boundary (`SageFluidOps` gas hooks) and portable
@@ -765,6 +762,74 @@ passes on **live KUMO QEMU** with identical buoyancy/wind numbers and exit 0.
 Cache layout, limits, dense export and importer usage are documented in
 [ASSET_PACK_V2.md](ASSET_PACK_V2.md). The interactive demo needs a Vulkan
 window; the gas solver and SDK archives remain portable.
+
+#### M20.5 — Vibrant (`.vbr` / VBR1) tier-3 cinematic volumes (2026-12-09; complete)
+
+The Apache-2.0 Vibrant M1–M5 sibling (HDDA rendering over compacted PNanoVDB
+topology) now fills SAGE's open tier-3 cinematic volume slot alongside the
+portable `SAGEVDB1` path.
+
+- [x] `vendor/vibrant/` snapshot (core codec/container math, `vk` atlas/streamer/
+      renderer, PNanoVDB) with documented local interop patches; optional
+      `-DSAGE_VIBRANT_DIR=` sibling override. `SAGE_ENABLE_VIBRANT` is auto-off
+      for cross-compiling (KUMO), missing-Vulkan and OpenGL-only builds, which
+      compile `src/sage_volume_vibrant_stub.c` and keep `SAGEVDB1` intact.
+- [x] C99 boundary: `SAGE_VOLUME_VIBRANT` playback ops parsed from VBR1 packets
+      through ranged `SageVolumeSource`/`SageVfs` reads only (zero stdio in the
+      runtime), CPU trilinear sample/seek/info through PNanoVDB + HAAR_Q8 decode,
+      and an optional async `prepare`/`commit` ops extension used by `sage_seq`.
+- [x] Borrowed-device Vulkan adapter: `vibrant::vk::Context::initExternal` adopts
+      `SageGpuDevice` (`sage_gpu_vk_get_interop_info`); stream upload + atlas
+      decode + transmittance/march/temporal/upsample record into SAGE's frame
+      command buffer. The march samples SAGE's scene depth and clips at opaque
+      geometry; the temporal resolve carries `1 - T`; the upsample writes a
+      full-res RGBA16F premultiplied composite that `sage_fluid_render`'s compose
+      shader blends over the scene color (`SageFluidRenderVolumeStats` reports
+      leaf/frame/residency).
+- [x] Host cook `sage_vdb_import --volume-format=vbr|vdb1` (default `vdb1`),
+      OpenVDB/NanoVDB strictly host-only; `sage_pack`/`SAGEPAK2` forwards `.vbr`
+      through the existing 4 KiB physical pages and the SDK manifest reports
+      `has_vibrant` + `"VBR1": 1`.
+- [x] `sage_fluid_demo --volume-backend=vibrant|vdb1|auto` (auto prefers `.vbr`
+      when the fixture/backend is present) with a tier-3 bench line reporting
+      frame time, streamed payload and GPU residency.
+- [x] `sage_vibrant_test` covers `.vdb → .vbr` cook, SAGEPAK2/SageVfs streaming,
+      scrub/loop/checkpoint determinism (sync + async), deterministic single-frame
+      replay, and depth-buffer occlusion on MoltenVK.
+
+- [x] Out-of-milestone showcase: `sage_explosion_demo` plays the real CC0
+      JangaFX/EmberGen **Ground Explosion** sequence (200 VDB frames, free VDB
+      set, public domain) cooked to VBR1 with
+      `scripts/cook_ground_explosion.sh` (`sage_vdb_import --volume-format=vbr
+      --brick-budget 64`). The demo auto-frames an orbit camera from the union
+      volume bounds, adds a ground plane and boulders for scale, exposes
+      `--sigma/--albedo/--rate`, and offers a headless `--bench` with
+      `--ppm` frame capture (`-DSAGE_EXPLOSION_VBR=...` registers its ctest).
+
+**M20.5 evidence (Apple M4 Pro, MoltenVK; 2026-12-09):** `sage_vibrant_test`
+passes (CPU player, pack streaming, `.vdb` cook, seq/SAGEBIN1 determinism,
+Vulkan occlusion: 8983 px volume visible / 0 px leaked behind an occluder;
+deterministic replay bit-identical) and the **51/51 main CTest suite** passes,
+including `sage_boundary_check`, `sage_sdk_smoke_test` (`has_vibrant: true`),
+and the existing volume/fluid tests unchanged. `sage_fluid_demo --bench` at
+960×540 reports tier 3 Vibrant **1.28–1.80 ms/frame (555–779 fps)** with
+**0.47 MiB** atlas+ring residency and 64 streamed leaves/frame, plus a
+`SAGEVDB1` fallback run; both run with **zero Vulkan validation errors**
+(`VK_LAYER_KHRONOS_validation`). The Ground Explosion showcase renders the full
+200-frame sequence at **3.51–3.55 ms/frame (282–285 fps)** at 960×540
+(~4.8k streamed bricks/frame, **21.2 MiB** atlas+ring residency) with zero
+validation errors. SAGE's own `sage_vdb_import --volume-format=vbr
+--brick-budget 64` cooks all 200 CC0 VDB frames in ~7 s to a container that is
+**byte-identical (SHA-1 match)** to Vibrant's reference `ground_explosion.vbr`,
+and both render the same frame CRC. The `aarch64-unknown-kumo` SDK cross build
+stays green with the stub backend and `SAGEVDB1` fallback (its
+`sage_boundary_check` passes; cross binaries are not host-runnable).
+
+Known limits (matching Vibrant M5): the `.vbr` container is density-only
+(temperature/velocity channels reserved), so SAGE keeps `SAGEVDB1` as the
+portable gameplay path; M21 quality-profile budgets map onto
+`SageVolumeVibrantGpuConfig` (atlas slots / ring bytes / transient images) when
+that branch lands.
 
 ---
 

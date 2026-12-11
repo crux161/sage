@@ -1,0 +1,38 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Depth-aware composite of the half-res far-field SDF canopy march over the
+ * resolved near-field HDR scene, with a dithered distance crossfade so the
+ * mesh -> SDF handoff at the fade band does not pop.
+ */
+@s2l_tex2d(0, u_scene)   /* resolved HDR scene color */
+@s2l_tex2d(1, u_depth)   /* stored scene depth */
+@s2l_tex2d(2, u_march)   /* half-res march: rgb shaded color, a = hit distance */
+
+@s2l_push(SdfCompPush) {
+    vec4 fade;           /* x = fade start m, y = fade end m, z = near, w = far */
+    vec4 res;            /* x = width, y = height, z/w unused */
+} pc;
+
+@s2l_in(0, vec2, v_uv)
+@s2l_frag_out(0, vec4, out_rgba)
+
+void main() {
+    vec3 scene = texture(u_scene, v_uv).rgb;
+    vec4 march = texture(u_march, v_uv);
+    float hit_t = march.a;
+    if (hit_t <= 0.0) {
+        out_rgba = vec4(scene, 1.0);
+        return;
+    }
+    float scene_d = texture(u_depth, v_uv).r;
+    float zn = pc.fade.z, zf = pc.fade.w;
+    float lin = (2.0 * zn * zf) / max(zf + zn - (scene_d * 2.0 - 1.0) * (zf - zn), 1e-4);
+    if (hit_t >= lin) {
+        out_rgba = vec4(scene, 1.0);
+        return;
+    }
+    float a = smoothstep(pc.fade.x, pc.fade.y, hit_t);
+    float dith = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    a = clamp(a + (dith - 0.5) * 0.12, 0.0, 1.0);
+    out_rgba = vec4(mix(scene, march.rgb, a), 1.0);
+}

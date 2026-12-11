@@ -501,11 +501,67 @@ target_compile_features(sage_ui PUBLIC c_std_99)
 set_target_properties(sage_ui PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_ui PUBLIC sage_asset sage_gpu sage_platform sage_ecs)
 
+# ---------------------------------------------------------------------------
+# M20.5: optional Vibrant (.vbr / VBR1) tier-3 cinematic volume backend.
+#
+# Apache-2.0 sibling snapshot in vendor/vibrant (override -DSAGE_VIBRANT_DIR=...).
+# The C99 public boundary never sees Vulkan or C++ types; vibrant::vk is gated
+# to desktop Vulkan 1.2+/MoltenVK builds. KUMO (aarch64-unknown-kumo), OpenGL and
+# CPU Ink builds compile src/sage_volume_vibrant_stub.c instead and .vbr opens
+# report unavailable so playback stays on SAGEVDB1 with zero broken symbols.
+# ---------------------------------------------------------------------------
+option(SAGE_ENABLE_VIBRANT "Build the Apache-2.0 Vibrant .vbr tier-3 volume backend (Vulkan 1.2+)" ON)
+if(SAGE_ENABLE_VIBRANT AND CMAKE_CROSSCOMPILING)
+    message(STATUS "Vibrant: disabled for cross-compiling builds (SAGEVDB1 fallback)")
+    set(SAGE_ENABLE_VIBRANT OFF)
+endif()
+if(SAGE_ENABLE_VIBRANT)
+    find_package(Vulkan QUIET)
+    if(NOT Vulkan_FOUND)
+        message(STATUS "Vibrant: Vulkan loader not found; building the SAGEVDB1 fallback stub")
+        set(SAGE_ENABLE_VIBRANT OFF)
+    endif()
+endif()
+if(SAGE_ENABLE_VIBRANT)
+    set(SAGE_VIBRANT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/vibrant"
+        CACHE PATH "Vibrant (Apache-2.0) source directory for the .vbr tier-3 backend")
+    add_library(sage_vibrant_runtime STATIC
+        src/sage_volume_vibrant.cpp
+        ${SAGE_VIBRANT_DIR}/core/src/haar.cpp
+        ${SAGE_VIBRANT_DIR}/core/src/quantize.cpp
+        ${SAGE_VIBRANT_DIR}/core/src/slot_cache.cpp
+        ${SAGE_VIBRANT_DIR}/vk/src/context.cpp
+        ${SAGE_VIBRANT_DIR}/vk/src/atlas.cpp
+        ${SAGE_VIBRANT_DIR}/vk/src/haar_decoder.cpp
+        ${SAGE_VIBRANT_DIR}/vk/src/streamer.cpp
+        ${SAGE_VIBRANT_DIR}/vk/src/renderer.cpp
+    )
+    target_include_directories(sage_vibrant_runtime
+        PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+                ${SAGE_VIBRANT_DIR}/core/include
+                ${SAGE_VIBRANT_DIR}/vk/include
+                ${SAGE_VIBRANT_DIR}/external/pnanovdb)
+    target_compile_features(sage_vibrant_runtime PRIVATE cxx_std_20)
+    set_target_properties(sage_vibrant_runtime PROPERTIES CXX_EXTENSIONS OFF)
+    target_compile_definitions(sage_vibrant_runtime PRIVATE
+        VIBRANT_EMBEDDED_ONLY=1
+        VIBRANT_SHADER_DIR="")
+    sage_apply_cxx_portability(sage_vibrant_runtime)
+    target_link_libraries(sage_vibrant_runtime PUBLIC Vulkan::Vulkan PRIVATE sage_gpu)
+    message(STATUS "Vibrant: .vbr tier-3 backend enabled (${SAGE_VIBRANT_DIR})")
+endif()
+
 add_library(sage_volume STATIC src/sage_volume.c)
-target_include_directories(sage_volume PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include> PRIVATE vendor/xxhash)
+target_include_directories(sage_volume PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include> PRIVATE vendor/xxhash ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_features(sage_volume PUBLIC c_std_99)
 set_target_properties(sage_volume PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_volume PUBLIC sage_asset sage_platform PRIVATE sage_lz4)
+if(SAGE_ENABLE_VIBRANT)
+    target_link_libraries(sage_volume PUBLIC sage_vibrant_runtime)
+else()
+    target_sources(sage_volume PRIVATE src/sage_volume_vibrant_stub.c)
+endif()
 
 add_library(sage_fluid STATIC src/sage_fluid.c src/sage_fluid_vk.c src/sage_fluid_gas.c)
 target_include_directories(sage_fluid PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
@@ -686,6 +742,43 @@ if(NOT CMAKE_CROSSCOMPILING)
             sage_bc7enc
             sage_astcenc
     )
+
+    # Host-only rainforest baker: deterministic eshi rainforest.cpp (libsumi)
+    # -> streamable SAGEPAK2 world. rainforest.cpp / libsumi / packing code
+    # never enter runtime core archives (sage_boundary_check enforced).
+    add_executable(sage_rainforest_bake tools/sage_rainforest_bake.cpp)
+    target_compile_features(sage_rainforest_bake PRIVATE cxx_std_17)
+    set_target_properties(sage_rainforest_bake PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_rainforest_bake)
+    target_include_directories(sage_rainforest_bake PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/eshi
+        ${CMAKE_CURRENT_SOURCE_DIR}/vendor/libsumi/include
+    )
+    target_compile_definitions(sage_rainforest_bake PRIVATE
+        SUMI_NO_IOSTREAM=1
+        SAGE_RAINFOREST_AUDIO_DIR="${CMAKE_CURRENT_SOURCE_DIR}/resources/audio"
+        SAGE_RAINFOREST_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders")
+    target_link_libraries(sage_rainforest_bake PRIVATE sage_pack_lib sage_rt)
+
+    # Baked explorable rainforest world (64 x 128 m cells, 1024 m region).
+    set(SAGE_RAINFOREST_PACK_FILE "${CMAKE_CURRENT_BINARY_DIR}/rainforest.sagepack")
+    file(GLOB SAGE_RAINFOREST_SHADER_DEPS
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_r3d_*"
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sage_sky_*")
+    add_custom_command(
+        OUTPUT "${SAGE_RAINFOREST_PACK_FILE}"
+        COMMAND sage_rainforest_bake
+            "--size=1024" "--cell-size=128"
+            "--out=${SAGE_RAINFOREST_PACK_FILE}" "--budget"
+        DEPENDS sage_rainforest_bake
+            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/eshi/examples/rainforest.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/sage_rainforest_field.h"
+            ${SAGE_RAINFOREST_SHADER_DEPS}
+        COMMENT "Baking rainforest.sagepack [SAGEPAK2] (deterministic rainforest, 64 streamed cells)"
+        VERBATIM
+    )
+    add_custom_target(sage_rainforest_pack DEPENDS "${SAGE_RAINFOREST_PACK_FILE}")
 
     # S7: host-only authoring kernels (libsage_author.a). Desktop hosts only —
     # never linked into the KUMO runtime / sage_player / exported games.
@@ -1140,6 +1233,32 @@ if(SAGE_BUILD_SDL3_DEMO)
         add_dependencies(sage_openworld_demo sage_demo_pack)
     endif()
 
+    # Explorable baked rainforest (sage_rainforest_bake -> rainforest.sagepack).
+    add_executable(sage_rainforest_demo examples/rainforest_demo.cpp)
+    target_compile_features(sage_rainforest_demo PRIVATE cxx_std_11)
+    set_target_properties(sage_rainforest_demo PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_rainforest_demo)
+    target_compile_definitions(sage_rainforest_demo PRIVATE
+        SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(sage_rainforest_demo PRIVATE sage_platform_sdl3 sage_stream sage_sky sage_asset)
+    if(TARGET sage_rainforest_pack)
+        add_dependencies(sage_rainforest_demo sage_rainforest_pack)
+        if(SAGE_BUILD_TESTS)
+            add_test(NAME sage_rainforest_demo_bench_vulkan
+                COMMAND sage_rainforest_demo --backend=vulkan --bench-seconds=5
+                        "--pack=${SAGE_RAINFOREST_PACK_FILE}")
+            add_test(NAME sage_rainforest_demo_bench_gl
+                COMMAND sage_rainforest_demo --backend=gl --bench-seconds=5
+                        "--pack=${SAGE_RAINFOREST_PACK_FILE}")
+            add_test(NAME sage_rainforest_demo_bench_ink
+                COMMAND sage_rainforest_demo --backend=ink --bench-seconds=5
+                        "--pack=${SAGE_RAINFOREST_PACK_FILE}")
+            set_tests_properties(sage_rainforest_demo_bench_vulkan sage_rainforest_demo_bench_gl
+                                 sage_rainforest_demo_bench_ink
+                                 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
+        endif()
+    endif()
+
     add_executable(sage_city_demo examples/city_demo.cpp)
     target_compile_features(sage_city_demo PRIVATE cxx_std_11)
     set_target_properties(sage_city_demo PROPERTIES CXX_EXTENSIONS OFF)
@@ -1222,6 +1341,34 @@ if(SAGE_BUILD_SDL3_DEMO)
         add_test(NAME sage_fluid_demo_bench
             COMMAND sage_fluid_demo --bench "${CMAKE_CURRENT_BINARY_DIR}" demo.sagepack 30)
         set_tests_properties(sage_fluid_demo_bench PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endif()
+
+    # M20.5 showcase (not a numbered milestone): real CC0 JangaFX "Ground
+    # Explosion" VDB sequence cooked to VBR1 and rendered through the Vibrant
+    # tier-3 path. Cook with scripts/cook_ground_explosion.sh, then point the
+    # ctest at it with -DSAGE_EXPLOSION_VBR=/path/ground_explosion.vbr.
+    if(TARGET sage_vibrant_runtime)
+        add_executable(sage_explosion_demo examples/explosion_demo.cpp)
+        target_compile_features(sage_explosion_demo PRIVATE cxx_std_17)
+        set_target_properties(sage_explosion_demo PROPERTIES CXX_EXTENSIONS OFF)
+        sage_apply_cxx_portability(sage_explosion_demo)
+        target_compile_definitions(sage_explosion_demo PRIVATE
+            SAGE_DEFAULT_PACK_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+        target_link_libraries(sage_explosion_demo PRIVATE
+            sage_platform_sdl3 sage_render3d sage_material sage_ui sage_sky sage_asset
+            sage_fluid sage_fluid_render sage_volume sage_seq)
+        if(TARGET sage_demo_pack)
+            add_dependencies(sage_explosion_demo sage_demo_pack)
+        endif()
+        set(SAGE_EXPLOSION_VBR "" CACHE FILEPATH
+            "Pre-cooked Vibrant ground explosion .vbr used by sage_explosion_demo_bench")
+        if(SAGE_BUILD_TESTS AND SAGE_EXPLOSION_VBR AND EXISTS "${SAGE_EXPLOSION_VBR}")
+            add_test(NAME sage_explosion_demo_bench
+                COMMAND sage_explosion_demo "--volume=${SAGE_EXPLOSION_VBR}" --bench --frames 30
+                        --width 640 --height 360)
+            set_tests_properties(sage_explosion_demo_bench PROPERTIES
+                SKIP_RETURN_CODE 77 TIMEOUT 600)
+        endif()
     endif()
 endif()
 
@@ -1396,6 +1543,29 @@ if(SAGE_BUILD_TESTS)
                  COMMAND sage_stream_test "${CMAKE_CURRENT_BINARY_DIR}" "demo.sagepack")
     else()
         add_test(NAME sage_stream_test COMMAND sage_stream_test)
+    endif()
+
+    # Rainforest exit gate: deterministic instances, heightfield raycasts,
+    # character grounding, provider seam + SageVfs-only loading. Host-side
+    # reference extraction shares the baker's field header (never in core).
+    if(TARGET sage_rainforest_bake)
+        add_executable(sage_rainforest_test tests/sage_rainforest_test.cpp)
+        target_compile_features(sage_rainforest_test PRIVATE cxx_std_17)
+        set_target_properties(sage_rainforest_test PROPERTIES CXX_EXTENSIONS OFF)
+        sage_apply_cxx_portability(sage_rainforest_test)
+        target_include_directories(sage_rainforest_test PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools
+            ${CMAKE_CURRENT_SOURCE_DIR}/vendor/eshi
+            ${CMAKE_CURRENT_SOURCE_DIR}/vendor/libsumi/include
+        )
+        target_compile_definitions(sage_rainforest_test PRIVATE SUMI_NO_IOSTREAM=1)
+        target_link_libraries(sage_rainforest_test PRIVATE sage_stream sage_asset sage_phys sage_ecs sage_render3d)
+        if(TARGET sage_rainforest_pack)
+            add_dependencies(sage_rainforest_test sage_rainforest_pack)
+            add_test(NAME sage_rainforest_test
+                     COMMAND sage_rainforest_test "${SAGE_RAINFOREST_PACK_FILE}")
+            set_tests_properties(sage_rainforest_test PROPERTIES TIMEOUT 300)
+        endif()
     endif()
 
     add_executable(sage_ai_test tests/sage_ai_test.c)
@@ -1690,6 +1860,9 @@ if(SAGE_BUILD_TESTS)
         "$<TARGET_FILE:sage_replay>"
         "$<TARGET_FILE:sage_player_main>"
     )
+    if(TARGET sage_vibrant_runtime)
+        list(APPEND SAGE_CORE_ARCHIVE_FILES "$<TARGET_FILE:sage_vibrant_runtime>")
+    endif()
     string(JOIN " " SAGE_CORE_ARCHIVES_ARG ${SAGE_CORE_ARCHIVE_FILES})
     add_test(
         NAME sage_boundary_check
@@ -1717,6 +1890,11 @@ if(APPLE AND NOT CMAKE_CROSSCOMPILING)
     set(SAGE_SDK_HAS_METAL_RT "true")
 else()
     set(SAGE_SDK_HAS_METAL_RT "false")
+endif()
+if(SAGE_ENABLE_VIBRANT)
+    set(SAGE_SDK_HAS_VIBRANT_BOOL "true")
+else()
+    set(SAGE_SDK_HAS_VIBRANT_BOOL "false")
 endif()
 if(SAGE_BUILT_WITH_NIMBUS_SDK)
     set(SAGE_SDK_BUILT_WITH_NIMBUS_BOOL "true")
@@ -1879,6 +2057,9 @@ set(SAGE_EXPORT_TARGETS
     sage_zstd_dec
     sage_meshopt_dec
 )
+if(TARGET sage_vibrant_runtime)
+    list(APPEND SAGE_EXPORT_TARGETS sage_vibrant_runtime)
+endif()
 if(SAGE_PHYSICS_BACKEND_UPPER STREQUAL "JOLT")
     list(APPEND SAGE_EXPORT_TARGETS Jolt)
 elseif(SAGE_PHYSICS_BACKEND_UPPER STREQUAL "BULLET")
@@ -1997,14 +2178,96 @@ if(SAGE_BUILD_VDB_IMPORT)
     if(OpenVDB_VERSION VERSION_LESS 12)
         message(FATAL_ERROR "The importer requires Apache-2.0 OpenVDB 12 or newer")
     endif()
+    # M20.5: Vibrant .vbr cooking (host-only; OpenVDB/NanoVDB never enter the
+    # runtime archives or the KUMO cross build).
+    set(SAGE_VIBRANT_HOST_COOK OFF)
+    if(SAGE_ENABLE_VIBRANT)
+        find_package(NanoVDB CONFIG QUIET HINTS "${OpenVDB_DIR}/../NanoVDB")
+        if(NanoVDB_FOUND)
+            add_library(sage_vibrant_host STATIC
+                ${SAGE_VIBRANT_DIR}/core/src/haar.cpp
+                ${SAGE_VIBRANT_DIR}/core/src/quantize.cpp
+                ${SAGE_VIBRANT_DIR}/core/src/codec.cpp
+                ${SAGE_VIBRANT_DIR}/core/src/container.cpp
+                ${SAGE_VIBRANT_DIR}/core/src/topology.cpp
+                ${SAGE_VIBRANT_DIR}/core/src/frame_encoder.cpp
+                ${SAGE_VIBRANT_DIR}/core/src/vdb_ingest.cpp
+            )
+            target_include_directories(sage_vibrant_host PUBLIC
+                ${SAGE_VIBRANT_DIR}/core/include
+                ${SAGE_VIBRANT_DIR}/external/pnanovdb
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+            target_compile_features(sage_vibrant_host PUBLIC cxx_std_20)
+            set_target_properties(sage_vibrant_host PROPERTIES CXX_EXTENSIONS OFF)
+            target_compile_definitions(sage_vibrant_host PUBLIC
+                VIBRANT_HAVE_OPENVDB=1 NANOVDB_USE_OPENVDB=1)
+            target_link_libraries(sage_vibrant_host PUBLIC OpenVDB::openvdb NanoVDB::nanovdb)
+            set(SAGE_VIBRANT_HOST_COOK ON)
+        else()
+            message(WARNING "Vibrant: NanoVDB not found; .vbr cooking disabled")
+        endif()
+    endif()
     add_executable(sage_vdb_import tools/sage_vdb_import.cpp)
     target_compile_features(sage_vdb_import PRIVATE cxx_std_17)
     target_link_libraries(sage_vdb_import PRIVATE sage_pack_lib OpenVDB::openvdb)
+    if(SAGE_VIBRANT_HOST_COOK)
+        target_link_libraries(sage_vdb_import PRIVATE sage_vibrant_host)
+        target_compile_definitions(sage_vdb_import PRIVATE SAGE_VIBRANT_VBR_COOK=1)
+        target_compile_features(sage_vdb_import PRIVATE cxx_std_20)
+    endif()
     if(SAGE_BUILD_TESTS)
         add_executable(sage_vdb_import_test tests/sage_vdb_import_test.cpp)
         target_compile_features(sage_vdb_import_test PRIVATE cxx_std_17)
         target_link_libraries(sage_vdb_import_test PRIVATE sage_pack_lib OpenVDB::openvdb)
+        if(SAGE_VIBRANT_HOST_COOK)
+            target_link_libraries(sage_vdb_import_test PRIVATE sage_vibrant_host)
+            target_compile_definitions(sage_vdb_import_test PRIVATE SAGE_VIBRANT_VBR_COOK=1)
+            target_compile_features(sage_vdb_import_test PRIVATE cxx_std_20)
+        endif()
         add_test(NAME sage_vdb_import_test COMMAND sage_vdb_import_test
             "${CMAKE_CURRENT_BINARY_DIR}/sage_vdb_import_fixture.vdb")
     endif()
+    if(SAGE_VIBRANT_HOST_COOK)
+        add_executable(sage_vbr_fixture tools/sage_vbr_fixture.cpp)
+        target_compile_features(sage_vbr_fixture PRIVATE cxx_std_20)
+        target_link_libraries(sage_vbr_fixture PRIVATE sage_vibrant_host)
+        set(SAGE_VIBRANT_FIXTURE_FILE "${CMAKE_CURRENT_BINARY_DIR}/vibrant_explosion.vbr")
+        add_custom_command(
+            OUTPUT "${SAGE_VIBRANT_FIXTURE_FILE}"
+            COMMAND sage_vbr_fixture --output "${SAGE_VIBRANT_FIXTURE_FILE}"
+            DEPENDS sage_vbr_fixture
+            COMMENT "Cooking Vibrant VBR1 fixture [HAAR_Q8, 48 frames, explosion]"
+            VERBATIM)
+        add_custom_target(sage_vibrant_fixture ALL DEPENDS "${SAGE_VIBRANT_FIXTURE_FILE}")
+        if(TARGET sage_fluid_demo)
+            add_dependencies(sage_fluid_demo sage_vibrant_fixture)
+            target_compile_definitions(sage_fluid_demo PRIVATE
+                SAGE_VIBRANT_FIXTURE="${SAGE_VIBRANT_FIXTURE_FILE}")
+        endif()
+    endif()
+endif()
+
+# M20.5 Vibrant backend acceptance: cook/pack/VFS streaming, depth occlusion,
+# sequencer determinism (GPU legs skip with 77 when no Vulkan ICD is present).
+if(SAGE_ENABLE_VIBRANT AND SAGE_BUILD_TESTS AND TARGET sage_vibrant_runtime)
+    add_executable(sage_vibrant_test tests/sage_vibrant_test.cpp)
+    target_compile_features(sage_vibrant_test PRIVATE cxx_std_20)
+    set_target_properties(sage_vibrant_test PROPERTIES CXX_EXTENSIONS OFF)
+    # Host-only test executable (OpenVDB cook legs need exceptions/RTTI); the
+    # runtime archives it links stay -fno-exceptions -fno-rtti.
+    target_link_libraries(sage_vibrant_test PRIVATE
+        sage_fluid_render sage_fluid sage_volume sage_seq sage_render3d
+        sage_pack_lib sage_jobs sage_asset sage_platform)
+    if(SAGE_VIBRANT_HOST_COOK)
+        target_link_libraries(sage_vibrant_test PRIVATE sage_vibrant_host)
+        target_compile_definitions(sage_vibrant_test PRIVATE SAGE_VIBRANT_HOST_COOK=1)
+    endif()
+    set(SAGE_VIBRANT_TEST_FIXTURE "${CMAKE_CURRENT_BINARY_DIR}/vibrant_explosion.vbr")
+    if(TARGET sage_vibrant_fixture)
+        add_dependencies(sage_vibrant_test sage_vibrant_fixture)
+        set(SAGE_VIBRANT_TEST_FIXTURE "${SAGE_VIBRANT_FIXTURE_FILE}")
+    endif()
+    add_test(NAME sage_vibrant_test COMMAND sage_vibrant_test
+        "${SAGE_VIBRANT_TEST_FIXTURE}" "${CMAKE_CURRENT_BINARY_DIR}")
+    set_tests_properties(sage_vibrant_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()

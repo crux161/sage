@@ -41,6 +41,8 @@ struct PointLight {
     vec4 decal_grid;
     vec4 decal_depth;
     vec4 decal_layout;
+    vec4 fog_extinction;
+    vec4 fol_fade;
 } frame;
 
 struct InstanceData {

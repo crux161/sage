@@ -1,0 +1,12 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Push-free fullscreen triangle for the rainforest SDF march / composite
+ * passes (the shared post vert reads flip_v from push bytes these passes
+ * do not provide). UV convention matches each backend's framebuffer origin. */
+@s2l_out(0, vec2, v_uv)
+
+void main() {
+    vec2 corner = vec2(float((S2L_VERTEX_ID & 1) * 4) - 1.0,
+                       float((S2L_VERTEX_ID & 2) * 2) - 1.0);
+    gl_Position = vec4(corner, 0.0, 1.0);
+    v_uv = corner * 0.5 + 0.5;
+}

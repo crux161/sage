@@ -167,6 +167,7 @@ typedef struct SagePostConfig3D {
     float chromatic_aberration; /* 0 = off; radial RGB split growing to ~3 px at the corner at 1080p */
     float film_grain;           /* 0 = off; 0..1 luma-weighted temporal grain */
     float letterbox_aspect;     /* 0 = off; e.g. 2.39 letterboxes the frame to that width/height */
+    float stylized_grade;  /* 0..1 warm-sun / cool-shadow lift grade (default 0) */
 } SagePostConfig3D;
 
 /* M17 Two-Tier Subsurface Scattering mode (runtime switchable). */
@@ -751,6 +752,13 @@ void sage_r3d_set_sky_colors(SageRender3D* r3d,
  *     with a SAGETEX1 texture loaded from SAGEPAK2.
  */
 void sage_r3d_set_sky(SageRender3D* r3d, const SageSky* sky);
+
+/* Chromatic exponential fog extinction per channel (1/m). NULL restores the
+ * scalar sky fog. Used by baked-world demos for Shadertoy-parity haze. */
+void sage_r3d_set_fog_extinction(SageRender3D* r3d, const float extinction_per_m[3]);
+/* Foliage distance crossfade band: instances dither-discard between start and
+ * end metres so a far-field SDF/HLOD pass can take over without popping. */
+void sage_r3d_set_foliage_fade(SageRender3D* r3d, float start_m, float end_m);
 void sage_r3d_sun_from_sky(const SageSky* sky, SageSunLight3D* out_sun);
 SageResult sage_r3d_set_cloud_map_rgba8(SageRender3D* r3d,
                                         const uint8_t* rgba,
@@ -808,6 +816,20 @@ SageResult sage_r3d_submit_mesh(SageRender3D* r3d,
                                 const SageTransform* transform,
                                 const SageMaterial3D* material,
                                 int32_t cast_shadow);
+
+/*
+ * M9 instanced draw group: submits `count` instances of `mesh` as ONE item
+ * (union-AABB frustum culling, per-mesh batching of up to 128 instances per
+ * draw). `mats` is an optional per-instance material array (NULL = one
+ * material for the whole group). Keeps dense instanced foliage within the
+ * per-cell prop budget. Instance records live until the next begin_scene.
+ */
+SageResult sage_r3d_submit_mesh_instanced(SageRender3D* r3d,
+                                          SageMesh3D mesh,
+                                          const SageTransform* transforms,
+                                          const SageMaterial3D* mats,
+                                          uint32_t count,
+                                          int32_t cast_shadow);
 
 /* M16: Submits a mesh instance using a unified M14/M15 SageMaterialHandle from the bound SageMaterialLib. */
 SageResult sage_r3d_submit_mesh_mat(SageRender3D* r3d,

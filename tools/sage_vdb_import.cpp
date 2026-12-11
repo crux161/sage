@@ -11,6 +11,10 @@
 #include <string>
 #include <vector>
 
+#ifdef SAGE_VIBRANT_VBR_COOK
+#include "sage_vbr_import.h"
+#endif
+
 struct VdbInput {
     std::vector<std::string> frames;
     std::string density = "density", temperature = "temperature";
@@ -73,6 +77,8 @@ int main(int argc, char **argv) {
         d.temperature_max_k = 6500;
         d.encoding = SAGE_VOLUME_ENCODING_FP16;
         std::string output;
+        std::string volume_format = "vdb1";
+        int brick_budget = 4 + 4 * 512;
         for (int i = 1; i < argc; ++i) {
             std::string key = argv[i];
             auto next = [&]() {
@@ -109,16 +115,28 @@ int main(int argc, char **argv) {
                 if (e != "fp16" && e != "u8")
                     throw std::invalid_argument("encoding must be fp16 or u8");
                 d.encoding = e == "fp16" ? SAGE_VOLUME_ENCODING_FP16 : SAGE_VOLUME_ENCODING_UINT8;
+            } else if (key == "--volume-format" || key.rfind("--volume-format=", 0) == 0) {
+                volume_format = key == "--volume-format" ? next() : key.substr(16);
+                if (volume_format != "vdb1" && volume_format != "vbr")
+                    throw std::invalid_argument("volume-format must be vdb1 or vbr");
+            } else if (key == "--brick-budget" || key.rfind("--brick-budget=", 0) == 0) {
+                brick_budget = std::atoi(key == "--brick-budget" ? next() : key.substr(15).c_str());
+                if (brick_budget < 4 || brick_budget > 4 + 4 * 512 || (brick_budget % 4) != 0)
+                    throw std::invalid_argument(
+                        "brick-budget must be a multiple of 4 in [4, 2052] bytes");
             } else if (key == "--help") {
                 std::puts(
                     "sage_vdb_import --output CACHE --dims X Y Z [--origin X Y Z] [--voxel-size "
                     "METERS]\n"
                     "  [--fps N] [--density-max N] [--temperature-max K] [--encoding fp16|u8]\n"
-                    "  [--density-grid NAME] [--temperature-grid NAME|-] FRAME.vdb ...\n"
-                    "Explicit output bounds crop/resample input grids. Temperature values must be "
-                    "kelvin.\n"
-                    "Defaults: origin 0, voxel 1m, fps 24, maxima 1/6500K, fp16. All mip levels "
-                    "generated.");
+                    "  [--density-grid NAME] [--temperature-grid NAME|-]\n"
+                    "  [--volume-format vdb1|vbr] [--brick-budget BYTES] FRAME.vdb ...\n"
+                    "vdb1 (default) writes a portable SAGEVDB1 cache; explicit bounds crop/resample "
+                    "input grids.\n"
+                    "vbr writes a Vibrant VBR1 HAAR_Q8 container (M20.5 tier 3; density-only, "
+                    "native grid topology).\n"
+                    "Temperature values must be kelvin. Defaults: origin 0, voxel 1m, fps 24, "
+                    "maxima 1/6500K, fp16.");
                 return 0;
             } else if (key.rfind("--", 0) == 0)
                 throw std::invalid_argument("unknown option " + key);
@@ -137,6 +155,29 @@ int main(int argc, char **argv) {
         d.context = &input;
         d.read_frame = read_vdb_frame;
         openvdb::initialize();
+        if (volume_format == "vbr") {
+#ifdef SAGE_VIBRANT_VBR_COOK
+            /* Exclusive creation avoids silently replacing an existing cache. */
+            FILE *existing = std::fopen(output.c_str(), "rb");
+            if (existing) {
+                std::fclose(existing);
+                throw std::runtime_error("cannot create output (must not exist)");
+            }
+            sage_vbr::CookOptions opt;
+            opt.fps = d.frames_per_second;
+            opt.density_grid = input.density;
+            opt.budget_bytes = brick_budget;
+            std::string error;
+            if (!sage_vbr::cook_vdb_files(input.frames, output, opt, &error))
+                throw std::runtime_error(error);
+            std::printf("Cooked %zu frames to VBR1 (HAAR_Q8): %s\n", input.frames.size(),
+                        output.c_str());
+            return 0;
+#else
+            throw std::runtime_error(
+                "--volume-format=vbr requires SAGE_ENABLE_VIBRANT=ON and NanoVDB (host cook)");
+#endif
+        }
         uint8_t *bytes = nullptr;
         size_t size = 0;
         SageResult result = sage_volume_compile(&d, nullptr, &bytes, &size);

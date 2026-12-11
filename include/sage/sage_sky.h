@@ -157,6 +157,14 @@ void sage_sky_set_time_of_day(SageSky* sky, float hours_0_to_24);
 void sage_sky_set_time_scale(SageSky* sky, float hours_per_second);
 float sage_sky_time_of_day(const SageSky* sky);
 
+/*
+ * Fixed sun direction override (unit vector pointing TOWARD the sun). When
+ * set, it replaces the time-of-day astronomical trajectory for sun/moon
+ * lighting while the timecycle keeps driving colors & weather. Pass NULL to
+ * clear. Also loadable from a TimecycleGlobal schema carrying sun_dir_x/y/z.
+ */
+void sage_sky_set_sun_dir_override(SageSky* sky, const float toward_sun[3]);
+
 /* Weather presets, smooth transitions, regions, and layered modifiers */
 void sage_sky_set_weather(SageSky* sky, SageWeatherPreset preset);
 void sage_sky_transition_to(SageSky* sky, SageWeatherPreset target, float duration_seconds);

@@ -63,6 +63,12 @@ struct DemoState {
     SageSequencer* seq = nullptr;
     SageSeqVolumeState vol_states[SAGE_SEQ_MAX_VOLUME_TRACKS] = {};
     VolumeFixture fixture;
+    /* M20.5 tier-3 source: 0 = auto (vibrant .vbr when present, else vdb1),
+     * 1 = force portable SAGEVDB1, 2 = force Vibrant. */
+    int volume_backend_mode = 0;
+    SageVfs* fixture_vfs = nullptr;
+    char fixture_name[256] = {};
+    SageVolumeBackend volume_backend = SAGE_VOLUME_OPEN;
 
     SageMesh3D mesh_floor = 0, mesh_bowl = 0, mesh_suzanne = 0, mesh_sphere = 0;
     SageMaterial3D mat_floor = {}, mat_bowl = {}, mat_suzanne = {}, mat_sphere = {};
@@ -203,6 +209,55 @@ static SageResult volume_memory_read(void* context, uint64_t offset, void* dst, 
     return SAGE_OK;
 }
 
+/* M20.5: opens the build-time-cooked VBR1 fixture through a stdio SageVfs.
+ * Returns false (leaving st->volume NULL) when the backend is compiled out or
+ * the fixture is absent, so auto mode falls back to SAGEVDB1. */
+static bool open_vibrant_fixture(DemoState* st) {
+#ifdef SAGE_VIBRANT_FIXTURE
+    const char* path = SAGE_VIBRANT_FIXTURE;
+    const char* slash = std::strrchr(path, '/');
+    char dir[1024];
+    size_t dir_len = slash ? (size_t)(slash - path) : 1;
+    SageVolumeConfig cfg;
+    size_t file_size = 0;
+    if (!sage_volume_backend_available(SAGE_VOLUME_VIBRANT))
+        return false;
+    if (dir_len == 0)
+        dir_len = 1;
+    if (dir_len >= sizeof(dir))
+        return false;
+    std::memcpy(dir, slash ? path : ".", slash ? dir_len : 1);
+    dir[slash ? dir_len : 1] = '\0';
+    const char* name = slash ? slash + 1 : path;
+    std::snprintf(st->fixture_name, sizeof(st->fixture_name), "%s", name);
+    st->fixture_vfs = sage_vfs_stdio_create(dir, nullptr);
+    if (!st->fixture_vfs)
+        return false;
+    if (sage_vfs_size(st->fixture_vfs, st->fixture_name, &file_size) != SAGE_OK ||
+        file_size < 64) {
+        sage_vfs_destroy(st->fixture_vfs);
+        st->fixture_vfs = nullptr;
+        return false;
+    }
+    cfg = sage_volume_config_default();
+    cfg.backend = SAGE_VOLUME_VIBRANT;
+    cfg.memory_budget_bytes = 128ull * 1024ull * 1024ull;
+    sage_volume_close(st->volume);
+    st->volume = sage_volume_open_vfs(&cfg, st->fixture_vfs, st->fixture_name, 0, 0, nullptr);
+    if (!st->volume || sage_volume_seek(st->volume, 0, 1) != SAGE_OK) {
+        sage_volume_close(st->volume);
+        st->volume = nullptr;
+        sage_vfs_destroy(st->fixture_vfs);
+        st->fixture_vfs = nullptr;
+        return false;
+    }
+    return true;
+#else
+    (void)st;
+    return false;
+#endif
+}
+
 static bool build_explosion(DemoState* st) {
     SageVolumeBuildDesc build = {};
     build.dimensions[0] = build.dimensions[1] = build.dimensions[2] = 32;
@@ -215,12 +270,23 @@ static bool build_explosion(DemoState* st) {
     build.temperature_max_k = 3000.0f;
     build.read_frame = explosion_frame;
     build.encoding = SAGE_VOLUME_ENCODING_FP16;
-    if (sage_volume_compile(&build, nullptr, &st->fixture.bytes, &st->fixture.size) != SAGE_OK)
-        return false;
-    SageVolumeSource source = {&st->fixture, st->fixture.size, volume_memory_read};
-    sage_volume_close(st->volume);
-    st->volume = sage_volume_open(nullptr, &source, nullptr);
-    if (!st->volume || sage_volume_seek(st->volume, 0, 1) != SAGE_OK) return false;
+    if (st->volume_backend_mode != 1 && open_vibrant_fixture(st)) {
+        /* Vibrant .vbr selected (explicit or auto with fixture present). */
+    } else {
+        if (st->volume_backend_mode == 2) {
+            std::fprintf(stderr,
+                         "--volume-backend=vibrant requested but no .vbr fixture/backend is "
+                         "available\n");
+            return false;
+        }
+        if (sage_volume_compile(&build, nullptr, &st->fixture.bytes, &st->fixture.size) != SAGE_OK)
+            return false;
+        SageVolumeSource source = {&st->fixture, st->fixture.size, volume_memory_read};
+        sage_volume_close(st->volume);
+        st->volume = sage_volume_open(nullptr, &source, nullptr);
+        if (!st->volume || sage_volume_seek(st->volume, 0, 1) != SAGE_OK) return false;
+    }
+    st->volume_backend = sage_volume_player_backend(st->volume);
     sage_seq_clear(st->seq);
     SageSeqVolumeTrack track = {};
     track.player = st->volume;
@@ -611,7 +677,9 @@ static void update_hud(DemoState* st) {
     char buf[192];
     const char* names[3] = {"TIER 1 · PBF LIQUID + BTDF WATER",
                             "TIER 2 · SPARSE GAS FIRE/SMOKE",
-                            "TIER 3 · SAGEVDB1 CINEMATIC VOLUME"};
+                            st->volume_backend == SAGE_VOLUME_VIBRANT
+                                ? "TIER 3 · VIBRANT .VBR HDDA CINEMATIC VOLUME"
+                                : "TIER 3 · SAGEVDB1 CINEMATIC VOLUME"};
     if (st->fps_frames > 0 && st->fps_accum > 0)
         st->fps = (float)st->fps_frames / st->fps_accum;
     sage_ui_set_text(st->ui, st->ui_tier, names[st->tier]);
@@ -710,10 +778,11 @@ extern "C" void demo_shutdown(SageApp*, void* ud) {
     if (st->suzanne_sdf.distances) sage_phys_mesh_sdf_free(&st->suzanne_sdf);
     if (st->assets) sage_asset_manager_destroy(st->assets);
     if (st->vfs) sage_vfs_destroy(st->vfs);
+    if (st->fixture_vfs) sage_vfs_destroy(st->fixture_vfs);
     if (st->fixture.bytes) sage_free(nullptr, st->fixture.bytes);
 }
 
-static int run_bench(const char* pack_dir, const char* pack_name, int frames) {
+static int run_bench(const char* pack_dir, const char* pack_name, int frames, int volume_mode) {
     DemoState st;
     SageGpuDeviceConfig gc = sage_gpu_device_config_default();
     SageGpuDevice* gpu;
@@ -721,6 +790,7 @@ static int run_bench(const char* pack_dir, const char* pack_name, int frames) {
     st.pack_dir = pack_dir;
     st.width = 960;
     st.height = 540;
+    st.volume_backend_mode = volume_mode;
     (void)pack_name;
     gc.preferred_backend = SAGE_GPU_BACKEND_VULKAN;
     gc.present_mode = SAGE_GPU_PRESENT_OFFSCREEN;
@@ -737,7 +807,10 @@ static int run_bench(const char* pack_dir, const char* pack_name, int frames) {
         rc = 1;
         goto done;
     }
-    std::printf("M20 three-tier bench @ %dx%d, %d frames/tier\n", st.width, st.height, frames);
+    std::printf("M20 three-tier bench @ %dx%d, %d frames/tier | tier 3 volume: %s\n", st.width,
+                st.height, frames,
+                st.volume_backend == SAGE_VOLUME_VIBRANT ? "vibrant .vbr (HDDA)"
+                                                         : "SAGEVDB1 (dense)");
     for (int tier = 0; tier < 3 && rc == 0; ++tier) {
         apply_tier(&st, tier);
         for (int i = 0; i < 10; ++i) {
@@ -767,6 +840,16 @@ static int run_bench(const char* pack_dir, const char* pack_name, int frames) {
             tier + 1, total_ms / (double)frames, 1000.0 * (double)frames / total_ms,
             step_sum / (double)frames, rs.draw_calls, rs.liquid_particles, rs.liquid_gpu,
             rs.gas_cells, rs.volume_cells, (double)rs.gpu_bytes / (1024.0 * 1024.0));
+        if (tier == 2) {
+            SageFluidRenderVolumeStats vs;
+            sage_fluid_render_get_volume_stats(st.fr, &vs);
+            std::printf("  tier 3 volume: %s | frame %u | leaves %u | streamed %.2f MiB | "
+                        "resident %.2f MiB\n",
+                        vs.backend == SAGE_VOLUME_VIBRANT ? "vibrant(.vbr HDDA)"
+                                                          : "SAGEVDB1(dense)",
+                        vs.frame_index, vs.leaf_count, (double)vs.payload_bytes / 1048576.0,
+                        (double)vs.gpu_bytes / 1048576.0);
+        }
     }
     {
         std::vector<uint8_t> pixels((size_t)st.width * st.height * 4u);
@@ -794,13 +877,29 @@ done:
 int main(int argc, char** argv) {
     const char* pack_dir = SAGE_DEFAULT_PACK_DIR;
     const char* pack_name = "demo.sagepack";
+    int volume_mode = 0; /* 0 auto, 1 vdb1, 2 vibrant */
+    for (int i = 1; i < argc; ++i) {
+        if (std::strncmp(argv[i], "--volume-backend=", 17) == 0) {
+            const char* v = argv[i] + 17;
+            if (std::strcmp(v, "auto") == 0)
+                volume_mode = 0;
+            else if (std::strcmp(v, "vdb1") == 0)
+                volume_mode = 1;
+            else if (std::strcmp(v, "vibrant") == 0)
+                volume_mode = 2;
+            else {
+                std::fprintf(stderr, "unknown --volume-backend=%s (vibrant|vdb1|auto)\n", v);
+                return 2;
+            }
+        }
+    }
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) {
             int frames = 60;
             if (i + 1 < argc && argv[i + 1][0] != '-') pack_dir = argv[++i];
             if (i + 1 < argc && argv[i + 1][0] != '-') pack_name = argv[++i];
             if (i + 1 < argc && argv[i + 1][0] != '-') frames = std::atoi(argv[++i]);
-            return run_bench(pack_dir, pack_name, frames);
+            return run_bench(pack_dir, pack_name, frames, volume_mode);
         }
         if (std::strncmp(argv[i], "--pack-dir=", 11) == 0) pack_dir = argv[i] + 11;
     }
@@ -832,6 +931,7 @@ int main(int argc, char** argv) {
     }
     DemoState st;
     st.pack_dir = pack_dir;
+    st.volume_backend_mode = volume_mode;
     SageResult r = sage_app_run(app, demo_init, demo_frame, demo_shutdown, &st);
     sage_app_destroy(app);
     return r == SAGE_OK ? 0 : 1;

@@ -158,6 +158,12 @@ typedef struct SageTerrainTile {
     uint8_t splat_rgba[SAGE_STREAM_TERRAIN_GRID * SAGE_STREAM_TERRAIN_GRID * 4u]; /* grass,rock,sand,snow */
     SageEntity physics_entity;
     SageMesh3D render_mesh;
+    /* Optional baked cell material (installed by a cell provider). When
+     * albedo_tex != 0 the terrain is submitted textured with base_color as a
+     * multiplicative tint; otherwise base_color is the flat tint (0 = auto).
+     * The stream owns albedo_tex and destroys it on eviction. */
+    SageTexture3D albedo_tex;
+    float base_color[3];
 } SageTerrainTile;
 
 /* Deterministic world height query (continuous across cell borders, multi-km). */
@@ -307,6 +313,37 @@ const SageWorldCell* sage_stream_find_cell(const SageStreamWorld* sw,
                                            int32_t cell_x,
                                            int32_t cell_z);
 void sage_stream_get_stats(const SageStreamWorld* sw, SageStreamStats* out_stats);
+
+/* =========================================================================
+ * Baked Cell Data Seams (data-driven worlds baked by host tools)
+ * =========================================================================*/
+/*
+ * Optional per-cell baked-data provider. When set, procedural terrain/prop/
+ * SDF generation is skipped and the provider is called on the main thread
+ * during cell commit (after the nested `subpacks/cell_X_Z.sagepack` sub-pack
+ * is mounted) to fill the cell from baked assets: terrain heights/splat,
+ * render_mesh, albedo_tex, props and the HLOD proxy. The stream owns any
+ * render_mesh / albedo_tex the provider installs and destroys them on
+ * eviction; a provider replacing an existing handle must destroy the old one
+ * itself. Returning 0 leaves the zero-initialized cell empty (no terrain).
+ */
+typedef int32_t (*SageStreamCellProviderFn)(SageStreamWorld* sw,
+                                            SageWorldCell* cell,
+                                            void* user_data);
+void sage_stream_set_cell_provider(SageStreamWorld* sw,
+                                   SageStreamCellProviderFn provider,
+                                   void* user_data);
+
+/*
+ * Optional HLOD ring height source for baked worlds: replaces the procedural
+ * sage_terrain_sample_height() query for non-resident cells in the HLOD pass.
+ * Return NAN to omit a cell from the ring (e.g. outside the baked region).
+ */
+typedef float (*SageStreamHlodHeightFn)(int32_t cell_x, int32_t cell_z,
+                                        void* user_data);
+void sage_stream_set_hlod_height_fn(SageStreamWorld* sw,
+                                    SageStreamHlodHeightFn fn,
+                                    void* user_data);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -1,0 +1,121 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * Rainforest far-field canopy HLOD: raymarches the streamed per-cell SAGESDF1
+ * bricks (packed into a 5x5 atlas of 32^3 bricks, RGBA16F: R = signed distance)
+ * beyond the near-field mesh fade distance. Output rgb = shaded surface color
+ * (linear HDR), a = hit distance in metres (0 = no hit). Rendered at half res.
+ */
+@s2l_tex2d(0, u_atlas)   /* 165x5120-ish RGBA16F brick atlas (5x5 slots of 32x1024) */
+@s2l_tex2d(1, u_depth)   /* stored scene depth (D32F, [0,1]) */
+
+@s2l_ubo(0, SdfBands) {
+    vec4 bands[25];      /* x = y0, y = y1, z = unused, w = valid (1) / empty (0) */
+    vec4 fog_ext;        /* rgb chromatic extinction 1/m, w = unused */
+    vec4 fog_col;        /* rgb fog in-scatter, w = unused */
+    vec4 atlas;          /* x = focus cell x, y = focus cell z, z = cell size, w = atlas width px */
+    vec4 res;            /* x = out width, y = out height, z = near, w = far */
+} sb;
+
+@s2l_push(SdfMarchPush) {
+    vec4 cam_pos;        /* xyz camera, w = march start (m) */
+    vec4 fwd;            /* xyz forward, w = march end (m) */
+    vec4 right;          /* xyz right, w = aspect */
+    vec4 up;             /* xyz up, w = fov_y radians */
+    vec4 sun;            /* xyz direction light TRAVELS, w = intensity */
+    vec4 sun_col;        /* rgb sun color, w = ambient scale */
+} pc;
+
+@s2l_in(0, vec2, v_uv)
+@s2l_frag_out(0, vec4, out_rgba)
+
+const float BIG = 1e4;
+
+float sample_sdf(vec3 p, out float valid) {
+    float cs = sb.atlas.z;
+    float cx = floor(p.x / cs);
+    float cz = floor(p.z / cs);
+    float sx = cx - sb.atlas.x + 2.0;
+    float sz = cz - sb.atlas.z + 2.0;
+    valid = 0.0;
+    if (sx < 0.0 || sx > 4.0 || sz < 0.0 || sz > 4.0) return BIG;
+    float slot = sx + sz * 5.0;
+    vec4 band = sb.bands[int(slot)];
+    if (band.w < 0.5) return BIG;
+    valid = 1.0;
+    float lx = clamp((p.x - cx * cs) / cs * 31.0, 0.5, 31.5);
+    float lz = clamp((p.z - cz * cs) / cs * 31.0, 0.5, 31.5);
+    float ly = clamp((p.y - band.x) / max(band.y - band.x, 1e-3) * 31.0, 0.0, 31.0);
+    float z0 = floor(ly);
+    float z1 = min(z0 + 1.0, 31.0);
+    float fz = ly - z0;
+    float tilex = mod(slot, 5.0) * 32.0;
+    float tiley = floor(slot / 5.0) * 1024.0;
+    float aw = sb.atlas.w;
+    float ah = 5120.0;
+    vec2 uv0 = vec2((tilex + lx) / aw, (tiley + z0 * 32.0 + lz) / ah);
+    vec2 uv1 = vec2((tilex + lx) / aw, (tiley + z1 * 32.0 + lz) / ah);
+    float d0 = texture(u_atlas, uv0).r;
+    float d1 = texture(u_atlas, uv1).r;
+    return mix(d0, d1, fz);
+}
+
+void main() {
+    vec2 ndc = v_uv * 2.0 - 1.0;
+    float tan_hf = tan(0.5 * pc.up.w);
+    vec3 rd = normalize(pc.fwd.xyz + pc.right.xyz * (ndc.x * pc.right.w * tan_hf) +
+                        pc.up.xyz * (ndc.y * tan_hf));
+    vec3 ro = pc.cam_pos.xyz;
+
+    /* Depth-aware start: never march in front of resolved near-field meshes. */
+    float scene_d = texture(u_depth, v_uv).r;
+    float zn = sb.res.z, zf = sb.res.w;
+    float lin = (2.0 * zn * zf) / max(zf + zn - (scene_d * 2.0 - 1.0) * (zf - zn), 1e-4);
+    float t_end = min(lin, pc.fwd.w);
+
+    float t = pc.cam_pos.w;
+    float hit_t = 0.0;
+    vec3 hp = vec3(0.0);
+    float valid = 0.0;
+    for (int i = 0; i < 64; ++i) {
+        if (t >= t_end) break;
+        vec3 p = ro + rd * t;
+        float d = sample_sdf(p, valid);
+        if (valid < 0.5) { t += 8.0; continue; }
+        if (d < 0.12) { hit_t = t; hp = p; break; }
+        t += clamp(d, 0.35, 12.0);
+    }
+    if (hit_t <= 0.0) {
+        out_rgba = vec4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    /* Soft directional sun shadow from the same field (32 * h / t). */
+    vec3 L = -normalize(pc.sun.xyz);
+    float sh = 1.0;
+    float st = 0.35;
+    for (int i = 0; i < 20; ++i) {
+        float h = sample_sdf(hp + L * st, valid);
+        if (valid < 0.5) break;
+        if (h < 0.02) { sh = 0.0; break; }
+        sh = min(sh, 32.0 * h / st);
+        st += clamp(h, 0.5, 6.0);
+        if (st > 48.0) break;
+    }
+    sh = clamp(sh, 0.0, 1.0);
+
+    /* Canopy vs undergrowth cue: height above the local terrain band floor. */
+    vec4 band = sb.bands[int(mod(floor(hp.x / sb.atlas.z) - sb.atlas.x + 2.0, 5.0) +
+                         (floor(hp.z / sb.atlas.z) - sb.atlas.y + 2.0) * 5.0)];
+    float above = hp.y - band.x;
+    float canopy = smoothstep(1.0, 4.0, above);
+    vec3 alb = mix(vec3(0.045, 0.060, 0.028), vec3(0.115, 0.150, 0.048), canopy);
+    alb *= 0.85 + 0.30 * fract(sin(dot(floor(hp.xz * 0.5), vec2(12.9898, 78.233))) * 43758.5453);
+
+    float ndl = max(dot(normalize(vec3(0.0, 1.0, 0.0)), L), 0.0);
+    vec3 col = alb * (pc.sun_col.rgb * pc.sun.w * (0.25 + 0.75 * ndl) * sh +
+                      pc.sun_col.rgb * pc.sun_col.w * 0.35);
+    /* Chromatic humid fog toward blue-grey. */
+    vec3 fog_f = clamp(vec3(1.0) - exp2(-hit_t * sb.fog_ext.rgb), vec3(0.0), vec3(0.92));
+    col = mix(col, sb.fog_col.rgb, fog_f);
+    out_rgba = vec4(col, hit_t);
+}

@@ -4702,6 +4702,22 @@ void* sage_gpu_vk_create(const SageGpuDeviceConfig* config, const SageGpuBackend
         uint32_t avail_count = 128u;
         VkResult r_ext = vk->fpEnumerateInstanceExtensionProperties(NULL, &avail_count, avail);
         if (r_ext == VK_SUCCESS || r_ext == VK_INCOMPLETE) {
+            /* VK_KHR_swapchain (enabled below whenever the device supports it)
+             * requires the VK_KHR_surface instance extension even in headless
+             * offscreen mode; without it the validation layer reports
+             * VUID-vkCreateDevice-ppEnabledExtensionNames-01387. */
+            for (i = 0u; i < avail_count; ++i) {
+                if (strcmp(avail[i].extensionName, "VK_KHR_surface") == 0) {
+                    int already = 0;
+                    uint32_t k;
+                    for (k = 0u; k < inst_ext_count; ++k) {
+                        if (strcmp(inst_exts[k], "VK_KHR_surface") == 0) already = 1;
+                    }
+                    if (!already && inst_ext_count < 16u)
+                        inst_exts[inst_ext_count++] = "VK_KHR_surface";
+                    break;
+                }
+            }
             for (i = 0u; i < avail_count; ++i) {
                 if (strcmp(avail[i].extensionName, "VK_KHR_portability_enumeration") == 0) {
                     int already = 0;

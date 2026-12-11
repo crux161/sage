@@ -15,6 +15,7 @@ layout(push_constant) uniform SagePostPush {
     float ssao_strength; /* >0 = Vulkan [0,1] depth, <0 = GL [-1,1] depth, 0 = off */
     float near_plane;
     float far_plane;
+    float stylized_grade;
 } pc;
 
 layout(location = 0) in vec2 v_uv;

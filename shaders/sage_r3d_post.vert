@@ -20,6 +20,7 @@ layout(push_constant) uniform SagePostPush {
     float film_grain;
     float letterbox_aspect;
     float frame_index;
+    float stylized_grade; /* M20.5 rainforest warm/cool grade, 0 = off */
 } pc;
 
 layout(location = 0) out vec2 v_uv;

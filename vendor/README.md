@@ -19,6 +19,7 @@ with their code and update the revision below when refreshing a snapshot.
 | `meshoptimizer/` | <https://github.com/zeux/meshoptimizer> | `a225a5772c29aef9fc8c182791dcaba048817cf9` | MIT | Runtime (decoders) + Host (full) |
 | `bc7enc_rdo/` | <https://github.com/richgel999/bc7enc_rdo> | `b9438627eef73a1157e84201b6fa6eb2ffd6d9f0` | Public Domain / MIT | Host (`sage_pack`) |
 | `astc-encoder/` | <https://github.com/ARM-software/astc-encoder> | `81e5c226290870dfdb64dda428837326b7a671f8` | Apache-2.0 | Host (`sage_pack`) |
+| `vibrant/` | <https://github.com/crux161/vibrant> | `60efcbbd21765b4cec6baee5c2fa836d0ac1dd7e` (M5) | Apache-2.0 | Runtime (`.vbr` tier-3, `SAGE_ENABLE_VIBRANT`) + Host (`.vbr` cook) |
 
 ## Notes
 
@@ -44,6 +45,32 @@ importer gate requires version 12 or newer with an OpenVDB config package.
 the already recorded BSD LZ4/xxHash dependencies. They do not depend on OpenVDB,
 ZibraVDB, or a proprietary decompressor at runtime. ZibraVDB SDK integration is
 deferred by user instruction and is not an M20 completion gate.
+
+### Vibrant `.vbr` tier 3 (M20.5)
+
+`vendor/vibrant/` snapshots the Apache-2.0 Vibrant M5 core + Vulkan layers
+(`vibrant::core`, `vibrant::vk`, vendored PNanoVDB). SAGE keeps the public
+boundary C99: `src/sage_volume_vibrant.cpp` wraps the player as
+`SAGE_VOLUME_VIBRANT` playback ops (ranged `SageVolumeSource`/`SageVfs` reads
+only, zero stdio) and borrows `SageGpuDevice`'s Vulkan handles via
+`sage_gpu_vk_get_interop_info` + `vibrant::vk::Context::initExternal` instead of
+creating a second device. The local snapshot carries small documented interop
+patches relative to upstream M5:
+
+- `Context::initExternal` adopts borrowed instance/physical/device/queue handles.
+- `Renderer`/`HaarDecoder`/`FrameStreamer` accept embedded SPIR-V (compiled by
+  `tools/embed_vibrant_shaders.py` into `src/generated/sage_vibrant_spv.h`) so
+  the runtime never reads shader files.
+- The raymarch pass samples SAGE's scene depth (binding 7) and clips rays at
+  opaque geometry; the temporal resolve carries `1 - T` through, and the
+  upsample pass optionally writes a full-res RGBA16F premultiplied composite for
+  SAGE's fluid compose shader.
+
+`SAGE_ENABLE_VIBRANT` defaults ON only for native desktop builds where the
+Vulkan loader is found; KUMO (`aarch64-unknown-kumo`), non-Vulkan and OpenGL
+builds compile `src/sage_volume_vibrant_stub.c` and fall back to `SAGEVDB1`.
+The host `.vbr` cooker (`sage_vdb_import --volume-format=vbr`, OpenVDB/NanoVDB)
+stays out of every runtime archive.
 
 ### Vendored-library notes
 

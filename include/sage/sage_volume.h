@@ -17,10 +17,10 @@ typedef struct SageVolumeSource {
     uint64_t size;
     SageResult (*read)(void *context, uint64_t offset, void *dst, size_t size);
 } SageVolumeSource;
-/* SAGE_VOLUME_OPEN is the in-tree SAGEVOL1 brick player. SAGE_VOLUME_VIBRANT is
- * reserved for the Apache-2.0 Vibrant codec (OpenVDB/NanoVDB ingest, Haar-wavelet
- * brick compression, GPU brick decode) plugged in through SageVolumePlaybackOps.
- * It replaces the earlier proprietary ZibraVDB slot, which is no longer planned. */
+/* SAGE_VOLUME_OPEN is the built-in SAGEVDB1 player (or auto-detect on open).
+ * SAGE_VOLUME_VIBRANT is the Apache-2.0 Vibrant `.vbr` (VBR1) tier-3 cinematic
+ * backend (M20.5), plugged in through SageVolumePlaybackOps. It took over the
+ * earlier proprietary ZibraVDB slot, which is no longer planned. */
 typedef enum SageVolumeBackend { SAGE_VOLUME_OPEN = 1, SAGE_VOLUME_VIBRANT = 2 } SageVolumeBackend;
 /* Deprecated alias kept for source compatibility; same value as SAGE_VOLUME_VIBRANT. */
 #define SAGE_VOLUME_ZIBRA SAGE_VOLUME_VIBRANT
@@ -50,9 +50,17 @@ typedef struct SageVolumePlaybackOps {
     SageResult (*sample)(const void *, const float world_position[3], uint32_t mip,
                          SageVolumeSample *);
     void (*info)(const void *, SageVolumeInfo *);
+    /* Optional async-safe split seek (appended in ABI v1; NULL for older plugins).
+     * prepare loads/decode staging state on a worker thread without publishing;
+     * commit publishes the prepared frame pair on the owning thread. When both are
+     * present, sage_volume_seek_async/poll/wait support this backend. */
+    SageResult (*prepare)(void *, double seconds, int32_t loop);
+    SageResult (*commit)(void *);
 } SageVolumePlaybackOps;
 SageResult sage_volume_register_backend(const SageVolumePlaybackOps *ops);
 int32_t sage_volume_backend_available(SageVolumeBackend backend);
+/* Backend that actually opened a player (auto-detect resolves to OPEN or VIBRANT). */
+SageVolumeBackend sage_volume_player_backend(const SageVolumePlayer *player);
 SageVolumeConfig sage_volume_config_default(void);
 SageVolumePlayer *sage_volume_open(const SageVolumeConfig *, const SageVolumeSource *,
                                    const SageAllocator *);

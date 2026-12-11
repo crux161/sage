@@ -29,7 +29,7 @@ layout(set = 0, binding = 0) uniform SageFluidView {
     vec4 cin_origin;      // xyz origin; w = active
     vec4 cin_voxel;       // xyz voxel size; w = ambient K
     vec4 cin_dims;        // xyz dimensions
-    vec4 vol_params;      // x = extinction per density metre, y = emission gain, z = step scale
+    vec4 vol_params;      // x = extinction, y = emission gain, z = step scale, w = 1 vibrant image
     vec4 sky_zenith;
     vec4 sky_horizon;
     vec4 flags;           // x = liquid, y = gas, z = cinematic, w = exposure
@@ -37,10 +37,13 @@ layout(set = 0, binding = 0) uniform SageFluidView {
 
 layout(set = 0, binding = 1) uniform sampler2D u_scene;
 layout(set = 0, binding = 2) uniform sampler2D u_depth;
-layout(std430, binding = 3) readonly buffer LiquidDepth { uint liquid_depth[]; };
-layout(std430, binding = 4) readonly buffer LiquidThickness { uint liquid_thickness[]; };
-layout(std430, binding = 5) readonly buffer GasCells { vec2 gas_cells[]; };
-layout(std430, binding = 6) readonly buffer CinCells { vec2 cin_cells[]; };
+/* M20.5 Tier 3 (Vibrant): full-res RGBA16F premultiplied volume color + (1-T)
+ * alpha, produced by the vibrant::vk HDDA raymarch. vol_params.w selects it. */
+layout(set = 0, binding = 3) uniform sampler2D u_vibrant;
+layout(std430, binding = 4) readonly buffer LiquidDepth { uint liquid_depth[]; };
+layout(std430, binding = 5) readonly buffer LiquidThickness { uint liquid_thickness[]; };
+layout(std430, binding = 6) readonly buffer GasCells { vec2 gas_cells[]; };
+layout(std430, binding = 7) readonly buffer CinCells { vec2 cin_cells[]; };
 
 layout(location = 0) in vec2 v_uv;
 layout(location = 0) out vec4 out_hdr;
@@ -181,6 +184,14 @@ void main() {
     vec3 color = texture(u_scene, uv).rgb;
     float occluder = has_scene ? scene_z : v.sun_dir.w;
     vec3 view_ray = ray_for_uv(uv);
+    bool vibrant = v.flags.z > 0.5 && v.vol_params.w > 0.5;
+
+    /* M20.5: the Vibrant backend already ray marched (and depth-clipped) the
+     * volume; rgb is premultiplied radiance and a = 1 - transmittance. */
+    if (vibrant) {
+        vec4 vib = texture(u_vibrant, uv);
+        color = vib.rgb + clamp(1.0 - vib.a, 0.0, 1.0) * color;
+    }
 
     if (v.flags.x > 0.5) {
         int w = int(v.liquid_size.x), h = int(v.liquid_size.y);
@@ -233,7 +244,7 @@ void main() {
         }
     }
 
-    if (v.flags.y > 0.5 || v.flags.z > 0.5) {
+    if (v.flags.y > 0.5 || (v.flags.z > 0.5 && !vibrant)) {
         float t0 = occluder, t1 = 0.0;
         bool any = false;
         float step_world = 1e30;
@@ -248,7 +259,7 @@ void main() {
                 step_world = min(step_world, min(v.gas_voxel.x, min(v.gas_voxel.y, v.gas_voxel.z)));
             }
         }
-        if (v.flags.z > 0.5 && v.cin_origin.w > 0.5) {
+        if (v.flags.z > 0.5 && !vibrant && v.cin_origin.w > 0.5) {
             float a, b;
             vec3 mn = v.cin_origin.xyz;
             vec3 mx = mn + v.cin_voxel.xyz * v.cin_dims.xyz;
@@ -274,7 +285,7 @@ void main() {
                 vec2 c = vec2(0.0);
                 if (v.flags.y > 0.5 && v.gas_origin.w > 0.5)
                     g = trilerp_axis(p, v.gas_origin.xyz, v.gas_voxel.xyz, v.gas_dims.xyz, true);
-                if (v.flags.z > 0.5 && v.cin_origin.w > 0.5)
+                if (v.flags.z > 0.5 && !vibrant && v.cin_origin.w > 0.5)
                     c = trilerp_axis(p, v.cin_origin.xyz, v.cin_voxel.xyz, v.cin_dims.xyz, false);
                 float rho = g.x + c.x;
                 if (rho > 1e-4) {
