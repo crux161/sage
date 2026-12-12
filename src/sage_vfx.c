@@ -22,6 +22,8 @@ typedef struct VfxParticlePush {
 struct SageVfxWorld {
     SageAllocator allocator;
     SageWaterConfig water;
+    SageSweWorld *shallow_water;
+    SageMaterial3D shallow_material;
     float sim_time_s;
     float wave_scale;
     uint32_t rng;
@@ -341,13 +343,34 @@ void sage_vfx_add_decal(SageVfxWorld* vfx,
 /* =========================================================================
  * Multi-Wave Buoyant Water Surface
  * =========================================================================*/
+void sage_vfx_bind_shallow_water(SageVfxWorld *vfx, SageSweWorld *water, const SageMaterial3D *material) {
+    if (!vfx) return;
+    vfx->shallow_water=water;
+    vfx->shallow_material=material?*material:sage_r3d_material_default();
+    if (!material) {
+        vfx->shallow_material.base_color[0]=0.06f;
+        vfx->shallow_material.base_color[1]=0.28f;
+        vfx->shallow_material.base_color[2]=0.44f;
+        vfx->shallow_material.metallic=0.15f;
+        vfx->shallow_material.roughness=0.12f;
+    }
+}
+
 int32_t sage_vfx_in_water_bounds(const SageVfxWorld* vfx, float wx, float wz) {
+    if (vfx && vfx->shallow_water) {
+        SageSweSample sample;
+        return sage_swe_sample(vfx->shallow_water,wx,wz,&sample)==SAGE_OK;
+    }
     if (!vfx || !vfx->water.enabled) return 0;
     return (wx >= vfx->water.bounds_min_xz[0] && wx <= vfx->water.bounds_max_xz[0] &&
             wz >= vfx->water.bounds_min_xz[1] && wz <= vfx->water.bounds_max_xz[1]) ? 1 : 0;
 }
 
 float sage_vfx_water_height(const SageVfxWorld* vfx, float wx, float wz) {
+    if (vfx && vfx->shallow_water) {
+        SageSweSample sample;
+        return sage_swe_sample(vfx->shallow_water,wx,wz,&sample)==SAGE_OK?(float)sample.surface_m:-1e6f;
+    }
     if (!vfx || !vfx->water.enabled) return -1e6f;
     float amp = vfx->water.wave_amplitude_m * vfx->wave_scale;
     float t = vfx->sim_time_s;
@@ -359,6 +382,13 @@ float sage_vfx_water_height(const SageVfxWorld* vfx, float wx, float wz) {
 
 void sage_vfx_water_normal(const SageVfxWorld* vfx, float wx, float wz, float out_n[3]) {
     if (!out_n) return;
+    if (vfx && vfx->shallow_water) {
+        SageSweSample sample = {0};
+        sample.normal[1] = 1.0;
+        (void)sage_swe_sample(vfx->shallow_water,wx,wz,&sample);
+        for (int k=0;k<3;++k) out_n[k]=(float)sample.normal[k];
+        return;
+    }
     const float eps = 0.25f;
     float hx = sage_vfx_water_height(vfx, wx + eps, wz) - sage_vfx_water_height(vfx, wx - eps, wz);
     float hz = sage_vfx_water_height(vfx, wx, wz + eps) - sage_vfx_water_height(vfx, wx, wz - eps);
@@ -375,7 +405,7 @@ int32_t sage_vfx_apply_buoyancy(SageVfxWorld* vfx,
                                 SageEntity entity,
                                 float body_volume_m3,
                                 float dt_seconds) {
-    if (!vfx || !vfx->water.enabled || !ecs || !physics || dt_seconds <= 0.0f) return 0;
+    if (!vfx || (!vfx->water.enabled && !vfx->shallow_water) || !ecs || !physics || dt_seconds <= 0.0f) return 0;
     const SageTransform* tf = sage_ecs_transform_get(ecs, entity);
     const SagePhysicsBody* pb = sage_ecs_physics_body_get(ecs, entity);
     if (!tf || !pb || pb->mass_kg <= 0.0f) return 0;
@@ -388,7 +418,16 @@ int32_t sage_vfx_apply_buoyancy(SageVfxWorld* vfx,
 
     float submerged = vfx_clampf((surface_y - bottom_y) / (2.0f * half_h), 0.0f, 1.0f);
     float vol = body_volume_m3 > 0.01f ? body_volume_m3 : (8.0f * pb->dimensions_m[0] * pb->dimensions_m[1] * pb->dimensions_m[2]);
-    float buoy_force_y = vfx->water.density_kg_m3 * 9.81f * vol * submerged;
+    float water_velocity[3]={0,0,0};
+    float water_density=vfx->water.density_kg_m3;
+    if (vfx->shallow_water) {
+        SageSweSample sample;
+        if (sage_swe_sample(vfx->shallow_water,tf->position_m[0],tf->position_m[2],&sample)==SAGE_OK) {
+            water_density=(float)sample.density_kg_m3;
+            for (int k=0;k<3;++k) water_velocity[k]=(float)sample.velocity_mps[k];
+        }
+    }
+    float buoy_force_y = water_density * 9.81f * vol * submerged;
 
     float lv[3] = { 0.0f, 0.0f, 0.0f };
     float av[3] = { 0.0f, 0.0f, 0.0f };
@@ -405,9 +444,9 @@ int32_t sage_vfx_apply_buoyancy(SageVfxWorld* vfx,
 
     float drag_k = vfx->water.linear_drag * submerged;
     float imp[3] = {
-        (n[0] * buoy_force_y * 0.25f - lv[0] * pb->mass_kg * drag_k) * dt_seconds,
+        (n[0] * buoy_force_y * 0.25f - (lv[0]-water_velocity[0]) * pb->mass_kg * drag_k) * dt_seconds,
         (buoy_force_y - lv[1] * pb->mass_kg * drag_k) * dt_seconds,
-        (n[2] * buoy_force_y * 0.25f - lv[2] * pb->mass_kg * drag_k) * dt_seconds
+        (n[2] * buoy_force_y * 0.25f - (lv[2]-water_velocity[2]) * pb->mass_kg * drag_k) * dt_seconds
     };
     (void)sage_phys_body_apply_impulse(physics, entity, imp);
 
@@ -731,8 +770,32 @@ void sage_vfx_submit_render3d(const SageVfxWorld* vfx,
                               SageMesh3D unit_box_mesh) {
     if (!vfx || !r3d || !unit_box_mesh) return;
 
+    /* M29: submit only active wet cells with the caller's PBR water material. */
+    if (vfx->shallow_water) {
+        SageSweTileView tile;
+        SageSweConfig config;
+        sage_swe_get_config(vfx->shallow_water,&config);
+        for (uint32_t t=0;sage_swe_tile_at(vfx->shallow_water,t,&tile)==SAGE_OK;++t) {
+            if (!tile.active) continue;
+            for (uint32_t z=0;z<tile.dims[1];++z) for (uint32_t x=0;x<tile.dims[0];++x) {
+                size_t i=x+(size_t)tile.dims[0]*z;
+                SageTransform tf;
+                double thickness;
+                if (tile.depth_m[i]<=config.dry_depth_m) continue;
+                thickness=fmin(tile.depth_m[i],0.3);
+                sage_transform_identity(&tf);
+                tf.position_m[0]=(float)(tile.origin_xz[0]+(x+0.5)*tile.cell_size_m);
+                tf.position_m[2]=(float)(tile.origin_xz[1]+(z+0.5)*tile.cell_size_m);
+                tf.position_m[1]=(float)(tile.bed_m[i]+tile.depth_m[i]-0.5*thickness);
+                tf.scale[0]=tf.scale[2]=(float)tile.cell_size_m;
+                tf.scale[1]=(float)thickness;
+                (void)sage_r3d_submit_mesh(r3d,unit_box_mesh,&tf,&vfx->shallow_material,0);
+            }
+        }
+    }
+
     /* 1. Animated Buoyant Water Basin Tiles */
-    if (vfx->water.enabled) {
+    if (vfx->water.enabled && !vfx->shallow_water) {
         const int nx = 8, nz = 5;
         float span_x = vfx->water.bounds_max_xz[0] - vfx->water.bounds_min_xz[0];
         float span_z = vfx->water.bounds_max_xz[1] - vfx->water.bounds_min_xz[1];

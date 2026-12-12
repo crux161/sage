@@ -811,3 +811,27 @@ void sage_stream_set_hlod_height_fn(SageStreamWorld* sw,
     sw->hlod_height_fn = fn;
     sw->hlod_height_ud = user_data;
 }
+
+/* M29 explicit main-thread lifecycle synchronization, after cell commits. */
+SageResult sage_stream_sync_water(SageStreamWorld *sw,SageSweWorld *water,double surface) {
+    SageSweConfig cfg;
+    SageSweTileView tile;
+    uint32_t i;
+    if(!sw || !water || !isfinite(surface)) return SAGE_ERR_ARGUMENT;
+    sage_swe_get_config(water,&cfg);
+    if(fabs(cfg.dims[0]*cfg.cell_size_m-sw->cfg.cell_size_m)>1e-5 ||
+       fabs(cfg.dims[1]*cfg.cell_size_m-sw->cfg.cell_size_m)>1e-5 ||
+       cfg.origin_xz[0]!=0 || cfg.origin_xz[1]!=0) return SAGE_ERR_ARGUMENT;
+    for(i=0;sage_swe_tile_at(water,i,&tile)==SAGE_OK;++i) {
+        const SageWorldCell *cell=sage_stream_find_cell(sw,tile.tile_x,tile.tile_z);
+        sage_swe_tile_set_active(water,tile.tile_x,tile.tile_z,cell && cell->state==SAGE_CELL_RESIDENT);
+    }
+    for(i=0;i<SAGE_STREAM_MAX_RESIDENT_CELLS;++i) if(sw->slot_used[i]) {
+        const SageWorldCell *cell=&sw->slots[i];
+        if(sage_swe_tile_view(water,cell->cell_x,cell->cell_z,&tile)==SAGE_ERR_NOT_FOUND) {
+            SageResult result=sage_terrain_seed_water(&cell->terrain,water,surface);
+            if(result!=SAGE_OK) return result;
+        }
+    }
+    return SAGE_OK;
+}

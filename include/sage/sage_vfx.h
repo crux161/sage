@@ -24,6 +24,7 @@
 #include "sage_platform.h"
 #include "sage_render3d.h"
 #include "sage_sky.h"
+#include "sage_swe.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -168,6 +169,13 @@ void sage_vfx_add_decal(SageVfxWorld* vfx,
                         float length_m,
                         const float color_rgba[4],
                         float ttl_seconds);
+
+/* M29 borrowed solver binding; NULL restores the analytic M12 basin.
+ * The caller steps the solver and synchronizes streaming residency. Material
+ * is copied (NULL selects the default water material). All water queries,
+ * buoyancy/relative drag and wet-cell rendering use the bound solver. */
+void sage_vfx_bind_shallow_water(SageVfxWorld *vfx, SageSweWorld *water,
+                                  const SageMaterial3D *material);
 
 /* Animated water height & surface normal queries */
 float sage_vfx_water_height(const SageVfxWorld* vfx, float wx, float wz);

@@ -478,7 +478,7 @@ add_library(sage_stream STATIC src/sage_stream.c src/sage_terrain.c)
 target_include_directories(sage_stream PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_stream PUBLIC c_std_99)
 set_target_properties(sage_stream PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(sage_stream PUBLIC sage_rt sage_probe sage_render3d sage_asset sage_phys sage_jobs sage_platform sage_ecs)
+target_link_libraries(sage_stream PUBLIC sage_swe sage_rt sage_probe sage_render3d sage_asset sage_phys sage_jobs sage_platform sage_ecs)
 
 add_library(sage_ai STATIC src/sage_nav.c src/sage_ai.c)
 target_include_directories(sage_ai PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
@@ -588,6 +588,13 @@ target_compile_features(sage_flow PUBLIC c_std_99)
 set_target_properties(sage_flow PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_flow PUBLIC sage_platform sage_pressure)
 
+# M29: conservative tiled shallow water; portable C99, no graphics dependency.
+add_library(sage_swe STATIC src/sage_swe.c)
+target_include_directories(sage_swe PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_compile_features(sage_swe PUBLIC c_std_99)
+set_target_properties(sage_swe PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_swe PUBLIC sage_ecs)
+
 add_library(sage_seq STATIC src/sage_seq.c)
 target_include_directories(sage_seq
     PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>
@@ -601,7 +608,7 @@ add_library(sage_vfx STATIC src/sage_vfx.c)
 target_include_directories(sage_vfx PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_vfx PUBLIC c_std_99)
 set_target_properties(sage_vfx PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(sage_vfx PUBLIC sage_render3d sage_sky sage_phys sage_asset sage_gpu sage_platform sage_ecs)
+target_link_libraries(sage_vfx PUBLIC sage_swe sage_render3d sage_sky sage_phys sage_asset sage_gpu sage_platform sage_ecs)
 
 # S5: play-in-editor deterministic timeline scrubbing (keyframe + input ring).
 add_library(sage_replay STATIC src/sage_replay.c)
@@ -1162,6 +1169,18 @@ set_target_properties(sage_demo_harness PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_demo_harness PUBLIC sage_platform sage_ui sage_asset sage_render3d)
 if(NOT MSVC AND SAGE_MATH_LIBRARY)
     target_link_libraries(sage_demo_harness PUBLIC "${SAGE_MATH_LIBRARY}")
+endif()
+
+# M29 asset-free, headless river-to-floodplain reference and timing tiers.
+if(NOT CMAKE_CROSSCOMPILING)
+    add_executable(sage_swe_demo examples/shallow_water_demo.cpp)
+    target_compile_features(sage_swe_demo PRIVATE cxx_std_17)
+    sage_apply_cxx_portability(sage_swe_demo)
+    target_link_libraries(sage_swe_demo PRIVATE sage_swe sage_stream)
+    if(SAGE_BUILD_TESTS)
+        add_test(NAME sage_swe_demo_smoke COMMAND sage_swe_demo --seconds=60)
+        set_tests_properties(sage_swe_demo_smoke PROPERTIES TIMEOUT 60)
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -1857,6 +1876,13 @@ if(SAGE_BUILD_TESTS)
         add_test(NAME sage_m26_test COMMAND sage_m26_test)
         set_tests_properties(sage_m26_test PROPERTIES TIMEOUT 300)
 
+        add_executable(sage_m29_test tests/sage_m29_test.cpp)
+        target_compile_features(sage_m29_test PRIVATE cxx_std_17)
+        sage_apply_cxx_portability(sage_m29_test)
+        target_link_libraries(sage_m29_test PRIVATE sage_swe sage_stream sage_vfx sage_fluid)
+        add_test(NAME sage_m29_test COMMAND sage_m29_test)
+        set_tests_properties(sage_m29_test PROPERTIES TIMEOUT 300)
+
         add_executable(sage_m27_test tests/sage_m27_test.cpp)
         target_compile_features(sage_m27_test PRIVATE cxx_std_17)
         target_link_libraries(sage_m27_test PRIVATE sage_flow sage_pressure)
@@ -1919,6 +1945,7 @@ if(SAGE_BUILD_TESTS)
         "$<TARGET_FILE:sage_ui>"
         "$<TARGET_FILE:sage_seq>"
         "$<TARGET_FILE:sage_vfx>"
+        "$<TARGET_FILE:sage_swe>"
         "$<TARGET_FILE:sage_fluid>"
         "$<TARGET_FILE:sage_fluid_render>"
         "$<TARGET_FILE:sage_volume>"
@@ -1973,7 +2000,7 @@ set(SAGE_RUNTIME_CORE_TARGETS
     sage_ecs sage_jobs sage_profile sage_renderer sage_gpu sage_phys
     sage_audio sage_platform sage_material sage_asset sage_sky sage_render3d
     sage_vehicle sage_anim sage_radio sage_rt sage_rt_metal sage_stream
-    sage_ai sage_script sage_ui sage_seq sage_vfx sage_fluid sage_fluid_render sage_volume sage_flow sage_pressure
+    sage_ai sage_script sage_ui sage_seq sage_vfx sage_fluid sage_fluid_render sage_volume sage_flow sage_pressure sage_swe
     sage_replay sage_player_main sage_probe
 )
 
@@ -2111,6 +2138,7 @@ set(SAGE_PUBLIC_HEADERS
     include/sage/sage_volume.h
     include/sage/sage_volume_pack.h
     include/sage/sage_fluid.h
+    include/sage/sage_swe.h
     include/sage/sage_flow.h
     include/sage/sage_pressure.h
     include/sage/sage_fluid_render.h

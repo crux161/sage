@@ -211,6 +211,35 @@ cmake -S . -B build-kumo-sdk -G Ninja \
 cmake --build build-kumo-sdk --target sage_platform miniaudio
 ```
 
+## Conservative terrain water (M29)
+
+`sage_swe` ([sage_swe.h](include/sage/sage_swe.h)) evolves shallow-water depth
+and horizontal momentum over tiled terrain. It provides balanced hydrostatic
+HLL fluxes, limited reconstruction, CFL substeps, wet/dry fronts, rain/drainage,
+friction, reservoir/outflow boundaries, and explicit water budgets. Suspended
+tiles retain their state; `SAGESWE1` checkpoints include outstanding particle
+transfer tickets. `sage_stream_sync_water` connects M9 residency and bathymetry;
+`sage_vfx_bind_shallow_water` connects M12 queries, buoyancy, flowing-water drag,
+and PBR water materials. The CPU solver is single-owner C99 with no GPU or OS
+requirement. It models one water surface per horizontal position.
+
+Run the deterministic four-tile river-to-floodplain reference, numerical exits,
+and timing tiers without assets or a window:
+
+```sh
+cmake --build build --target sage_m29_test sage_swe_demo
+./build/sage_m29_test
+./build/demos/sage_swe_demo --seconds=60 --output=build/river.ppm
+./build/demos/sage_swe_demo --bench
+```
+
+For particle handoff, export a volume quantized to the particle solver's
+`spacing_m^dimensions` volume unit, emit particles with the receipt's mass-weighted
+velocity, and keep the receipt while particles own that water. Remove those
+particles before returning the receipt. Duplicate returns fail. Source/sink,
+boundary and transfer totals are available in `SageSweStats`; retained CPU water
+uses a separate explicit tile budget from M9 render/physics residency.
+
 ## Roadmap
 
 1. **Foundation and ECS — complete.** Shared units, C-friendly dense component

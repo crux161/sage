@@ -144,7 +144,7 @@ pins down concrete requirements that shape M1–M4:
 | AI, Navigation & Population (`sage_ai`) | **M10 scoped implementation complete** — navigation, utility behavior and ambient population; production-scale upgrades in M49 |
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path + M20.5 Vibrant `.vbr` complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` and Vibrant HDDA cinematic rendering with the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
-| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done** — `sage_flow` staggered-MAC incompressible reference with Chorin splitting, limited RK2/MacCormack transport, a damped-Jacobi pressure reference and PBF diagnostics. **M27 Done** (KUMO device timing open) — versioned `sage_pressure` interface shared with M26: Jacobi, red–black Gauss–Seidel, SOR with an operator-derived ω, an in-house periodic FFT solver, CG with diagonal, MIC(0) or multigrid preconditioning, and a Vulkan-compute multigrid CG (fp32 on the GPU inside double-precision refinement, 7× faster than the CPU at 128³–256³); per-island gauges, monitored budgets and explicit failure policies. AUTO uses FFT where eligible, else the GPU path for large grids when given a device, else CPU multigrid CG, by measured time to tolerance. **M28–M30 planned** |
+| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done** — `sage_flow` staggered-MAC incompressible reference with Chorin splitting, limited RK2/MacCormack transport, a damped-Jacobi pressure reference and PBF diagnostics. **M27 Done** (KUMO device timing open) — versioned `sage_pressure` interface shared with M26: Jacobi, red–black Gauss–Seidel, SOR with an operator-derived ω, an in-house periodic FFT solver, CG with diagonal, MIC(0) or multigrid preconditioning, and a Vulkan-compute multigrid CG (fp32 on the GPU inside double-precision refinement, 7× faster than the CPU at 128³–256³); per-island gauges, monitored budgets and explicit failure policies. AUTO uses FFT where eligible, else the GPU path for large grids when given a device, else CPU multigrid CG, by measured time to tolerance. **M28 planned; M29 Done** — conservative tiled shallow water, M9/M12 integration and SAGESWE1 checkpoints. **M30 planned** |
 | Production capability & shipping qualification | **M31–M60 planned** — assessed below; no engine-wide parity claim |
 
 ## RAGE feature map
@@ -1381,7 +1381,7 @@ synthetic per-profile cost table.
 
 ### M26–M30 — Fluid Numerics, Hybrid Liquids & Surface-Water Upgrades
 
-**Status: M26 done (2026-12-10); M27 done (2026-12-12; KUMO device run open); M28–M30 planned, 2026-12-08.** These milestones upgrade M20's fluid systems and
+**Status: M26 done (2026-12-10); M27 done (2026-12-12; KUMO device run open); M28 planned; M29 done (2026-12-12); M30 planned.** These milestones upgrade M20's fluid systems and
 cover the numerical methods that its original scope did not specify. They do
 **not** defer M20's existing exits: the portable CPU/Vulkan liquid solver,
 material-aware liquid rendering, sparse Eulerian fire/smoke with thermal
@@ -1794,29 +1794,92 @@ PIC without uncontrolled kinetic-energy growth. Publish errors and resource
 budgets at 4k/16k/32k particles and at a larger desktop tier. PBF remains available
 for low-memory gameplay; this milestone adds a distinct, verified solver family.
 
-#### M29 — Conservative Shallow Water & Terrain Fluxes
+#### M29 — Conservative Shallow Water & Terrain Fluxes ✅ (2026-12-12)
 
-- [ ] Implement the **2D shallow-water equations (SWE)** for depth and horizontal
-      momentum over M9 terrain bathymetry. Use a conservative finite-volume
-      **heightfield flux integration** scheme with equal/opposite shared-face
-      fluxes, hydrostatic reconstruction and balanced bed-slope source terms.
-- [ ] Add CFL-based substepping, nonnegative depth, wetting/drying, boundary
-      inflow/outflow, rainfall, drainage and friction with explicit mass budgets.
-      A single-valued heightfield cannot represent overturning waves; handoff to
-      M20/M28 particles must record transferred mass and momentum without counting
-      it twice.
-- [ ] Exchange halo data and water fluxes across streamed world tiles. Define
-      how unloaded neighbors retain water and how save/load restores depth,
-      momentum and pending transfers. Connect resulting water height/velocity to
-      M12 buoyancy, gameplay queries and material-aware rendering.
+- [x] **Conservative C99 SWE** (`sage_swe.h`, `sage_swe.c`, `libsage_swe.a`):
+      cell-centered double-precision depth and X/Z discharge in SI units;
+      minmod free-surface/velocity reconstruction, hydrostatic HLL shared-face
+      fluxes, matching left/right bed-force corrections and forward-Euler time
+      integration. One face evaluation debits and credits its two neighbors.
+      No external numerical dependency, graphics dependency or ambient I/O.
+- [x] **CFL, wet/dry and explicit budgets:** wave-speed substeps, reflective
+      walls, fixed-stage reservoirs and one-way outflow; rainfall at rest,
+      drainage bounded by available water, exponential momentum friction.
+      Thin depth is retained below the velocity-division threshold. Only
+      roundoff-scale negative depths can be repaired, and that volume is
+      recorded separately; significant negativity/nonfinite state rejects the
+      substep before mutation. A substep cap returns `SAGE_ERR_LIMIT` with the
+      completed time prefix, without silently dropping time. Export receipts
+      debit grid mass and proportional momentum, persist in a bounded ledger,
+      and can return once after the external particles relinquish ownership.
+      The integration test emits real M20 particles and checks the combined
+      water budget, momentum restoration and rejection of a duplicate return.
+- [x] **Terrain, streaming and M12 integration:** bilinear M9 bathymetry at
+      finite-volume cell centers (`sage_terrain_seed_water`), one-cell neighbor
+      reads before each common tiled update, and explicit main-thread residency
+      synchronization (`sage_stream_sync_water`). Evicted tiles retain CPU
+      depth/momentum and become reflective barriers; resume opens the face on
+      the next substep, with no queued flux to count twice. Capacity exhaustion
+      is explicit; retained solver memory is separate from M9 render/physics
+      residency. Versioned little-endian `SAGESWE1` checkpoints store config,
+      sources, time, all ledgers, pending transfers and suspended tile state,
+      with an integrity checksum and validation on load. Same-backend replay is
+      byte-identical after reload. Gameplay height/velocity/normal queries and
+      `sage_vfx_bind_shallow_water` supply wet bounds, density-aware buoyancy,
+      drag relative to the current and caller-selected PBR water material.
+      Dry and suspended cells are omitted from rendering.
 
-**Exit:** a non-flat lake at rest preserves its free surface to 1e-4 of the
-reference depth over 1,000 steps. Closed-basin water mass error stays below 1e-4
-relative, including wet/dry transitions and tile unload/reload. Dry states stay
-finite and nonnegative without concealing mass loss through unconditional depth
-clipping. Dam-break propagation agrees with a 1D reference within 5% front-position
-error at a documented resolution; sloping-channel and rainfall tests close their
-source/sink budgets. Demonstrate a river-to-floodplain scene on tiled terrain.
+**Exit evidence (Apple M4 Pro, 24 GiB, macOS 27.0, Apple clang 21.0.0,
+`RelWithDebInfo`, CPU double, 2026-12-12):** `sage_m29_test` covers rough wet/dry
+terrain, closed water budgets, 1,000-step/10-second non-flat lake equilibrium
+including a dry island, CFL cap reporting, source saturation, sloping-channel
+reservoir/outflow budgets, real M9 unload/reload, outstanding transfer reload,
+M12 buoyancy/relative drag and Ink rendering, malformed checkpoints and custom
+allocator cleanup. The lake's maximum depth change is `4.44e-16 m`; maximum
+discharge is `9.7e-15 m²/s`. Monolithic/tiled depth/discharge difference is
+`1.44e-15`; closed and sourced budget errors are below `1e-10` of the volume
+scale (the exit limit is `1e-4`).
+
+The 1D Ritter dry dam uses a 10 m domain, 2,000 × 1 cells (`dx=0.005 m`),
+upstream depth 1 m, gravity 9.81 m/s², zero initial velocity, and `t=0.5 s`.
+The wet front is defined by `h > 1e-4 m` in both solutions: analytic position
+`5 + (2 sqrt(g h0) - 3 sqrt(g h_cut)) t = 8.08511 m`; measured `7.96750 m`.
+Error in propagation distance is **3.812%**, below 5%; integrated depth L1 error
+is `0.0019902 m²`. This threshold is part of the fixture, not a claim about
+sub-grid spray or a zero-depth front.
+
+The asset-free `sage_swe_demo` seeds four 16 × 16 m M9 terrain tiles (4,096
+water cells at 0.5 m), then runs a narrow inflowing river into a lower, broader
+floodplain. At 60 simulated seconds it wets 954 cells, including 544 floodplain
+cells outside the river. Volume is `10.5992223 m³`, equal to net boundary input
+within `3.55e-14 m³`; cumulative shared tile transfer is `37.2589218 m³`.
+`--output=river.ppm` exports a north-up X/Z depth map with tile seams.
+
+Reproduce with `cmake --build build --target sage_m29_test sage_swe_demo`,
+`./build/sage_m29_test`, `./build/demos/sage_swe_demo --seconds=60
+--output=build/river.ppm`, and `./build/demos/sage_swe_demo --bench`.
+Timing uses five warmup steps and 21 measured `1/60 s` host ticks on two tiles;
+p50/p95 are sorted samples 11/20. Timestep substeps are recomputed from CFL.
+Memory includes the world, tile slots, fields, ledger and persistent scratch;
+it excludes the caller's fixture arrays, allocator overhead and renderer.
+GPU/VRAM usage is zero for this CPU solver.
+
+| Total cells | Step p50/p95 ms | Last substeps | Requested solver bytes | Checkpoint bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 0.223 / 0.230 | 1 | 118,968 | 68,464 |
+| 8,192 | 0.790 / 0.947 | 1 | 463,032 | 265,072 |
+| 32,768 | 4.747 / 5.291 | 2 | 1,839,288 | 1,051,504 |
+| 131,072 | 52.873 / 53.963 | 4 | 7,344,312 | 4,197,232 |
+
+The SDK exports `SAGE::sage_swe`, its header and `shallow_water` capabilities;
+`SAGESWE1` is registered in the manifest. Strict C99 checks and the NIMBUS/KUMO
+`sage_swe` cross-build pass; this is build evidence, not KUMO device timing.
+The full host suite plus the SDK archive rerun pass (61 passed, one Vibrant
+fixture skipped); the new exit, streaming, VFX, boundary and SDK checks were
+rerun after final changes. An external C99 consumer links the installed
+`SAGE::sage_swe` target and successfully steps a lake. This CPU reference does not represent overturning waves, automatic particle
+surface detection, or two-way rigid-body water displacement. Particle ownership
+and transfer receipt lifecycle are explicit host responsibilities.
 
 #### M30 — Higher-Quality Fields, Turbulence & GPU Distance Updates
 
