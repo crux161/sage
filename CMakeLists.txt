@@ -576,11 +576,17 @@ set_target_properties(sage_fluid_render PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_fluid_render PUBLIC sage_fluid sage_volume sage_gpu sage_material)
 
 # M26: incompressible flow CPU reference (staggered MAC, Chorin projection).
+add_library(sage_pressure STATIC src/sage_pressure.c)
+target_include_directories(sage_pressure PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_compile_features(sage_pressure PUBLIC c_std_99)
+set_target_properties(sage_pressure PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_pressure PUBLIC sage_platform sage_gpu)
+
 add_library(sage_flow STATIC src/sage_flow.c)
 target_include_directories(sage_flow PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_flow PUBLIC c_std_99)
 set_target_properties(sage_flow PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(sage_flow PUBLIC sage_platform)
+target_link_libraries(sage_flow PUBLIC sage_platform sage_pressure)
 
 add_library(sage_seq STATIC src/sage_seq.c)
 target_include_directories(sage_seq
@@ -1851,6 +1857,17 @@ if(SAGE_BUILD_TESTS)
         add_test(NAME sage_m26_test COMMAND sage_m26_test)
         set_tests_properties(sage_m26_test PROPERTIES TIMEOUT 300)
 
+        add_executable(sage_m27_test tests/sage_m27_test.cpp)
+        target_compile_features(sage_m27_test PRIVATE cxx_std_17)
+        target_link_libraries(sage_m27_test PRIVATE sage_flow sage_pressure)
+        add_test(NAME sage_m27_test COMMAND sage_m27_test)
+        set_tests_properties(sage_m27_test PROPERTIES TIMEOUT 300)
+        add_executable(sage_m27_bench tests/sage_m27_bench.cpp)
+        target_compile_features(sage_m27_bench PRIVATE cxx_std_17)
+        target_link_libraries(sage_m27_bench PRIVATE sage_flow sage_pressure)
+        add_test(NAME sage_m27_bench_smoke COMMAND sage_m27_bench --quick)
+        set_tests_properties(sage_m27_bench_smoke PROPERTIES TIMEOUT 300)
+
         add_executable(sage_fluid_mesh_test tests/sage_fluid_mesh_test.cpp)
         target_compile_features(sage_fluid_mesh_test PRIVATE cxx_std_17)
         sage_apply_cxx_portability(sage_fluid_mesh_test)
@@ -1905,6 +1922,8 @@ if(SAGE_BUILD_TESTS)
         "$<TARGET_FILE:sage_fluid>"
         "$<TARGET_FILE:sage_fluid_render>"
         "$<TARGET_FILE:sage_volume>"
+        "$<TARGET_FILE:sage_flow>"
+        "$<TARGET_FILE:sage_pressure>"
         "$<TARGET_FILE:sage_replay>"
         "$<TARGET_FILE:sage_player_main>"
     )
@@ -1954,7 +1973,7 @@ set(SAGE_RUNTIME_CORE_TARGETS
     sage_ecs sage_jobs sage_profile sage_renderer sage_gpu sage_phys
     sage_audio sage_platform sage_material sage_asset sage_sky sage_render3d
     sage_vehicle sage_anim sage_radio sage_rt sage_rt_metal sage_stream
-    sage_ai sage_script sage_ui sage_seq sage_vfx sage_fluid sage_fluid_render sage_volume sage_flow
+    sage_ai sage_script sage_ui sage_seq sage_vfx sage_fluid sage_fluid_render sage_volume sage_flow sage_pressure
     sage_replay sage_player_main sage_probe
 )
 
@@ -2093,6 +2112,7 @@ set(SAGE_PUBLIC_HEADERS
     include/sage/sage_volume_pack.h
     include/sage/sage_fluid.h
     include/sage/sage_flow.h
+    include/sage/sage_pressure.h
     include/sage/sage_fluid_render.h
     include/sage/sage_vfx.h
 )

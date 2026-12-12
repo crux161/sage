@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: Apache-2.0
+// SAGE M27 Vulkan pressure backend: multigrid-preconditioned CG in fp32.
+// One pipeline; `mode` selects the kernel so the whole solve records with a
+// single descriptor set per submission. Regenerate the embedded SPIR-V with
+// tools/embed_pressure_shader.py.
+//
+// Operator (per level, matches src/sage_pressure.c): coef[c] = (diag, +x, +y,
+// +z couplings). (L'u)_c = diag u_c - sum(coupling * u_neighbor); the -axis
+// coupling of c is the +axis coupling of its -axis neighbor. Wrap-around only
+// on periodic axes. Cells with diag <= 0 are not unknowns and stay 0.
+#version 450
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Coef { vec4 coef[]; };
+layout(std430, binding = 1) buffer Vec { float v[]; };
+layout(std430, binding = 2) buffer Red { float red[]; };
+
+layout(push_constant) uniform Push {
+    uint mode, color, cells, per; // per: bit a set = axis a periodic
+    uvec4 n;   // xyz level dims, w coef offset (cells)
+    uvec4 nc;  // xyz coarse dims, w coarse cells
+    uvec4 o;   // vector offsets (floats)
+    uvec4 aux; // x reduction groups, y/z scalar slots, w second-dot enable
+    vec4 f;    // x convergence threshold on r.r
+} pc;
+
+const uint MAXG = 1024u;
+const uint SC = 2u * MAXG; // scalar block
+// scalar slots (relative to SC)
+const uint S_RHO = 0u, S_ALPHA = 1u, S_BETA = 2u, S_DONE = 3u, S_ITERS = 4u, S_RR = 5u,
+           S_T0 = 6u, S_T1 = 7u, S_RR0 = 8u;
+
+const uint M_ZERO = 0u, M_SMOOTH = 1u, M_RESIDUAL = 2u, M_RESTRICT = 3u, M_PROLONG = 4u,
+           M_APPLY = 5u, M_DOT = 6u, M_FINAL = 7u, M_INIT = 8u, M_ALPHA = 9u, M_UPDATE_XR = 10u,
+           M_BETA = 11u, M_UPDATE_P = 12u, M_COPY = 13u;
+
+shared float sa[256];
+shared float sb[256];
+
+float nbr(uint c, uint i, uint j, uint k, uint uo) {
+    uint n0 = pc.n.x, n1 = pc.n.y, n2 = pc.n.z, co = pc.n.w;
+    uint s1 = n0, s2 = n0 * n1, s3 = s2 * n2;
+    float s = 0.0;
+    if (n0 > 1u) {
+        if (i + 1u < n0) s += coef[co + c].y * v[uo + c + 1u];
+        else if ((pc.per & 1u) != 0u) s += coef[co + c].y * v[uo + c + 1u - n0];
+        if (i > 0u) s += coef[co + c - 1u].y * v[uo + c - 1u];
+        else if ((pc.per & 1u) != 0u) s += coef[co + c + n0 - 1u].y * v[uo + c + n0 - 1u];
+    }
+    if (n1 > 1u) {
+        if (j + 1u < n1) s += coef[co + c].z * v[uo + c + s1];
+        else if ((pc.per & 2u) != 0u) s += coef[co + c].z * v[uo + c + s1 - s2];
+        if (j > 0u) s += coef[co + c - s1].z * v[uo + c - s1];
+        else if ((pc.per & 2u) != 0u) s += coef[co + c + s2 - s1].z * v[uo + c + s2 - s1];
+    }
+    if (n2 > 1u) {
+        if (k + 1u < n2) s += coef[co + c].w * v[uo + c + s2];
+        else if ((pc.per & 4u) != 0u) s += coef[co + c].w * v[uo + c + s2 - s3];
+        if (k > 0u) s += coef[co + c - s2].w * v[uo + c - s2];
+        else if ((pc.per & 4u) != 0u) s += coef[co + c + s3 - s2].w * v[uo + c + s3 - s2];
+    }
+    return s;
+}
+
+void reduce_store(uint t, float a, float b, uint slot_a, uint slot_b) {
+    sa[t] = a;
+    sb[t] = b;
+    barrier();
+    for (uint w = 128u; w > 0u; w >>= 1u) {
+        if (t < w) {
+            sa[t] += sa[t + w];
+            sb[t] += sb[t + w];
+        }
+        barrier();
+    }
+    if (t == 0u) {
+        red[slot_a] = sa[0];
+        red[slot_b] = sb[0];
+    }
+}
+
+void main() {
+    uint mode = pc.mode;
+    uint t = gl_LocalInvocationID.x;
+    if (mode == M_DOT) {
+        // Grid-stride partial dot products: a.b into red[g], c.d into red[MAXG + g].
+        uint g = gl_WorkGroupID.x, stride = pc.aux.x * 256u;
+        float a = 0.0, b = 0.0;
+        for (uint c = g * 256u + t; c < pc.cells; c += stride) {
+            a += v[pc.o.x + c] * v[pc.o.y + c];
+            if (pc.aux.w != 0u) b += v[pc.o.z + c] * v[pc.o.w + c];
+        }
+        reduce_store(t, a, b, g, MAXG + g);
+        return;
+    }
+    if (mode == M_FINAL) {
+        float a = 0.0, b = 0.0;
+        for (uint g = t; g < pc.aux.x; g += 256u) {
+            a += red[g];
+            b += red[MAXG + g];
+        }
+        reduce_store(t, a, b, SC + pc.aux.y, SC + pc.aux.z);
+        return;
+    }
+    if (mode == M_INIT || mode == M_ALPHA || mode == M_BETA) {
+        if (gl_GlobalInvocationID.x != 0u) return;
+        if (mode == M_INIT) {
+            // T0 = r.z, T1 = r.r of the starting residual.
+            float rz = red[SC + S_T0], rr = red[SC + S_T1];
+            red[SC + S_RHO] = rz;
+            red[SC + S_RR] = rr;
+            red[SC + S_RR0] = rr;
+            red[SC + S_ITERS] = 0.0;
+            red[SC + S_ALPHA] = 0.0;
+            red[SC + S_BETA] = 0.0;
+            red[SC + S_DONE] = (rr <= pc.f.x) ? 1.0 : ((isnan(rz) || isinf(rz) || !(rz > 0.0)) ? 3.0 : 0.0);
+        } else if (mode == M_ALPHA) {
+            // T0 = p.q
+            float pq = red[SC + S_T0], rho = red[SC + S_RHO];
+            float alpha = 0.0;
+            if (red[SC + S_DONE] == 0.0) {
+                if (pq > 0.0 && !isinf(pq) && !isnan(pq)) alpha = rho / pq;
+                else red[SC + S_DONE] = 3.0; // breakdown
+            }
+            red[SC + S_ALPHA] = alpha;
+        } else {
+            // T0 = r.r, T1 = r.z after the update
+            float rr = red[SC + S_T0], rz = red[SC + S_T1], rho = red[SC + S_RHO];
+            float beta = 0.0;
+            if (red[SC + S_DONE] == 0.0) {
+                red[SC + S_ITERS] += 1.0;
+                red[SC + S_RR] = rr;
+                if (isnan(rr) || isinf(rr)) red[SC + S_DONE] = 4.0; // diverged
+                else if (rr <= pc.f.x) red[SC + S_DONE] = 1.0;
+                else if (!(rho > 0.0) || isnan(rz) || isinf(rz)) red[SC + S_DONE] = 3.0;
+                else {
+                    beta = rz / rho;
+                    red[SC + S_RHO] = rz;
+                }
+            }
+            red[SC + S_BETA] = beta;
+        }
+        return;
+    }
+
+    // Element kernels may be dispatched as a 2D grid of workgroups (more than
+    // 65535 groups); linearize so any per-axis group limit is respected.
+    uint c = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + t;
+    if (mode == M_RESTRICT) {
+        // Coarse-cell parallel: f_c = sum of fine residual over children; u_c = 0.
+        if (c >= pc.nc.w) return;
+        uint q0 = pc.nc.x, q1 = pc.nc.y;
+        uint pi = c % q0, pj = (c / q0) % q1, pk = c / (q0 * q1);
+        uint i0 = pc.n.x > 1u ? 2u * pi : pi, i1 = pc.n.x > 1u ? min(2u * pi + 1u, pc.n.x - 1u) : pi;
+        uint j0 = pc.n.y > 1u ? 2u * pj : pj, j1 = pc.n.y > 1u ? min(2u * pj + 1u, pc.n.y - 1u) : pj;
+        uint k0 = pc.n.z > 1u ? 2u * pk : pk, k1 = pc.n.z > 1u ? min(2u * pk + 1u, pc.n.z - 1u) : pk;
+        float s = 0.0;
+        for (uint k = k0; k <= k1; ++k)
+            for (uint j = j0; j <= j1; ++j)
+                for (uint i = i0; i <= i1; ++i) s += v[pc.o.x + i + pc.n.x * (j + pc.n.y * k)];
+        v[pc.o.y + c] = s;
+        v[pc.o.z + c] = 0.0;
+        return;
+    }
+    if (c >= pc.cells) return;
+    if (mode == M_ZERO) {
+        v[pc.o.x + c] = 0.0;
+        return;
+    }
+    if (mode == M_COPY) {
+        v[pc.o.y + c] = v[pc.o.x + c];
+        return;
+    }
+    if (mode == M_UPDATE_XR) {
+        float alpha = red[SC + S_ALPHA];
+        v[pc.o.x + c] += alpha * v[pc.o.y + c];
+        v[pc.o.z + c] -= alpha * v[pc.o.w + c];
+        return;
+    }
+    if (mode == M_UPDATE_P) {
+        float beta = red[SC + S_BETA];
+        v[pc.o.y + c] = v[pc.o.x + c] + beta * v[pc.o.y + c];
+        return;
+    }
+    uint n0 = pc.n.x, n1 = pc.n.y;
+    uint i = c % n0, j = (c / n0) % n1, k = c / (n0 * n1);
+    float d = coef[pc.n.w + c].x;
+    if (mode == M_SMOOTH) {
+        // Red-black Gauss-Seidel color: cells with (i+j+k)&1 == color. u = o.x, f = o.y.
+        if (((i + j + k) & 1u) != pc.color || d <= 0.0) return;
+        v[pc.o.x + c] = (v[pc.o.y + c] + nbr(c, i, j, k, pc.o.x)) / d;
+        return;
+    }
+    if (mode == M_RESIDUAL) {
+        // res = f - L'u: u = o.x, f = o.y, res = o.z
+        v[pc.o.z + c] = d > 0.0 ? v[pc.o.y + c] - (d * v[pc.o.x + c] - nbr(c, i, j, k, pc.o.x)) : 0.0;
+        return;
+    }
+    if (mode == M_APPLY) {
+        // q = L'p: p = o.x, q = o.y
+        v[pc.o.y + c] = d > 0.0 ? d * v[pc.o.x + c] - nbr(c, i, j, k, pc.o.x) : 0.0;
+        return;
+    }
+    if (mode == M_PROLONG) {
+        // u_fine += u_coarse[parent]: fine u = o.x, coarse u = o.y
+        if (d <= 0.0) return;
+        uint pi = n0 > 1u ? i >> 1u : i, pj = n1 > 1u ? j >> 1u : j, pk = pc.n.z > 1u ? k >> 1u : k;
+        v[pc.o.x + c] += v[pc.o.y + pi + pc.nc.x * (pj + pc.nc.y * pk)];
+        return;
+    }
+}
