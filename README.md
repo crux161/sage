@@ -78,7 +78,7 @@ hooks, and automatic `SAGETEX1` `mip_bias` VRAM budget management.
 `sage_sky` ([sage_sky.h](include/sage/sage_sky.h)) adds SAGE's M5 volumetric
 sky, 24-hour timecycle, and dynamic weather engine (`SAGEBIN1` `config/timecycle`,
 `GLOBAL`/`URBAN`/`COASTAL` regional modifiers, quarter-res raymarched volumetric
-clouds over a baked 32³ Perlin-Worley atlas + `SAGETEX1` `CloudMapA`/`CloudMapB`,
+clouds over a baked 32³ value/Worley atlas (legacy v1) + `SAGETEX1` `CloudMapA`/`CloudMapB`,
 bilateral upsample, PBR cloud ground shadows, branching lightning, wet-surface
 physics friction, and multi-stem `SAGEAUD1` QOA wind/rain/thunder audio).
 
@@ -239,6 +239,32 @@ velocity, and keep the receipt while particles own that water. Remove those
 particles before returning the receipt. Duplicate returns fail. Source/sink,
 boundary and transfer totals are available in `SageSweStats`; retained CPU water
 uses a separate explicit tile budget from M9 render/physics residency.
+
+## Fields and distance updates (M30)
+
+[`sage_field.h`](include/sage/sage_field.h) provides shared trilinear and limited
+tricubic sampling, derivatives, sparse brick halos, seeded gradient Perlin and
+curl from a vector potential. M19 SDFs, M20 gas, M26 flow and open streamed
+volumes share these kernels. Trilinear and the legacy value/Worley cloud atlas
+remain the defaults; gradient Perlin/Worley v2 is an explicit recook choice.
+M21 cinematic/authoring profiles map to cubic through `sage_r3d_field_quality`.
+Use the gas/flow/volume field-quality setters to apply that choice, and store
+its versioned `SAGEFLD1` bytes with the host's simulation clock for replay.
+
+[`sage_distance.h`](include/sage/sage_distance.h) builds CPU/Vulkan jump-flood
+fields from captured surface seeds, independent signs and a reference grid.
+Advance with pass/cell budgets, wait for completion, then publish explicitly.
+Leases keep older geometry versions immutable. Collision error and thin-wall
+checks retain the reference fallback; the host keeps each exact reference
+context alive while its leases are pinned. `sage_distance_fluid_distance`
+connects a lease and solid velocity to the existing M20/M28 collider API.
+
+```sh
+cmake --build build --target sage_m30_test
+./build/sage_m30_test
+./build/sage_m30_test --bench
+python3 tools/embed_distance_shader.py  # only when editing the compute shader
+```
 
 ## Roadmap
 

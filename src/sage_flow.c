@@ -15,6 +15,7 @@
  *   6. cooling and diagnostics (divergence before/after, residual, curl, KE)
  */
 #include "sage/sage_flow.h"
+#include "sage/sage_field.h"
 
 #include <math.h>
 #include <string.h>
@@ -24,6 +25,7 @@
 struct SageFlowGrid {
     SageAllocator alloc;
     SageFlowConfig cfg;
+    SageFieldQuality field_quality;
     uint32_t nx, ny, nz;
     float dx;
     float *u, *v, *w;        /* Face velocities (current) */
@@ -369,17 +371,51 @@ static float flow_tap_value(const FlowTaps *taps, const float *field) {
     return s;
 }
 
+typedef struct FlowFieldFetch {
+    const SageFlowGrid *grid;
+    const float *field;
+    FlowTapKind kind;
+} FlowFieldFetch;
+static float flow_field_fetch(void *context,int32_t x,int32_t y,int32_t z,uint32_t component) {
+    const FlowFieldFetch *f=(const FlowFieldFetch*)context;
+    const SageFlowGrid *g=f->grid;
+    size_t i;
+    (void)component;
+    if(f->kind==FLOW_TAP_U)i=u_index(g,x,y,z);
+    else if(f->kind==FLOW_TAP_V)i=v_index(g,x,y,z);
+    else if(f->kind==FLOW_TAP_W)i=w_index(g,x,y,z);
+    else { i=c_index(g,x,y,z); if(g->solid[i])i=g->ghost[i]; }
+    return f->field[i];
+}
+static float flow_sample_cubic(const SageFlowGrid *g,FlowTapKind kind,const float *data,const float pos[3]) {
+    SageFieldView v;
+    FlowFieldFetch fetch={g,data,kind};
+    float out=0;
+    memset(&v,0,sizeof(v)); v.dims[0]=g->nx; v.dims[1]=g->ny; v.dims[2]=g->nz;
+    v.components=1; v.fetch=flow_field_fetch; v.context=&fetch;
+    v.boundary=flow_periodic(g)?SAGE_FIELD_PERIODIC:SAGE_FIELD_CLAMP;
+    for(int a=0;a<3;++a) {
+        v.origin[a]=kind==(FlowTapKind)a?0:.5f*g->dx;
+        v.spacing[a]=g->dx;
+        if(!flow_periodic(g) && kind==(FlowTapKind)a)++v.dims[a];
+    }
+    (void)sage_field_sample(&v,pos,SAGE_FIELD_TRICUBIC_LIMITED,kind==FLOW_TAP_CELL,&out,NULL);
+    return out;
+}
 static float flow_sample_u(const SageFlowGrid *g, const float pos[3]) {
+    if(g->field_quality.interpolation==SAGE_FIELD_TRICUBIC_LIMITED)return flow_sample_cubic(g,FLOW_TAP_U,g->u,pos);
     FlowTaps t;
     flow_tap_gather(g, FLOW_TAP_U, g->u, pos, &t);
     return flow_tap_value(&t, g->u);
 }
 static float flow_sample_v(const SageFlowGrid *g, const float pos[3]) {
+    if(g->field_quality.interpolation==SAGE_FIELD_TRICUBIC_LIMITED)return flow_sample_cubic(g,FLOW_TAP_V,g->v,pos);
     FlowTaps t;
     flow_tap_gather(g, FLOW_TAP_V, g->v, pos, &t);
     return flow_tap_value(&t, g->v);
 }
 static float flow_sample_w(const SageFlowGrid *g, const float pos[3]) {
+    if(g->field_quality.interpolation==SAGE_FIELD_TRICUBIC_LIMITED)return flow_sample_cubic(g,FLOW_TAP_W,g->w,pos);
     FlowTaps t;
     flow_tap_gather(g, FLOW_TAP_W, g->w, pos, &t);
     return flow_tap_value(&t, g->w);
@@ -470,7 +506,8 @@ static void flow_advect_field(SageFlowGrid *g, FlowField which, float *src, floa
                 {
                     FlowTaps taps;
                     flow_tap_gather(g, kind, src, back, &taps);
-                    dst[id] = flow_tap_value(&taps, src);
+                    dst[id] = g->field_quality.interpolation==SAGE_FIELD_TRICUBIC_LIMITED ?
+                        flow_sample_cubic(g,kind,src,back) : flow_tap_value(&taps, src);
                 }
             }
         }
@@ -1002,6 +1039,7 @@ SageFlowGrid *sage_flow_create(const SageFlowConfig *config, const SageAllocator
     if (!g) return NULL;
     g->alloc = alloc;
     g->cfg = c;
+    g->field_quality = sage_field_quality_default();
     g->nx = c.dims[0];
     g->ny = c.dims[1];
     g->nz = c.dims[2];
@@ -1314,4 +1352,37 @@ SageResult sage_flow_trace_trajectory(SageFlowVelocityFn velocity_fn, void *cont
     out_position[1] = p[1];
     out_position[2] = p[2];
     return SAGE_OK;
+}
+
+SageResult sage_flow_inject_curl_noise(SageFlowGrid *g,const SageFieldQuality *q,float seconds,
+                                       float gain,int32_t project,SageFieldProjectionReport *out) {
+    uint32_t dims[3]; size_t i,cells,faces; double sum=0; SageResult result;
+    if(!g || !out || !isfinite(gain) || sage_field_quality_validate(q)!=SAGE_OK)return SAGE_ERR_ARGUMENT;
+    memset(out,0,sizeof(*out)); dims[0]=g->nx; dims[1]=g->ny; dims[2]=g->nz;
+    if(g->masks_dirty)flow_rebuild_masks(g);
+    flow_enforce_boundaries(g);
+    result=sage_field_curl_mac(dims,g->dx,q,seconds,g->u2,g->v2,g->w2);
+    if(result!=SAGE_OK)return result;
+    faces=(size_t)(g->nx+1)*g->ny*g->nz+(size_t)g->nx*(g->ny+1)*g->nz+(size_t)g->nx*g->ny*(g->nz+1);
+    cells=(size_t)g->nx*g->ny*g->nz;
+    for(i=0;i<faces;++i) { float old=g->u[i]; g->u[i]+=gain*g->u2[i]; g->u2[i]=old; }
+    flow_enforce_boundaries(g); flow_divergence_all(g,g->divergence);
+    for(i=0;i<cells;++i)sum+=(double)g->divergence[i]*g->divergence[i];
+    out->divergence_before=(float)sqrt(sum/cells);
+    if(project) {
+        flow_pressure_solve(g,1); flow_project_velocity(g,1); flow_enforce_boundaries(g);
+        if(!g->last.pressure_converged) { memcpy(g->u,g->u2,faces*sizeof(float)); return SAGE_ERR_LIMIT; }
+    }
+    sum=0; flow_divergence_all(g,g->divergence);
+    for(i=0;i<cells;++i)sum+=(double)g->divergence[i]*g->divergence[i];
+    out->divergence_after=(float)sqrt(sum/cells); out->converged=1; return SAGE_OK;
+}
+
+SageResult sage_flow_set_field_quality(SageFlowGrid *g,const SageFieldQuality *q) {
+    if(!g || sage_field_quality_validate(q)!=SAGE_OK)return SAGE_ERR_ARGUMENT;
+    g->field_quality=*q; return SAGE_OK;
+}
+SageResult sage_flow_get_field_quality(const SageFlowGrid *g,SageFieldQuality *out) {
+    if(!g || !out)return SAGE_ERR_ARGUMENT;
+    *out=g->field_quality; return SAGE_OK;
 }

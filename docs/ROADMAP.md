@@ -144,7 +144,7 @@ pins down concrete requirements that shape M1–M4:
 | AI, Navigation & Population (`sage_ai`) | **M10 scoped implementation complete** — navigation, utility behavior and ambient population; production-scale upgrades in M49 |
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path + M20.5 Vibrant `.vbr` complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` and Vibrant HDDA cinematic rendering with the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
-| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done** — `sage_flow` staggered-MAC incompressible reference with Chorin splitting, limited RK2/MacCormack transport, a damped-Jacobi pressure reference and PBF diagnostics. **M27 Done** (KUMO device timing open) — versioned `sage_pressure` interface shared with M26: Jacobi, red–black Gauss–Seidel, SOR with an operator-derived ω, an in-house periodic FFT solver, CG with diagonal, MIC(0) or multigrid preconditioning, and a Vulkan-compute multigrid CG (fp32 on the GPU inside double-precision refinement, 7× faster than the CPU at 128³–256³); per-island gauges, monitored budgets and explicit failure policies. AUTO uses FFT where eligible, else the GPU path for large grids when given a device, else CPU multigrid CG, by measured time to tolerance. **M28 planned; M29 Done** — conservative tiled shallow water, M9/M12 integration and SAGESWE1 checkpoints. **M30 planned** |
+| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done** — `sage_flow` staggered-MAC incompressible reference with Chorin splitting, limited RK2/MacCormack transport, a damped-Jacobi pressure reference and PBF diagnostics. **M27 Done** (KUMO device timing open) — versioned `sage_pressure` interface shared with M26: Jacobi, red–black Gauss–Seidel, SOR with an operator-derived ω, an in-house periodic FFT solver, CG with diagonal, MIC(0) or multigrid preconditioning, and a Vulkan-compute multigrid CG (fp32 on the GPU inside double-precision refinement, 7× faster than the CPU at 128³–256³); per-island gauges, monitored budgets and explicit failure policies. AUTO uses FFT where eligible, else the GPU path for large grids when given a device, else CPU multigrid CG, by measured time to tolerance. **M28 planned; M29 Done** — conservative tiled shallow water, M9/M12 integration and SAGESWE1 checkpoints. **M30 Done** — shared limited field sampling, versioned Perlin/curl noise and bounded Vulkan distance updates. |
 | Production capability & shipping qualification | **M31–M60 planned** — assessed below; no engine-wide parity claim |
 
 ## RAGE feature map
@@ -1381,7 +1381,7 @@ synthetic per-profile cost table.
 
 ### M26–M30 — Fluid Numerics, Hybrid Liquids & Surface-Water Upgrades
 
-**Status: M26 done (2026-12-10); M27 done (2026-12-12; KUMO device run open); M28 planned; M29 done (2026-12-12); M30 planned.** These milestones upgrade M20's fluid systems and
+**Status: M26 done (2026-12-10); M27 done (2026-12-12; KUMO device run open); M28 planned; M29 done (2026-12-12); M30 done (2026-12-12).** These milestones upgrade M20's fluid systems and
 cover the numerical methods that its original scope did not specify. They do
 **not** defer M20's existing exits: the portable CPU/Vulkan liquid solver,
 material-aware liquid rendering, sparse Eulerian fire/smoke with thermal
@@ -1881,37 +1881,120 @@ rerun after final changes. An external C99 consumer links the installed
 surface detection, or two-way rigid-body water displacement. Particle ownership
 and transfer receipt lifecycle are explicit host responsibilities.
 
-#### M30 — Higher-Quality Fields, Turbulence & GPU Distance Updates
+#### M30 — Higher-Quality Fields, Turbulence & GPU Distance Updates ✅ (2026-12-12)
 
-- [ ] Consolidate **trilinear** sampling, sparse halo construction and derivatives;
-      add selectable **tricubic interpolation** with limiting for transported
-      nonnegative fields. Preserve trilinear sampling as the portable baseline.
-      Test constant/linear reproduction, smooth-field accuracy, boundary seams,
-      density/temperature overshoot and interpolation-specific resource cost.
-- [ ] Implement actual seeded **gradient Perlin noise** with smooth derivatives.
-      Preserve existing value/Worley cloud recipes under their correct names;
-      version recipes so existing authored skies do not change unexpectedly.
-- [ ] Add **curl noise** from a vector potential with explicit amplitude, spatial
-      scale and temporal scale. Provide obstacle-aware treatment and projection
-      where required. Expose **vorticity confinement** separately; procedural
-      velocity injection is not evidence of an accurate Navier–Stokes solve.
-- [ ] Add **Jump-Flood Algorithm (JFA)** GPU distance construction for voxelized
-      seeds, followed by local refinement where needed. Determine sign separately;
-      do not infer it from unsigned JFA propagation. Compare with M19 mesh/BVH
-      distance queries, track errors near thin walls, and retain the reference
-      fallback when a requested collision-error budget cannot be met.
-- [ ] Support bounded updates for moving/deforming SDFs with explicit completion
-      fences and immutable published versions. Integrate interpolation and field
-      quality with M21 profiles, M20 emitters and streamed volume metadata.
+- [x] **Shared C99 fields** (`sage_field.h`, `sage_field.c`): dense or sparse
+      integer-fetch views with explicit sample origin, spacing, component count
+      and zero/clamp/periodic boundaries. Trilinear remains the default; limited
+      tensor Catmull–Rom tricubic is selectable. Values are limited to the eight
+      central taps (and >=0 for nonnegative transport), with analytic derivatives
+      and radius-1/radius-2 brick halos built through the same boundary contract.
+      M19 mesh-SDF trilinear gradients, M20 gas transport and open `SAGEVDB1`
+      playback share the kernels. M26 retains its specialized legacy MAC taps by
+      default and exposes a shared cubic path with the same solid ghost rules.
+      Sparse volume sampling reads a logical halo across bricks without a new
+      dense per-frame allocation; gas activity grows its stencil for cubic.
+- [x] **Versioned real gradient Perlin** with seeded normalized lattice gradients,
+      quintic fade, analytic smooth derivatives and optional periodic hashes.
+      The existing sky function still selects **value/Worley v1**, byte-for-byte;
+      `sage_sky_bake_noise_atlas_recipe` explicitly opts into gradient
+      Perlin/Worley v2. The legacy cloud-map baker remains unchanged. `SAGEFLD1`
+      settings record interpolation, recipe, seed, amplitude, spatial/time scales,
+      periodicity and budgets in a checked versioned little-endian layout.
+- [x] **Curl from a vector potential:** analytic curl for M20 emitter velocities
+      and compatible edge-potential-to-MAC-face discrete curl for M26. Amplitude
+      is a velocity coefficient, spatial scale is metres and time scale seconds.
+      Obstacle shaping closes solid/wall faces; `sage_flow_inject_curl_noise`
+      optionally uses M27 projection and rolls velocities back on solve failure.
+      Vorticity confinement remains the separate, existing solver control.
+      Procedural injection is an artistic field, not evidence of a physical solve.
+- [x] **Actual Vulkan JFA + CPU reference** (`sage_distance.h`,
+      `sage_distance.c`, `sage_distance_jfa.comp`): integer nearest-seed labels,
+      deterministic distance/tie ordering, decreasing jump lengths and bounded
+      local jump-1 refinement. The checked-in SPIR-V is generated and validated
+      by `tools/embed_distance_shader.py`; no host shader compiler is required
+      at runtime. Sign is supplied independently of unsigned propagation and
+      checked against a separate signed reference grid. Requested collision error
+      includes measured node error plus a conservative `sqrt(3)/2`-voxel
+      trilinear interpolation bound. Excess error, missing seeds, inconsistent
+      signs and declared thin/unknown features select the reference fallback.
+      An immutable exact-query callback protects sub-voxel thin walls; absent
+      that callback, such inputs or too-small budgets are explicitly rejected.
+- [x] **Bounded updates and immutable publication:** input capture is fixed-size
+      O(N), with no allocations in later update steps. Each advance is limited
+      by full-grid pass count and validation-cell count. An offscreen Vulkan
+      device owns a compute
+      frame, inserts barriers and waits for the RHI completion fence before
+      reporting completed passes. A completed request is still unpublished until
+      an explicit publish call. Three preallocated version slots support pinned
+      old readers; exhaustion and destruction with outstanding leases return
+      BUSY. Cancellation/failure preserves the published version. Each geometry
+      revision supplies its own immutable reference context, retained by the host
+      for its leases. The M20/M28 collider bridge reads a pinned lease and a
+      separately supplied solid velocity. M21 profile mapping keeps gameplay on
+      trilinear and opts cinematic/authoring into cubic; gas, flow and streamed
+      volume quality have explicit getters/setters and persistable metadata.
 
-**Exit:** seeded fields repeat deterministically within each backend and satisfy
-recorded CPU/GPU tolerances. Periodic compatible-discrete curl tests reach a
-normalized divergence norm of 1e-5; solid-boundary tests verify projection removes
-leakage after field shaping. Limited tricubic sampling improves smooth-fixture
-L2 error over trilinear without new extrema. Refined JFA stays within one voxel
-of reference distance on the declared fixtures, with separately verified sign
-and an explicit fallback for failing thin-wall cases. Publish field-update and
-sampling costs, including halos, under the selected device memory budget.
+**Exit evidence (Apple M4 Pro, 24 GiB, macOS 27.0, Apple clang 21.0.0,
+RelWithDebInfo, Vulkan 1.4.363/MoltenVK, 2026-12-12):** `sage_m30_test` exercises constant
+and linear reproduction, derivatives, periodic and brick seams, smooth accuracy,
+nonnegative density/temperature bounds, Perlin derivatives/periodicity,
+recipe compatibility, settings round-trip, shared gas/flow/volume paths,
+M19 BVH reference comparisons, CPU/GPU agreement, bounded fence progress,
+publication, pinned readers, cancellation, invalid inputs, missing-seed fallback,
+independent sign failure and allocator fault cleanup.
+
+- Smooth sampler RMS error: **0.00612823 trilinear -> 0.000143631 limited cubic**.
+  Step density remains in [0,1] and Kelvin samples within their central-tap bounds.
+  Radius-2 sparse brick samples and derivatives agree with the dense field.
+- Periodic compatible-discrete curl, after enforcing MAC alias faces: normalized
+  divergence **1.49015e-7**, below 1e-5. Shaping at a wall-bounded solid block then
+  projecting reduces RMS divergence **1.80756 -> 3.59424e-7 s^-1** with zero
+  normal velocity on closed faces. Confinement is disabled in these fixtures.
+- The seed-42 legacy cloud atlas retains FNV64 **`5a01878dec609ff1`**. V2 repeats
+  exactly; its Worley G/B/A channels remain identical to v1. Perlin analytic
+  derivatives match centered finite differences within `3e-4` (float, epsilon
+  `1e-3` lattice units); periodic samples agree within `2e-6`.
+- M19 closed-box mesh and translated/deformed-box fixtures use exact BVH closest
+  point plus independent 3-axis parity sign classification. Refined JFA maximum
+  node error for resolved boxes is **0.750001 voxel** on the declared
+  16³/24³/32³/64³ fixtures.
+  Vulkan and CPU signed grids agree exactly (declared acceptance `1e-6 voxel`).
+  A 1 cm thin wall at 10.4 cm grid spacing selects the exact callback and retains
+  a negative distance at an interior point missed by the coarse voxel sign grid.
+  Failing independent signs and absent seeds also force reference use.
+
+Reproduce with `cmake --build build --target sage_m30_test`,
+`./build/sage_m30_test`, and `./build/sage_m30_test --bench`.
+The following update timings include captured input, all JFA/refinement passes,
+completion wait, readback, validation and publication. They **exclude host mesh
+voxelization/sign/reference-grid preparation** and the renderer. Two warmups and
+five measured updates use two jump-1 refinement passes; p50 is the median and
+p95 the highest of five samples. CPU field storage includes three immutable
+candidate/reference slots, labels, sign mask and builder metadata; GPU storage
+is the two requested persistent label buffers. Allocator/RHI overhead and shared
+pipeline/staging storage and borrowed input grids are excluded. CPU storage matches a recording allocator
+and remains flat across updates.
+
+| Grid | CPU p50/p95 ms | Vulkan p50/p95 ms | Host bytes | Requested GPU bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 16³ | 0.823 / 0.879 | 0.516 / 0.816 | 135,744 | 32,768 |
+| 32³ | 7.792 / 7.937 | 1.761 / 1.912 | 1,081,920 | 262,144 |
+| 64³ | 65.639 / 66.117 | 3.672 / 7.078 | 8,651,328 | 2,097,152 |
+
+100,000 positive scalar samples from a 32³ dense field take **4.653 ms linear /
+17.029 ms cubic**. An 8³ scalar brick needs **4,000 / 6,912 bytes** including its
+radius-1 / radius-2 halo. Default combined owned CPU/requested GPU budget is
+128 MiB; oversized creation fails before allocation. Shader/pipeline resources
+also remain subject to the RHI device's own budget.
+
+The SDK exports `SAGE::sage_field` and `SAGE::sage_distance`, their plain C99
+headers, interpolation/noise/distance capabilities and the `SAGEFLD1` settings
+version. Strict C99 checks and NIMBUS/KUMO cross-builds of both new libraries
+pass. Host regressions pass with the existing Vibrant fixture skipped. KUMO
+runtime timings remain unmeasured; compiling the Vulkan path is not device
+qualification. GPU noise generation, automatic mesh voxelization and Vibrant's
+own sampler are not advertised by these CPU-field/Vulkan-distance capabilities.
 
 #### Evidence and integration rules for M26–M30
 

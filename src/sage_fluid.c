@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "sage/sage_fluid.h"
+#include "sage/sage_field.h"
 #include <limits.h>
 #include <math.h>
 #include <string.h>
@@ -712,4 +713,35 @@ float sage_fluid_mesh_distance(void *raw, const float p[3], float n[3], float v[
         v[k] = c->velocity[k] + c->angular_velocity[(k + 1) % 3] * offset[(k + 2) % 3] -
                c->angular_velocity[(k + 2) % 3] * offset[(k + 1) % 3];
     return d;
+}
+
+/* M30 optional CPU-gas controls and curl-shaped particle emitters. */
+SageResult sage_fluid_cpu_gas_set_quality(void *,const SageFieldQuality *);
+SageResult sage_fluid_cpu_gas_get_quality(const void *,SageFieldQuality *);
+SageResult sage_fluid_gas_set_field_quality(SageFluidWorld *world,const SageFieldQuality *q) {
+    if(!world || sage_field_quality_validate(q)!=SAGE_OK)return SAGE_ERR_ARGUMENT;
+    if(world->ops.backend!=SAGE_FLUID_CPU_GAS)return SAGE_ERR_UNSUPPORTED;
+    return sage_fluid_cpu_gas_set_quality(world->impl,q);
+}
+SageResult sage_fluid_gas_get_field_quality(const SageFluidWorld *world,SageFieldQuality *out) {
+    if(!world || !out)return SAGE_ERR_ARGUMENT;
+    if(world->ops.backend!=SAGE_FLUID_CPU_GAS)return SAGE_ERR_UNSUPPORTED;
+    return sage_fluid_cpu_gas_get_quality(world->impl,out);
+}
+SageResult sage_fluid_emit_curl(SageFluidWorld *world,const SageFluidParticle *particles,uint32_t count,
+                                const SageFieldQuality *q,float seconds) {
+    SageFluidParticle *batch; uint32_t i; SageResult result=SAGE_OK;
+    if(!world || (!particles && count) || sage_field_quality_validate(q)!=SAGE_OK || !isfinite(seconds))return SAGE_ERR_ARGUMENT;
+    if(count>4096 || (uint64_t)count*sizeof(SageFluidParticle)>q->memory_budget_bytes)return SAGE_ERR_LIMIT;
+    if(!count)return SAGE_OK;
+    batch=(SageFluidParticle*)sage_alloc(&world->alloc,(size_t)count*sizeof(*batch));
+    if(!batch)return SAGE_ERR_NOMEM;
+    memcpy(batch,particles,(size_t)count*sizeof(*batch));
+    for(i=0;i<count;++i) {
+        float velocity[3]; result=sage_field_curl_noise(q,particles[i].position,seconds,velocity);
+        if(result!=SAGE_OK)break;
+        for(int k=0;k<3;++k)batch[i].velocity[k]+=velocity[k];
+    }
+    if(result==SAGE_OK)result=sage_fluid_emit(world,batch,count);
+    sage_free(&world->alloc,batch); return result;
 }

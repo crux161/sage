@@ -399,13 +399,13 @@ add_library(sage_sky STATIC src/sage_sky.c)
 target_include_directories(sage_sky PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_sky PUBLIC c_std_99)
 set_target_properties(sage_sky PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(sage_sky PUBLIC sage_asset sage_audio sage_ecs)
+target_link_libraries(sage_sky PUBLIC sage_field sage_asset sage_audio sage_ecs)
 
 add_library(sage_render3d STATIC src/sage_render3d.c src/sage_r3d_quality.c src/sage_r3d_temporal.c src/sage_r3d_cinematic.c)
 target_include_directories(sage_render3d PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_render3d PUBLIC c_std_99)
 set_target_properties(sage_render3d PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(sage_render3d PUBLIC sage_material sage_sky sage_asset sage_gpu sage_phys sage_ecs)
+target_link_libraries(sage_render3d PUBLIC sage_field sage_material sage_sky sage_asset sage_gpu sage_phys sage_ecs)
 
 add_library(sage_vehicle STATIC src/sage_vehicle.c)
 target_include_directories(sage_vehicle PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
@@ -556,7 +556,7 @@ add_library(sage_volume STATIC src/sage_volume.c)
 target_include_directories(sage_volume PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include> PRIVATE vendor/xxhash ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_features(sage_volume PUBLIC c_std_99)
 set_target_properties(sage_volume PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(sage_volume PUBLIC sage_asset sage_platform PRIVATE sage_lz4)
+target_link_libraries(sage_volume PUBLIC sage_field sage_asset sage_platform PRIVATE sage_lz4)
 if(SAGE_ENABLE_VIBRANT)
     target_link_libraries(sage_volume PUBLIC sage_vibrant_runtime)
 else()
@@ -567,7 +567,7 @@ add_library(sage_fluid STATIC src/sage_fluid.c src/sage_fluid_vk.c src/sage_flui
 target_include_directories(sage_fluid PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_fluid PUBLIC c_std_99)
 set_target_properties(sage_fluid PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(sage_fluid PUBLIC sage_jobs sage_material sage_phys sage_sky)
+target_link_libraries(sage_fluid PUBLIC sage_field sage_jobs sage_material sage_phys sage_sky)
 
 add_library(sage_fluid_render STATIC src/sage_fluid_render.c)
 target_include_directories(sage_fluid_render PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
@@ -586,7 +586,7 @@ add_library(sage_flow STATIC src/sage_flow.c)
 target_include_directories(sage_flow PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_flow PUBLIC c_std_99)
 set_target_properties(sage_flow PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(sage_flow PUBLIC sage_platform sage_pressure)
+target_link_libraries(sage_flow PUBLIC sage_field sage_platform sage_pressure)
 
 # M29: conservative tiled shallow water; portable C99, no graphics dependency.
 add_library(sage_swe STATIC src/sage_swe.c)
@@ -594,6 +594,20 @@ target_include_directories(sage_swe PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOU
 target_compile_features(sage_swe PUBLIC c_std_99)
 set_target_properties(sage_swe PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_swe PUBLIC sage_ecs)
+
+target_link_libraries(sage_phys PUBLIC sage_field)
+
+# M30 shared field kernels and versioned CPU/Vulkan distance construction.
+add_library(sage_field STATIC src/sage_field.c)
+target_include_directories(sage_field PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_compile_features(sage_field PUBLIC c_std_99)
+set_target_properties(sage_field PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_field PUBLIC sage_ecs)
+add_library(sage_distance STATIC src/sage_distance.c)
+target_include_directories(sage_distance PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_compile_features(sage_distance PUBLIC c_std_99)
+set_target_properties(sage_distance PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_distance PUBLIC sage_field sage_gpu)
 
 add_library(sage_seq STATIC src/sage_seq.c)
 target_include_directories(sage_seq
@@ -1876,6 +1890,13 @@ if(SAGE_BUILD_TESTS)
         add_test(NAME sage_m26_test COMMAND sage_m26_test)
         set_tests_properties(sage_m26_test PROPERTIES TIMEOUT 300)
 
+        add_executable(sage_m30_test tests/sage_m30_test.cpp)
+        target_compile_features(sage_m30_test PRIVATE cxx_std_17)
+        sage_apply_cxx_portability(sage_m30_test)
+        target_link_libraries(sage_m30_test PRIVATE sage_field sage_distance sage_flow sage_fluid sage_sky sage_render3d sage_volume sage_phys sage_pack_lib)
+        add_test(NAME sage_m30_test COMMAND sage_m30_test)
+        set_tests_properties(sage_m30_test PROPERTIES TIMEOUT 300)
+
         add_executable(sage_m29_test tests/sage_m29_test.cpp)
         target_compile_features(sage_m29_test PRIVATE cxx_std_17)
         sage_apply_cxx_portability(sage_m29_test)
@@ -1945,6 +1966,8 @@ if(SAGE_BUILD_TESTS)
         "$<TARGET_FILE:sage_ui>"
         "$<TARGET_FILE:sage_seq>"
         "$<TARGET_FILE:sage_vfx>"
+        "$<TARGET_FILE:sage_field>"
+        "$<TARGET_FILE:sage_distance>"
         "$<TARGET_FILE:sage_swe>"
         "$<TARGET_FILE:sage_fluid>"
         "$<TARGET_FILE:sage_fluid_render>"
@@ -2001,7 +2024,7 @@ set(SAGE_RUNTIME_CORE_TARGETS
     sage_audio sage_platform sage_material sage_asset sage_sky sage_render3d
     sage_vehicle sage_anim sage_radio sage_rt sage_rt_metal sage_stream
     sage_ai sage_script sage_ui sage_seq sage_vfx sage_fluid sage_fluid_render sage_volume sage_flow sage_pressure sage_swe
-    sage_replay sage_player_main sage_probe
+    sage_replay sage_player_main sage_probe sage_field sage_distance
 )
 
 if(NOT CMAKE_CROSSCOMPILING)
@@ -2138,6 +2161,8 @@ set(SAGE_PUBLIC_HEADERS
     include/sage/sage_volume.h
     include/sage/sage_volume_pack.h
     include/sage/sage_fluid.h
+    include/sage/sage_field.h
+    include/sage/sage_distance.h
     include/sage/sage_swe.h
     include/sage/sage_flow.h
     include/sage/sage_pressure.h

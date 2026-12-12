@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+layout(local_size_x=128) in;
+layout(std430,binding=0) buffer A { uint a[]; };
+layout(std430,binding=1) buffer B { uint b[]; };
+layout(push_constant) uniform Push { uvec4 n; uint jump; uint source; } pc;
+uint read_label(uint i) { return pc.source==0 ? a[i] : b[i]; }
+ivec3 coord(uint i) { return ivec3(i%pc.n.x,(i/pc.n.x)%pc.n.y,i/(pc.n.x*pc.n.y)); }
+uint d2(uint seed,ivec3 p) { ivec3 d=coord(seed)-p; return uint(d.x*d.x+d.y*d.y+d.z*d.z); }
+void main() {
+    uint i=(gl_WorkGroupID.x+gl_NumWorkGroups.x*gl_WorkGroupID.y)*128+gl_LocalInvocationID.x;
+    if(i>=pc.n.w)return;
+    ivec3 p=coord(i); uint best=read_label(i),distance=best==0xffffffffu?0xffffffffu:d2(best,p);
+    for(int z=-1;z<=1;++z)for(int y=-1;y<=1;++y)for(int x=-1;x<=1;++x) {
+        ivec3 q=p+ivec3(x,y,z)*int(pc.jump);
+        if(any(lessThan(q,ivec3(0))) || any(greaterThanEqual(q,ivec3(pc.n.xyz))))continue;
+        uint c=read_label(uint(q.x)+pc.n.x*(uint(q.y)+pc.n.y*uint(q.z)));
+        if(c==0xffffffffu)continue;
+        uint d=d2(c,p);
+        if(d<distance || (d==distance && c<best)) { best=c; distance=d; }
+    }
+    if(pc.source==0)b[i]=best; else a[i]=best;
+}

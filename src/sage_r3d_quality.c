@@ -5,6 +5,7 @@
  * renderer integration lives in sage_render3d.c.
  */
 #include "sage/sage_render3d.h"
+#include "sage/sage_field.h"
 
 #include <math.h>
 #include <string.h>
@@ -403,4 +404,13 @@ float sage_r3d_dynres_update(SageR3dDynRes* dr, const SageR3dQualityProfile* p, 
         dr->changes++;
     }
     return dr->scale;
+}
+
+SageResult sage_r3d_field_quality(const SageR3dQualityProfile *profile, SageFieldQuality *out) {
+    if (!profile || !out || profile->version != SAGE_R3D_QUALITY_PROFILE_VERSION) return SAGE_ERR_ARGUMENT;
+    *out=sage_field_quality_default();
+    if (profile->preset==SAGE_R3D_QUALITY_CINEMATIC || profile->preset==SAGE_R3D_QUALITY_AUTHORING)
+        out->interpolation=SAGE_FIELD_TRICUBIC_LIMITED;
+    if (profile->vram_budget_bytes) out->memory_budget_bytes=profile->vram_budget_bytes;
+    return SAGE_OK;
 }

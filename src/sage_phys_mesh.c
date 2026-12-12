@@ -9,6 +9,7 @@
  *   - Clean-room volumetric hierarchical convex decomposition (V-HACD style)
  *   - Concave fit error metric (mm) & Möller tri-tri overlap test
  */
+#include "sage/sage_field.h"
 #include "sage_phys_mesh.h"
 
 #include <float.h>
@@ -811,31 +812,19 @@ float sage_phys_mesh_sdf_sample(const SagePhysMeshSdf* sdf,
         ext_d2 += out_vec[k] * out_vec[k];
     }
 
-    float inv_v = 1.0f / fmaxf(sdf->voxel_size_m, 1e-6f);
-    float fx = pm_clampf((cp[0] - sdf->aabb_min[0]) * inv_v, 0.0f, (float)(sdf->dim_x - 1u) - 1e-4f);
-    float fy = pm_clampf((cp[1] - sdf->aabb_min[1]) * inv_v, 0.0f, (float)(sdf->dim_y - 1u) - 1e-4f);
-    float fz = pm_clampf((cp[2] - sdf->aabb_min[2]) * inv_v, 0.0f, (float)(sdf->dim_z - 1u) - 1e-4f);
-    uint32_t x0 = (uint32_t)fx, y0 = (uint32_t)fy, z0 = (uint32_t)fz;
-    uint32_t x1 = x0 + 1u, y1 = y0 + 1u, z1 = z0 + 1u;
-    float tx = fx - (float)x0, ty = fy - (float)y0, tz = fz - (float)z0;
-    float ox = 1.0f - tx, oy = 1.0f - ty, oz = 1.0f - tz;
-
-    size_t dx = sdf->dim_x, dy = sdf->dim_y;
-    const float* d = sdf->distances;
-    float c000 = d[(z0 * dy + y0) * dx + x0];
-    float c100 = d[(z0 * dy + y0) * dx + x1];
-    float c010 = d[(z0 * dy + y1) * dx + x0];
-    float c110 = d[(z0 * dy + y1) * dx + x1];
-    float c001 = d[(z1 * dy + y0) * dx + x0];
-    float c101 = d[(z1 * dy + y0) * dx + x1];
-    float c011 = d[(z1 * dy + y1) * dx + x0];
-    float c111 = d[(z1 * dy + y1) * dx + x1];
-
-    float val =
-        c000 * ox * oy * oz + c100 * tx * oy * oz +
-        c010 * ox * ty * oz + c110 * tx * ty * oz +
-        c001 * ox * oy * tz + c101 * tx * oy * tz +
-        c011 * ox * ty * tz + c111 * tx * ty * tz;
+    SageFieldView field;
+    float val, gradient[3];
+    memset(&field,0,sizeof(field));
+    field.dims[0]=sdf->dim_x; field.dims[1]=sdf->dim_y; field.dims[2]=sdf->dim_z;
+    field.components=1; field.data=sdf->distances; field.boundary=SAGE_FIELD_CLAMP;
+    for(int k=0;k<3;++k) {
+        field.origin[k]=sdf->aabb_min[k]; field.spacing[k]=sdf->voxel_size_m;
+        cp[k]=fminf(cp[k],field.origin[k]+(field.dims[k]-1.0001f)*field.spacing[k]);
+    }
+    if(sage_field_sample(&field,cp,SAGE_FIELD_TRILINEAR,0,&val,gradient)!=SAGE_OK) {
+        if(out_grad) { out_grad[0]=out_grad[2]=0; out_grad[1]=1; }
+        return 10;
+    }
 
     if (ext_d2 > 1e-10f) {
         float ed = sqrtf(ext_d2);
@@ -848,14 +837,7 @@ float sage_phys_mesh_sdf_sample(const SagePhysMeshSdf* sdf,
     }
 
     if (out_grad) {
-        /* Analytical trilinear partial derivatives */
-        float gx = ((c100 - c000) * oy * oz + (c110 - c010) * ty * oz +
-                    (c101 - c001) * oy * tz + (c111 - c011) * ty * tz) * inv_v;
-        float gy = ((c010 - c000) * ox * oz + (c110 - c100) * tx * oz +
-                    (c011 - c001) * ox * tz + (c111 - c101) * tx * tz) * inv_v;
-        float gz = ((c001 - c000) * ox * oy + (c101 - c100) * tx * oy +
-                    (c011 - c010) * ox * ty + (c111 - c110) * tx * ty) * inv_v;
-        out_grad[0] = gx; out_grad[1] = gy; out_grad[2] = gz;
+        out_grad[0]=gradient[0]; out_grad[1]=gradient[1]; out_grad[2]=gradient[2];
         pm_norm3(out_grad);
     }
     return val;

@@ -3,6 +3,7 @@
 #define SAGE_VOLUME_H
 #include "sage_asset.h"
 #include "sage_platform.h"
+#include "sage_field.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -71,7 +72,8 @@ SageVolumePlayer *sage_volume_open_vfs(const SageVolumeConfig *, const SageVfs *
 SageVolumePlayer *sage_volume_open_asset(const SageVolumeConfig *, const SageAssetManager *,
                                          const char *path, const SageAllocator *);
 void sage_volume_close(SageVolumePlayer *);
-/* Samples are trilinear in space, linear in time. Outside the domain is vacuum.
+/* Samples default to trilinear in space, linear in time. M30 settings in
+ * sage_field.h opt the open backend into limited tricubic (2-cell sparse halo). Outside the domain is vacuum.
  * Clamp duration=(frames-1)/fps; loop period=frames/fps interpolates
  * last->first. Open reads metadata only. Seek reads at most two independently
  * compressed frames. All working storage is allocated at open, including
