@@ -1,18 +1,23 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * SAGE M20 interactive three-tier fluid & volume sandbox (sage_fluid_demo).
+ * SAGE M20/M28 interactive three-tier fluid & volume sandbox (sage_fluid_demo).
  *
  * Public APIs only (no Vulkan/SDL headers):
- *   Tier 1  Liquid   — Vulkan PBF pour over a hollow glass bowl and jade
- *                      Suzanne (M19 SDF colliders), screen-space depth /
- *                      thickness layers shaded with water BTDF + Beer-Lambert.
+ *   Tier 1  Liquid   — pour over a hollow glass bowl and jade Suzanne (M19
+ *                      SDF colliders), screen-space depth / thickness layers
+ *                      shaded with water BTDF + Beer-Lambert. L cycles the
+ *                      solver behind the same sage_fluid calls: M20 Vulkan PBF,
+ *                      M28 FLIP (blend 0.95) or M28 pure PIC (blend 0).
  *   Tier 2  Gas      — portable sparse Eulerian fire/smoke with an animated
  *                      sphere collider, thermal buoyancy and vorticity.
  *   Tier 3  Cinematic— sage_seq volume track scrubbing a streamed SAGEVDB1
  *                      explosion cache with depth-aware raymarch.
  *
  * Keys: 1/2/3 tier, R reset, Space pause, F1 HUD, WASD/arrows/drag orbit,
- *       Q/E/wheel dolly, C camera mode (shared examples/raylib/common harness rig).  `--bench [dir] [pack] [frames]` runs headless acceptance.
+ *       Q/E/wheel dolly, C camera mode, L liquid solver (shared examples/raylib/common harness
+ *       rig).  `--bench [dir] [pack] [frames]` runs headless acceptance, tier 1 once per
+ *       liquid solver; `--liquid=pbf|flip|pic` picks the starting solver and
+ *       `--shot-dir=DIR` writes each bench tier's final frame as DIR/fluid_<tier>.ppm.
  */
 #include "sage/sage_asset.h"
 #include "sage/sage_build_info.h"
@@ -88,6 +93,8 @@ struct DemoState {
     SageWeatherState weather = {};
 
     int tier = 0;
+    int liquid_solver = 0; /* LiquidSolver: 0 Vulkan PBF (M20), 1 FLIP, 2 PIC (M28) */
+    const char* shot_dir = nullptr;
     int paused = 0;
     int show_hud = 1;
     int prev_keys[8] = {};
@@ -306,6 +313,22 @@ static bool build_explosion(DemoState* st) {
     return true;
 }
 
+enum LiquidSolver { LIQUID_VK_PBF = 0, LIQUID_FLIP = 1, LIQUID_PIC = 2, LIQUID_COUNT = 3 };
+static const char* liquid_solver_name(int s) {
+    return s == LIQUID_FLIP ? "M28 FLIP 0.95" : s == LIQUID_PIC ? "M28 PIC" : "M20 VULKAN PBF";
+}
+static const char* liquid_solver_tag(int s) {
+    return s == LIQUID_FLIP ? "flip" : s == LIQUID_PIC ? "pic" : "pbf";
+}
+
+/* Same scene, emitter and colliders for every solver: only the config differs.
+ * PBF keeps its M20 settings (GPU, 4,096 particles, +/-2.2 m bounds) except the
+ * domain floor, now the drawn floor (y = -1.45) rather than 0.75 m below it,
+ * where the poured liquid used to collect out of sight. FLIP/PIC
+ * run on the CPU with sage_jobs over a box fitted to the bowl scene (floor at
+ * the grid bottom, 28x29x28 cells of 0.084 m) and hold 16,384 particles. Their
+ * pressure solve stays on the CPU (no `gpu`): the advance runs inside the
+ * demo's GPU frame, where a Vulkan pressure solve would return SAGE_ERR_BUSY. */
 static void reset_liquid(DemoState* st) {
     SageFluidConfig c = sage_fluid_config_default();
     sage_fluid_render_clear(st->fr, 1);
@@ -313,16 +336,29 @@ static void reset_liquid(DemoState* st) {
     st->liquid = nullptr;
     st->liquid_emitted = 0;
     st->emit_timer = .5f;
-    c.backend = SAGE_FLUID_VK_PBF;
-    c.gpu = st->gpu;
-    c.capacity = 4096;
     c.spacing_m = .042f;
     c.iterations = 4;
     c.max_substeps = 8;
     c.gravity[1] = -9.81f;
-    for (int k = 0; k < 3; ++k) {
-        c.bounds_min[k] = -2.2f;
-        c.bounds_max[k] = 2.2f;
+    if (st->liquid_solver == LIQUID_VK_PBF) {
+        c.backend = SAGE_FLUID_VK_PBF;
+        c.gpu = st->gpu;
+        c.capacity = 4096;
+        for (int k = 0; k < 3; ++k) {
+            c.bounds_min[k] = -2.2f;
+            c.bounds_max[k] = 2.2f;
+        }
+        c.bounds_min[1] = -1.45f; /* the floor */
+    } else {
+        c.backend = SAGE_FLUID_CPU_FLIP;
+        c.jobs = st->jobs;
+        c.capacity = 16384;
+        c.memory_budget_bytes = 32u * 1024u * 1024u;
+        c.flip_blend = st->liquid_solver == LIQUID_PIC ? 0.0f : 0.95f;
+        c.bounds_min[0] = c.bounds_min[2] = -1.2f;
+        c.bounds_max[0] = c.bounds_max[2] = 1.2f;
+        c.bounds_min[1] = -1.45f; /* the floor */
+        c.bounds_max[1] = 1.05f;
     }
     st->liquid = sage_fluid_create(&c, nullptr);
     st->bowl_col.sdf = &st->bowl_sdf;
@@ -673,22 +709,24 @@ static bool init_common(DemoState* st, SageGpuDevice* gpu, int use_swapchain) {
         const float white[4] = {.95f, .97f, 1.0f, 1.0f};
         const float cyan[4] = {.45f, .88f, 1.0f, 1.0f};
         const float gold[4] = {1.0f, .84f, .38f, 1.0f};
-        st->ui_panel = sage_ui_add_panel(st->ui, {14, 14, 560, 122}, bg, border);
+        st->ui_panel = sage_ui_add_panel(st->ui, {14, 14, 660, 122}, bg, border);
         st->ui_title = sage_ui_add_label(st->ui, 26, 24, 1.35f,
-                                         "SAGE M20 THREE-TIER FLUIDS", cyan);
+                                         "SAGE M20/M28 THREE-TIER FLUIDS", cyan);
         st->ui_tier = sage_ui_add_label(st->ui, 26, 52, 1.1f, "", gold);
         st->ui_stats = sage_ui_add_label(st->ui, 26, 76, 1.0f, "", white);
         st->ui_hint = sage_ui_add_label(
             st->ui, 26, 100, .92f,
-            "1:Liquid  2:Gas  3:Cinematic  R:Reset  Space:Pause  F1:HUD  WASDQE:Orbit", white);
+            "1:Liquid  2:Gas  3:Cinematic  L:Liquid solver  R:Reset  Space:Pause  F1:HUD", white);
     }
     return true;
 }
 
 static void update_hud(DemoState* st) {
     if (!st->ui) return;
-    char buf[192];
-    const char* names[3] = {"TIER 1 · PBF LIQUID + BTDF WATER",
+    char buf[192], liquid_name[96];
+    std::snprintf(liquid_name, sizeof(liquid_name), "TIER 1 · %s LIQUID + BTDF WATER",
+                  liquid_solver_name(st->liquid_solver));
+    const char* names[3] = {liquid_name,
                             "TIER 2 · SPARSE GAS FIRE/SMOKE",
                             st->volume_backend == SAGE_VOLUME_VIBRANT
                                 ? "TIER 3 · VIBRANT .VBR HDDA CINEMATIC VOLUME"
@@ -699,8 +737,17 @@ static void update_hud(DemoState* st) {
     if (st->tier == 0 && st->liquid) {
         SageFluidStats fs;
         sage_fluid_stats(st->liquid, &fs);
-        std::snprintf(buf, sizeof(buf), "particles %u | step %.2f ms | frame %.2f ms | %.1f fps",
-                      fs.particle_count, st->last_step_ms, st->last_frame_ms, st->fps);
+        if (fs.backend == SAGE_FLUID_CPU_FLIP)
+            std::snprintf(buf, sizeof(buf),
+                          "particles %u | grid %ux%ux%u, %u wet | pressure %u it %.0e | step "
+                          "%.2f ms | %.1f fps",
+                          fs.particle_count, fs.grid_dims[0], fs.grid_dims[1], fs.grid_dims[2],
+                          fs.fluid_cells, fs.pressure_iterations, (double)fs.pressure_residual,
+                          st->last_step_ms, st->fps);
+        else
+            std::snprintf(buf, sizeof(buf),
+                          "particles %u | step %.2f ms | frame %.2f ms | %.1f fps",
+                          fs.particle_count, st->last_step_ms, st->last_frame_ms, st->fps);
     } else if (st->tier == 1 && st->gas) {
         SageFluidStats fs;
         sage_fluid_stats(st->gas, &fs);
@@ -729,7 +776,8 @@ extern "C" SageResult demo_init(SageApp* app, void* ud) {
     if (!init_common(st, gpu, 1)) return SAGE_ERR_NOT_FOUND;
     sage_r3d_set_overlay_callback(st->r3d, demo_overlay, st);
     sage_app_set_gpu_render(app, demo_gpu_render, st);
-    std::printf("SAGE M20 fluid demo ready (%s)\n", sage_build_id_string());
+    std::printf("SAGE M20/M28 fluid demo ready (%s), liquid solver %s\n",
+                sage_build_id_string(), liquid_solver_name(st->liquid_solver));
     return SAGE_OK;
 }
 
@@ -756,8 +804,14 @@ extern "C" void demo_frame(SageApp* app, float dt, void* ud) {
         }
         if (key_pressed(st, 4, sage_input_key_down(in, SAGE_KEY_SPACE))) st->paused = !st->paused;
         if (key_pressed(st, 5, sage_input_key_down(in, SAGE_KEY_F1))) st->show_hud = !st->show_hud;
+        if (key_pressed(st, 6, sage_input_key_down(in, SAGE_KEY_L))) {
+            st->liquid_solver = (st->liquid_solver + 1) % LIQUID_COUNT;
+            reset_liquid(st);
+            apply_tier(st, st->tier);
+            update_hud(st);
+        }
     }
-    const int on_panel = st->show_hud && in && in->mouse_x < 574.0f && in->mouse_y < 136.0f;
+    const int on_panel = st->show_hud && in && in->mouse_x < 674.0f && in->mouse_y < 136.0f;
     sage_demo_camera_update(&st->camera, in, fdt, on_panel);
     if (st->fps_accum >= .5f) {
         update_hud(st);
@@ -798,7 +852,56 @@ extern "C" void demo_shutdown(SageApp*, void* ud) {
     if (st->fixture.bytes) sage_free(nullptr, st->fixture.bytes);
 }
 
-static int run_bench(const char* pack_dir, const char* pack_name, int frames, int volume_mode) {
+/* Where the poured liquid is: [0] on the floor, [1] on the bowl or Suzanne
+ * (within 6 cm of either surface), [2] in flight, [3] inside a collider deeper
+ * than a quarter particle spacing (penetration). Suzanne's ears overhang the
+ * bowl rim, so the stream runs off her into the bowl's shadow, not into it.
+ * Call after frame_end (PBF reads back from the GPU). */
+static void liquid_census(DemoState* st, uint32_t out[4]) {
+    std::vector<SageFluidParticle> buf;
+    const SageFluidParticle* p = nullptr;
+    SageFluidConfig c;
+    uint32_t n = 0;
+    out[0] = out[1] = out[2] = out[3] = 0;
+    if (sage_fluid_world_config(st->liquid, &c) != SAGE_OK) return;
+    p = sage_fluid_particles(st->liquid, &n);
+    if (!p && n) {
+        buf.resize(n);
+        if (sage_fluid_readback(st->liquid, buf.data(), n) != SAGE_OK) return;
+        p = buf.data();
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        float nrm[3], vel[3];
+        float d = std::min(sage_fluid_mesh_distance(&st->bowl_col, p[i].position, nrm, vel),
+                           sage_fluid_mesh_distance(&st->suzanne_col, p[i].position, nrm, vel));
+        if (d < -.25f * c.spacing_m)
+            ++out[3];
+        else if (p[i].position[1] < -1.45f + 2.0f * c.spacing_m)
+            ++out[0];
+        else if (d < .06f)
+            ++out[1];
+        else
+            ++out[2];
+    }
+}
+
+/* Writes the current frame as binary PPM (RGB) when a shot directory is set. */
+static void write_shot(DemoState* st, const char* tag) {
+    if (!st->shot_dir) return;
+    std::vector<uint8_t> px((size_t)st->width * st->height * 4u);
+    if (sage_r3d_readback_rgba8(st->r3d, px.data(), st->width * 4) != SAGE_OK) return;
+    char path[1024];
+    std::snprintf(path, sizeof(path), "%s/fluid_%s.ppm", st->shot_dir, tag);
+    std::FILE* f = std::fopen(path, "wb");
+    if (!f) return;
+    std::fprintf(f, "P6\n%d %d\n255\n", st->width, st->height);
+    for (size_t i = 0; i < px.size(); i += 4) std::fwrite(&px[i], 1, 3, f);
+    std::fclose(f);
+    std::printf("  wrote %s\n", path);
+}
+
+static int run_bench(const char* pack_dir, const char* pack_name, int frames, int volume_mode,
+                     const char* shot_dir) {
     DemoState st;
     SageGpuDeviceConfig gc = sage_gpu_device_config_default();
     SageGpuDevice* gpu;
@@ -807,6 +910,7 @@ static int run_bench(const char* pack_dir, const char* pack_name, int frames, in
     st.width = 960;
     st.height = 540;
     st.volume_backend_mode = volume_mode;
+    st.shot_dir = shot_dir;
     (void)pack_name;
     gc.preferred_backend = SAGE_GPU_BACKEND_VULKAN;
     gc.present_mode = SAGE_GPU_PRESENT_OFFSCREEN;
@@ -823,11 +927,23 @@ static int run_bench(const char* pack_dir, const char* pack_name, int frames, in
         rc = 1;
         goto done;
     }
-    std::printf("M20 three-tier bench @ %dx%d, %d frames/tier | tier 3 volume: %s\n", st.width,
-                st.height, frames,
+    std::printf("M20/M28 three-tier bench @ %dx%d, %d frames/tier | tier 1 liquid: PBF, FLIP, PIC "
+                "| tier 3 volume: %s\n",
+                st.width, st.height, frames,
                 st.volume_backend == SAGE_VOLUME_VIBRANT ? "vibrant .vbr (HDDA)"
                                                          : "SAGEVDB1 (dense)");
-    for (int tier = 0; tier < 3 && rc == 0; ++tier) {
+    /* Tier 1 runs once per liquid solver from a fresh pour, then tiers 2 and 3. */
+    for (int run = 0; run < LIQUID_COUNT + 2 && rc == 0; ++run) {
+        int tier = run < LIQUID_COUNT ? 0 : run - LIQUID_COUNT + 1;
+        if (tier == 0) {
+            st.liquid_solver = run;
+            reset_liquid(&st);
+            if (!st.liquid) {
+                std::fprintf(stderr, "liquid solver %s unavailable\n", liquid_solver_name(run));
+                rc = 1;
+                break;
+            }
+        }
         apply_tier(&st, tier);
         for (int i = 0; i < 10; ++i) {
             if (render_frame(&st, 1.0f / 60.0f) != SAGE_OK) {
@@ -850,12 +966,45 @@ static int run_bench(const char* pack_dir, const char* pack_name, int frames, in
                               .count();
         SageFluidRenderStats rs;
         sage_fluid_render_get_stats(st.fr, &rs);
+        char label[48];
+        if (tier == 0)
+            std::snprintf(label, sizeof(label), "tier 1 (%s)", liquid_solver_name(st.liquid_solver));
+        else
+            std::snprintf(label, sizeof(label), "tier %d", tier + 1);
         std::printf(
-            "tier %d: %.2f ms/frame (%.1f fps) | sim %.2f ms/frame | draw %u | liquid %u "
+            "%s: %.2f ms/frame (%.1f fps) | sim %.2f ms/frame | draw %u | liquid %u "
             "(gpu %d) | gas %u | volume %u | gpu %.2f MiB\n",
-            tier + 1, total_ms / (double)frames, 1000.0 * (double)frames / total_ms,
+            label, total_ms / (double)frames, 1000.0 * (double)frames / total_ms,
             step_sum / (double)frames, rs.draw_calls, rs.liquid_particles, rs.liquid_gpu,
             rs.gas_cells, rs.volume_cells, (double)rs.gpu_bytes / (1024.0 * 1024.0));
+        if (tier == 0) {
+            SageFluidStats fs;
+            uint32_t census[4];
+            sage_fluid_stats(st.liquid, &fs);
+            liquid_census(&st, census);
+            std::printf("  liquid: %u on the floor, %u on bowl/Suzanne, %u in flight, %u inside "
+                        "a collider\n",
+                        census[0], census[1], census[2], census[3]);
+            if (fs.backend == SAGE_FLUID_CPU_FLIP) {
+                /* Surface volume is the iso-0.5 reconstruction: low for spray and
+                 * one-cell films, so it is reported here rather than on the HUD. */
+                std::printf("  %s: %u particles, grid %ux%ux%u, surface volume %.1f%% of "
+                            "particle volume, pressure %u it / residual %.1e, %llu failed "
+                            "solves, %.2f MiB\n",
+                            liquid_solver_tag(st.liquid_solver), fs.particle_count,
+                            fs.grid_dims[0], fs.grid_dims[1], fs.grid_dims[2],
+                            fs.displaced_volume_m3 > 0
+                                ? 100.0 * fs.reconstructed_volume_m3 / fs.displaced_volume_m3
+                                : 0.0,
+                            fs.pressure_iterations, (double)fs.pressure_residual,
+                            (unsigned long long)fs.pressure_failed_solves,
+                            (double)fs.allocated_bytes / 1048576.0);
+                if (fs.pressure_failed_solves) rc = 1;
+            }
+            write_shot(&st, liquid_solver_tag(st.liquid_solver));
+        } else {
+            write_shot(&st, tier == 1 ? "gas" : "volume");
+        }
         if (tier == 2) {
             SageFluidRenderVolumeStats vs;
             sage_fluid_render_get_volume_stats(st.fr, &vs);
@@ -894,7 +1043,23 @@ int main(int argc, char** argv) {
     const char* pack_dir = SAGE_DEFAULT_PACK_DIR;
     const char* pack_name = "demo.sagepack";
     int volume_mode = 0; /* 0 auto, 1 vdb1, 2 vibrant */
+    int liquid_solver = LIQUID_VK_PBF;
+    const char* shot_dir = nullptr;
     for (int i = 1; i < argc; ++i) {
+        if (std::strncmp(argv[i], "--shot-dir=", 11) == 0) shot_dir = argv[i] + 11;
+        if (std::strncmp(argv[i], "--liquid=", 9) == 0) {
+            const char* v = argv[i] + 9;
+            if (std::strcmp(v, "pbf") == 0)
+                liquid_solver = LIQUID_VK_PBF;
+            else if (std::strcmp(v, "flip") == 0)
+                liquid_solver = LIQUID_FLIP;
+            else if (std::strcmp(v, "pic") == 0)
+                liquid_solver = LIQUID_PIC;
+            else {
+                std::fprintf(stderr, "unknown --liquid=%s (pbf|flip|pic)\n", v);
+                return 2;
+            }
+        }
         if (std::strncmp(argv[i], "--volume-backend=", 17) == 0) {
             const char* v = argv[i] + 17;
             if (std::strcmp(v, "auto") == 0)
@@ -915,7 +1080,7 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != '-') pack_dir = argv[++i];
             if (i + 1 < argc && argv[i + 1][0] != '-') pack_name = argv[++i];
             if (i + 1 < argc && argv[i + 1][0] != '-') frames = std::atoi(argv[++i]);
-            return run_bench(pack_dir, pack_name, frames, volume_mode);
+            return run_bench(pack_dir, pack_name, frames, volume_mode, shot_dir);
         }
         if (std::strncmp(argv[i], "--pack-dir=", 11) == 0) pack_dir = argv[i] + 11;
     }
@@ -928,7 +1093,7 @@ int main(int argc, char** argv) {
     app_cfg.enable_gpu = 1;
     app_cfg.gpu_backend = SAGE_GPU_BACKEND_VULKAN;
     app_cfg.gpu_present_mode = SAGE_GPU_PRESENT_SWAPCHAIN;
-    app_cfg.title = "SAGE · M20 Three-Tier Fluids";
+    app_cfg.title = "SAGE · M20/M28 Three-Tier Fluids";
     SageSdl3Config sdl_cfg = sage_platform_sdl3_config_default();
     sdl_cfg.title = app_cfg.title;
     sdl_cfg.width = app_cfg.width;
@@ -948,6 +1113,7 @@ int main(int argc, char** argv) {
     DemoState st;
     st.pack_dir = pack_dir;
     st.volume_backend_mode = volume_mode;
+    st.liquid_solver = liquid_solver;
     SageResult r = sage_app_run(app, demo_init, demo_frame, demo_shutdown, &st);
     sage_app_destroy(app);
     return r == SAGE_OK ? 0 : 1;

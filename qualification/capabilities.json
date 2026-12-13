@@ -1071,7 +1071,7 @@
     {
       "id": "fluid.pic_flip.cpu",
       "owner": "M28",
-      "implementation_state": "planned",
+      "implementation_state": "integrated",
       "backend": "cpu",
       "platforms": [
         "macos",
@@ -1083,12 +1083,18 @@
         "src/sage_fluid_flip.c"
       ],
       "tests": [
-        "sage_m28_test"
+        "sage_m28_test",
+        "sage_m28_bench_smoke"
       ],
-      "native_case": null,
-      "limits": {},
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
       "gaps": [
-        "M28 exists as pre-existing uncommitted work in the development checkout; excluded from this committed qualification baseline."
+        "Only grid-to-particle transfer and advection run on sage_jobs; classification, particle-to-grid, projection, push-out and reseeding are single-threaded; no GPU FLIP backend.",
+        "First-order free surface and cut-cell boundary: a one-cell film slides at 28% of frictionless speed on a 30-degree incline; buoyancy reads 5-12% high.",
+        "Optional desktop reference solver comparison not run (no plugin registered)."
       ]
     },
     {
@@ -1851,7 +1857,7 @@
     },
     {
       "milestone": "M28",
-      "claim": "uncommitted development implementation",
+      "claim": "scoped implementation complete",
       "evidence": "docs/ROADMAP.md",
       "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
     },
@@ -2059,7 +2065,7 @@
     "GPU clock calibration (durations have CPU anchors and uncertainty)"
   ],
   "audit_notes": [
-    "M28 code is deliberately excluded until committed by its owner.",
+    "M28 was committed after the M31 clean-checkout run; it is registered as integrated, and its revision qualification awaits the next clean-checkout capture.",
     "M30 historical MoltenVK driver label was inferred, not measured. M31 records raw properties from the actual Vulkan device; historical performance evidence is retained without retroactively assigning a driver."
   ]
 }

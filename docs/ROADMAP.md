@@ -144,7 +144,7 @@ pins down concrete requirements that shape M1–M4:
 | AI, Navigation & Population (`sage_ai`) | **M10 scoped implementation complete** — navigation, utility behavior and ambient population; production-scale upgrades in M49 |
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path + M20.5 Vibrant `.vbr` complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` and Vibrant HDDA cinematic rendering with the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
-| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done** — `sage_flow` staggered-MAC incompressible reference with Chorin splitting, limited RK2/MacCormack transport, a damped-Jacobi pressure reference and PBF diagnostics. **M27 Done** (KUMO device timing open) — versioned `sage_pressure` interface shared with M26: Jacobi, red–black Gauss–Seidel, SOR with an operator-derived ω, an in-house periodic FFT solver, CG with diagonal, MIC(0) or multigrid preconditioning, and a Vulkan-compute multigrid CG (fp32 on the GPU inside double-precision refinement, 7× faster than the CPU at 128³–256³); per-island gauges, monitored budgets and explicit failure policies. AUTO uses FFT where eligible, else the GPU path for large grids when given a device, else CPU multigrid CG, by measured time to tolerance. **M28 planned; M29 Done** — conservative tiled shallow water, M9/M12 integration and SAGESWE1 checkpoints. **M30 Done** — shared limited field sampling, versioned Perlin/curl noise and bounded Vulkan distance updates. |
+| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done** — `sage_flow` staggered-MAC incompressible reference with Chorin splitting, limited RK2/MacCormack transport, a damped-Jacobi pressure reference and PBF diagnostics. **M27 Done** (KUMO device timing open) — versioned `sage_pressure` interface shared with M26: Jacobi, red–black Gauss–Seidel, SOR with an operator-derived ω, an in-house periodic FFT solver, CG with diagonal, MIC(0) or multigrid preconditioning, and a Vulkan-compute multigrid CG (fp32 on the GPU inside double-precision refinement, 7× faster than the CPU at 128³–256³); per-island gauges, monitored budgets and explicit failure policies. AUTO uses FFT where eligible, else the GPU path for large grids when given a device, else CPU multigrid CG, by measured time to tolerance. **M28 Done** — `SAGE_FLUID_CPU_FLIP` hybrid PIC/FLIP liquid behind the existing `sage_fluid` API: tent-weight transfers on a staggered grid, `sage_pressure` projection with a free surface, documented blend (pure PIC as baseline), gravity and collision impulses applied once on the grid, RK2 advection, extrapolation, a volume-drift divergence target, mass-neutral reseeding, moving M19 SDF colliders as a cut-cell boundary with reaction impulses, shown in the M20 demo (L switches PBF/FLIP/PIC); exact mass, ≤ 0.4% volume drift over 10 s, 54% vs 0.9% vortex energy kept against PIC, 0.9 to 209 ms per frame from 4k to 262k particles. **M29 Done** — conservative tiled shallow water, M9/M12 integration and SAGESWE1 checkpoints. **M30 Done** — shared limited field sampling, versioned Perlin/curl noise and bounded Vulkan distance updates. |
 | Production capability & shipping qualification | **M31 diagnostic foundation implemented; qualification gaps open. M32–M60 planned** — no engine-wide parity claim |
 
 ## RAGE feature map
@@ -1381,7 +1381,7 @@ synthetic per-profile cost table.
 
 ### M26–M30 — Fluid Numerics, Hybrid Liquids & Surface-Water Upgrades
 
-**Status: M26 done (2026-12-10); M27 done (2026-12-12; KUMO device run open); M28 planned; M29 done (2026-12-12); M30 done (2026-12-12).** These milestones upgrade M20's fluid systems and
+**Status: M26 done (2026-12-10); M27 done (2026-12-12; KUMO device run open); M28 done (2026-12-12); M29 done (2026-12-12); M30 done (2026-12-12).** These milestones upgrade M20's fluid systems and
 cover the numerical methods that its original scope did not specify. They do
 **not** defer M20's existing exits: the portable CPU/Vulkan liquid solver,
 material-aware liquid rendering, sparse Eulerian fire/smoke with thermal
@@ -1769,22 +1769,83 @@ diagnostics (all on the CPU except the vk-pcg-mg pressure solve).
      operators, so its "solid block" was never actually exercised. The fixture now closes the solid faces,
      and the identity holds at 3.8e-6 with the block in place.
 
-#### M28 — Hybrid PIC/FLIP Liquids
+#### M28 — Hybrid PIC/FLIP Liquids ✅ (2026-12-12)
 
-- [ ] Add a **hybrid particle-in-cell (PIC)** backend with weighted particle-to-grid
+- [x] Add a **hybrid particle-in-cell (PIC)** backend with weighted particle-to-grid
       velocity/mass transfer, staggered-grid pressure projection and grid-to-particle
       sampling. Retain a pure PIC mode as the dissipative comparison baseline.
-- [ ] Implement **FLIP** using the change in projected grid velocity, with a
+      `SAGE_FLUID_CPU_FLIP` (`src/sage_fluid_flip.c`, C99) is a built-in
+      `SageFluidOps` backend. Particles carry the liquid. A staggered MAC grid
+      with cell size 2 × `spacing_m` (2 particles per axis per cell) projects it
+      each substep. One clamped tent stencil (weights always sum to one) serves
+      particle-to-grid, grid-to-particle, advection and the volume estimate.
+      Projection goes through `sage_pressure` with FLUID unknowns, a cut-cell
+      collider boundary (open face fractions as face coefficients, closed
+      faces and fully covered cells Neumann) and AIR (Dirichlet p = 0 at the
+      cell center, a first-order free surface). `flip_blend = 0` is pure PIC.
+- [x] Implement **FLIP** using the change in projected grid velocity, with a
       documented PIC/FLIP blend. Apply gravity and collision impulses exactly once
       across transfer stages. Add RK2 particle advection and velocity extrapolation
       near free surfaces and solids.
-- [ ] Handle particle reseeding, empty cells, moving M19 SDFs, free surfaces,
+      The grid-to-particle update is v = blend · (v_p + u_new − u_saved) +
+      (1 − blend) · u_new, with a default blend of 0.95. Gravity is added only to
+      grid faces, and collider and wall velocities are set only on grid faces;
+      both reach particles once, through the transfer. Particles advect by RK2
+      midpoint through the projected field. Velocity is extrapolated in layers
+      (4) into faces without weight, both before projection and after it.
+- [x] Handle particle reseeding, empty cells, moving M19 SDFs, free surfaces,
       fluid/solid momentum exchange and mass accounting. Keep material units,
       emitters, render interfaces, sequencer state and diagnostics compatible with
       M20; solver choice must not require a separate gameplay API.
-- [ ] Compare against M20 PBF and the optional desktop reference solver using
+      - **Reseeding** relocates particles from cells holding more than twice the
+        nominal count into interior cells holding less than a quarter of it.
+        Relocated particles take the projected grid velocity. It never creates or
+        deletes particles, so mass changes only through `sage_fluid_emit`.
+      - **Volume-drift correction** (`flip_volume_correction`, default 0.5) adds
+        a divergence target of β · (fill − 1) / dt. It expands over-full cells
+        and contracts under-full interior cells, but leaves free-surface cells
+        alone.
+      - **Colliders** use the existing `SageFluidCollider` callbacks, including
+        `sage_fluid_mesh_distance` for posed, moving and spinning M19 SDFs.
+        They form a **cut-cell boundary**:
+        - Colliders are sampled at cell corners. Each face's open area fraction
+          is integrated analytically from those distances (Batty, Bertails &
+          Bridson 2007; four triangles per face, continuous as a collider
+          moves). Faces under 1% open close.
+        - A cell is SOLID when every corner is inside a collider, or when it is
+          cut, holds no particle and its center is inside. Liquid in the open
+          part of any other cut cell is solved through partial faces.
+        - The pressure solve takes the open fractions as face coefficients.
+          The divergence counts the open part's liquid flux plus the closed
+          part's collider flux, and closed faces carry the collider velocity
+          (from the corners).
+        - Particles are pushed out along the distance gradient, by position
+          only, repeated up to 4 times for sampled fields.
+        - Once per substep, each collider's `reaction` receives the pressure
+          impulse on the closed part of its faces, exactly the opposite of what
+          the projection applied to the liquid there.
+        - The corner and face arrays are allocated, within the budget, by the
+          first advance that passes colliders.
+      - **Diagnostics:** SageFluidStats ABI 4 adds grid dimensions, particle
+        mass, reconstructed and compressed volume, kinetic energy, transfer
+        momentum error, post-projection divergence, pressure residual,
+        iterations, status and failures, reseeding counts and pressure-workspace
+        bytes.
+      - **Budget and capacity:** `memory_budget_bytes` covers particles, grid
+        and the pressure workspace (allocated through an enforcing wrapper). An
+        over-budget solve fails the advance with `SAGE_ERR_NOMEM` before any
+        particle moves. FLIP accepts capacity up to 2²¹.
+      - **Compatibility:** the material, emitter, particle, readback and render
+        interfaces are unchanged, so `sage_fluid_render` draws FLIP liquid as it
+        draws PBF liquid. `sage_seq` holds no fluid state. Choosing FLIP is one
+        `backend` value in the same config.
+- [x] Compare against M20 PBF and the optional desktop reference solver using
       identical tank, dam-break, pouring and rotating-fluid scenes. Quantify
       dissipation, particle noise, volume drift, thin-sheet loss and total cost.
+      `sage_m28_bench` runs all three solvers on the same scenes with one
+      external estimator for every metric (below). The optional reference
+      plugin slot (`SAGE_FLUID_SPLISHSPLASH`) is not registered in this build;
+      the bench reports it as not run.
 
 **Exit:** source-free tank tests retain particle mass within 1e-5 relative error
 and reconstructed liquid volume within 1% over 10 simulated seconds. Transfer
@@ -1793,6 +1854,165 @@ tolerances. The selected PIC/FLIP blend must improve vortex retention over pure
 PIC without uncontrolled kinetic-energy growth. Publish errors and resource
 budgets at 4k/16k/32k particles and at a larger desktop tier. PBF remains available
 for low-memory gameplay; this milestone adds a distinct, verified solver family.
+
+**How volume is measured.** The *reconstructed* liquid is the region where the
+trilinear interpolation of the cell fill is ≥ ½. The fill is each particle's
+volume scattered to cell centers with the transfer weights. A seeded lattice
+block reconstructs to exactly its geometric volume. Volume *drift* is the end of
+the 10 s run against its start, which is how the 1% exit is read here. The
+*largest dip* during a run is reported next to it as the thin-sheet and impact
+loss: splash sheets and spray thinner than half a cell, plus transient clumping
+(`compressed_volume_m3` isolates the clumping part). Without the correction the
+3D dam break expands by 27%: sparse particles still mark whole cells as liquid.
+The correction is what holds the volume.
+
+**M28 evidence (`sage_m28_test`, Apple M4 Pro; 2026-12-12):** all checks pass in ~10 s;
+the full suite (60 tests) passes and PBF tests are unchanged.
+
+| Check | Result |
+| --- | --- |
+| Configuration | backend registered and reports no gas interface; 12 invalid configurations are refused (blend outside [0, 1] or NaN, CFL 0, FFT, VK without a device, out-of-range solver, tolerance 0, iterations 0, correction > 1, capacity above 2²¹, budget below storage); 262k capacity accepted for FLIP and refused for PBF |
+| Constant velocity through the transfers | max &#124;Δv&#124; **1.2e-7 m/s** on 0.4 m/s (float rounding) for blend 0, 0.95 and 1; drift equals v·dt to 1e-5 m; divergence 1.6e-7 1/s |
+| Momentum through particle-to-grid | relative error **2.9e-8** (constant field), **6.3e-10** (3,000 particles, random velocities) |
+| Gravity applied once | free-falling blob, PIC and FLIP: mean vy −4.90500 m/s after 0.5 s = g·t |
+| Resting tank, 3D, 10 s | mass error **0**; volume drift **0.00%**, largest dip 0.00%; KE 4e-11 J; divergence RMS ≤ 8e-6 1/s; 0 failed solves |
+| Dam break, 3D (15,360 particles, 20³), 10 s | mass error **0**; volume drift **0.37%**; largest dip 5.48% (impact and splash); 0 failed solves |
+| Dam break, 2D (6,144 particles, 80²), 10 s | mass error **0**; volume drift **0.04%**; largest dip 2.61% |
+| Dam break with correction off | volume drift **27.4%** (measured, not hidden) |
+| Vortex retention (closed box in solid-body rotation, no gravity, 3 s) | KE kept: PIC **0.9%**, FLIP 0.95 **53.8%**, FLIP 1.0 67.0%; angular momentum kept 7.8% / 71.3% / 78.4%; **maximum KE 100.00% of the start for every blend** (no growth) |
+| Floor collider | liquid resting on a collider plane: reaction impulse over 1 s **−2943.00 N s against −2943.00 N s weight** (0.00%); matches the stats sum; no particle below the floor |
+| Buoyancy (sphere r = 0.12 m held in a resting tank, 1 s) | upward impulse **+5.3%** of ρ·g·V·t with the sphere grid-aligned and **+11.8%** off-grid (whole-cell solids: +24.3% / +34.7%); sideways impulse 0 |
+| Film on a 30° incline off grid lines (~1 cell thick, 0.4 s) | mean down-slope velocity **28%** of frictionless sliding (whole-cell solids: 15%, resting on voxel steps); nothing below the surface |
+| Moving sphere (0.5 m/s) | collider receives −8.9 N s, liquid gains +0.55 N s of x momentum by 0.25 s; **0** penetration against the solved pose; mass error 0 |
+| Moving, spinning M19 mesh SDF (cube, 0.5 m/s, 2 rad/s) via `sage_fluid_mesh_distance` | collider impulse −12.2 N s; **0** penetration after iterated push-out (2.3 cm with a single push); mass error 0; 0 failed solves |
+| Reseeding | emptied interior cell refilled with 4 particles from an overfull cell; particle count unchanged |
+| Pouring (1.5 s pour, 4 s) | mass equals the emitted count × particle mass to 1e-6; reconstructed volume 0.1794 vs particle volume 0.1800 m³ after settling |
+| Budget | storage fits but the pressure workspace does not: advance returns `SAGE_ERR_NOMEM`, particles bit-identical, failure counted |
+| Determinism | two runs bit-identical; 4-worker `sage_jobs` bit-identical to serial |
+
+**Benchmark (`sage_m28_bench`, Apple M4 Pro, RelWithDebInfo; 2026-12-12).** Every
+metric comes from the particles each backend returns, measured by the bench's own
+estimators (volume as above; noise = RMS of velocity minus the same field smoothed
+through a 2h grid, relative to RMS velocity). Both CPU solvers are single-threaded.
+PBF runs 4 constraint iterations with adaptive substeps (≤ 8 per frame). The
+times are wall time per 1/60 s frame.
+
+| Scene | Solver | Particles | Mass err | Volume drift | Largest volume dip | Noise | KE kept | L kept | Frame p50 / p95 ms | Peak MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| resting tank (10.0 s) | PBF (M20) | 16000 | 0e+00 | -13.75% | 14.47% | - | - | - | 112.29 / 116.41 | 3.0 |
+| resting tank (10.0 s) | PIC (blend 0) | 16000 | 0e+00 | +0.00% | 0.00% | - | - | - | 2.36 / 2.45 | 2.2 |
+| resting tank (10.0 s) | FLIP (blend 0.95) | 16000 | 0e+00 | +0.00% | 0.00% | - | - | - | 2.35 / 2.46 | 2.2 |
+| dam break (10.0 s) | PBF (M20) | 15360 | 0e+00 | -8.36% | 11.06% | 0.543 | - | - | 231.91 / 329.57 | 3.0 |
+| dam break (10.0 s) | PIC (blend 0) | 15360 | 0e+00 | -0.72% | 2.15% | 0.041 | - | - | 2.76 / 3.11 | 2.2 |
+| dam break (10.0 s) | FLIP (blend 0.95) | 15360 | 0e+00 | +0.37% | 5.48% | 0.165 | - | - | 3.07 / 5.55 | 2.2 |
+| pouring (4.0 s) | PBF (M20) | 11520 | 0e+00 | +37.98% | 0.00% | 0.787 | - | - | 236.52 / 364.98 | 3.0 |
+| pouring (4.0 s) | PIC (blend 0) | 11520 | 0e+00 | +2.12% | 0.63% | 0.382 | - | - | 2.57 / 4.91 | 2.2 |
+| pouring (4.0 s) | FLIP (blend 0.95) | 11520 | 0e+00 | +1.21% | 0.00% | 0.369 | - | - | 2.71 / 5.28 | 2.2 |
+| rotating box (3.0 s) | PBF (M20) | 9600 | 0e+00 | -12.86% | 14.21% | 0.284 | 26.8% | 43.0% | 63.29 / 116.05 | 3.0 |
+| rotating box (3.0 s) | PIC (blend 0) | 9600 | 0e+00 | +0.00% | 0.00% | 0.130 | 0.9% | 8.0% | 1.29 / 1.36 | 1.2 |
+| rotating box (3.0 s) | FLIP (blend 0.95) | 9600 | 0e+00 | +0.00% | 0.00% | 0.077 | 54.0% | 71.5% | 1.32 / 1.37 | 1.2 |
+
+Pouring drift is measured from the end of the pour, so it includes the falling
+jet settling. Noise is sampled on the dam break at 1 s and at the end of the
+pouring and rotating runs.
+
+| Tier (dam break, 2 s) | Solver | Particles | Grid | Frame p50 / p95 ms | Peak MiB | Volume drift | Largest dip |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| 4096 | PBF (M20) | 3900 | - | 44.82 / 46.85 | 0.4 | -11.05% | 18.46% |
+| 4096 | FLIP (blend 0.95) | 3900 | 12x12x12 | 0.88 / 0.93 | 0.4 | +7.80% | 0.00% |
+| 16384 | PBF (M20) | 16400 | - | 350.85 / 452.53 | 1.6 | -6.62% | 14.16% |
+| 16384 | FLIP (blend 0.95) | 16400 | 20x20x20 | 5.98 / 6.58 | 1.7 | +2.74% | 1.17% |
+| 32768 | PBF (M20) | 31620 | - | 1028.17 / 1330.66 | 2.9 | -6.53% | 14.99% |
+| 32768 | FLIP (blend 0.95) | 33201 | 25x25x25 | 12.81 / 17.23 | 3.3 | +1.63% | 2.17% |
+| 131072 (desktop) | FLIP (blend 0.95) | 132594 | 40x40x40 | 76.97 / 115.71 | 13.4 | +2.17% | 1.43% |
+| 262144 (desktop) | FLIP (blend 0.95) | 261826 | 51x51x51 | 209.30 / 264.02 | 27.4 | +0.88% | 2.75% |
+
+The tier runs stop at 2 s while the liquid is still sloshing, so their drift is
+mid-motion, not settled. The 4k tier's 12³ grid is coarse enough for the
+sloshing column to read +7.8%. PBF cannot run past its 32,768 capacity.
+
+**What the comparison shows.**
+- **Cost:** FLIP is 48–87× cheaper per frame than PBF at the same particle
+  count. PBF pays for 4 neighbor-search iterations per substep; FLIP pays for
+  one transfer and one multigrid pressure solve.
+- **Volume:** under the shared estimator PBF settles 7–14% denser than its seeded
+  lattice. Its constraint iterations do not reach rest density under gravity, so
+  PBF's volume deficit is compression, not drift.
+- **Rotation:** FLIP 0.95 keeps 54% of the rotating box's energy against 0.9% for
+  PIC and 27% for PBF.
+- **Noise:** FLIP is noisier than PIC (0.17 vs 0.04 on the dam break) but well
+  below PBF (0.54).
+- **Correction trade-off:** the volume correction costs rotation retention.
+  β = 0.1 keeps 62% of the vortex energy and β = 1 keeps 34%, against 3D
+  dam-break drift of 0.68% and 0.19%. 0.5 was chosen to keep the 10 s drift
+  well inside 1%.
+
+**Demo (`sage_fluid_demo`, M20 tier 1).** M28 is added to the existing M20
+sandbox rather than a new demo: the solver is one config value, so tier 1's
+pour over the glass bowl and jade Suzanne (M19 mesh-SDF colliders), its
+emitter, collider callbacks and liquid renderer stay the same. **L** cycles
+M20 Vulkan PBF → M28 FLIP 0.95 → M28 PIC, `--liquid=pbf|flip|pic` picks the
+starting solver, and the HUD shows grid size, wet cells and the pressure solve
+for FLIP/PIC. FLIP/PIC run on the CPU with `sage_jobs` in a box fitted to the
+scene (28×29×28 cells of 0.084 m, 16,384-particle capacity). Their pressure
+solve stays on the CPU: the advance runs inside the demo's GPU frame, where the
+Vulkan pressure path would return `SAGE_ERR_BUSY`. `--bench` now runs tier 1
+once per solver from a fresh pour, prints where the liquid ended up and fails
+on any failed pressure solve. `--shot-dir=DIR` writes each tier's last frame as
+a PPM.
+
+| Tier 1 after 8 s (3,968 particles) | Sim per frame | Floor | On bowl/Suzanne | In flight | Inside a collider |
+|---|---:|---:|---:|---:|---:|
+| M20 Vulkan PBF | 0.03 ms (GPU, recorded) | 3,313 | 356 | 299 | 0 |
+| M28 FLIP 0.95 | 9.0 ms | 2,812 | 785 | 371 | 0 |
+| M28 PIC | 8.9 ms | 2,436 | 1,126 | 406 | 0 |
+
+Two fixes came out of this. First, the M20 PBF box reached 0.75 m below the
+drawn floor, so the poured liquid collected out of sight at y = −2.2; its
+floor is now the drawn floor. Second, Suzanne's ears overhang the bowl rim, so
+under every solver the stream runs off her rather than into the bowl. The
+census measures that instead of a bowl fill.
+
+The demo also exposed whole-cell solids. On a 0.084 m grid, a film under one
+cell thick on Suzanne rested on voxel steps, leaving 1,879 FLIP and 2,370 PIC
+particles on her after 8 s. The cut-cell boundary above replaced them, cutting
+that to 785 and 1,126 (PBF, which collides with the smooth SDF, leaves 356).
+What remains is mostly liquid held in her concave hollows at grid scale, plus
+gap 6.
+
+**Remaining gaps (recorded, not hidden):**
+1. **Threading.** Classification, particle-to-grid, projection, collider
+   push-out and reseeding are single-threaded. Only grid-to-particle and
+   advection use `sage_jobs`. There is no GPU FLIP backend; `gpu` reaches only
+   the M27 pressure solve through AUTO.
+2. **Free-surface accuracy.** The free surface is first-order (Dirichlet at AIR
+   cell centers, no ghost-fluid fraction), and reseeding fills only interior
+   holes.
+3. **Collider coupling.** Collider coupling is free-slip, and the reaction is
+   pressure only (no viscous shear or two-way rigid-body solve). Weather drag is
+   not applied to FLIP liquid.
+4. **Splash transients.** The largest volume dip during a splash (5.5% in the
+   3D dam break) is resolution-bound thin-sheet loss. A sub-cell surface
+   reconstruction or sheet-preserving reseeding is the next step.
+5. **Reference solver.** The optional desktop reference solver was not run; no
+   plugin is registered.
+6. **Cut-cell boundary is first-order.** A film about one cell thick slides
+   down a 30° incline at 28% of frictionless speed (15% with whole-cell
+   solids). An empty cut cell centered inside a collider stays closed until a
+   particle enters it, so the film still moves partly in slide-then-drop steps.
+   - Buoyancy reads 5–12% high: pressure is held at cell centers, and the
+     liquid's grid measure includes the first-order free surface.
+   - Walls thinner than a cell, with no corner inside them, are not seen by the
+     grid; the particle push-out alone holds them.
+   - Next step: full variational weights, meaning face control-volume
+     fractions with the liquid level set extended into the solid and a
+     ghost-fluid free surface.
+   - Rejected along the way:
+     - Area weights with that extension: liquid pockets with no particles
+       added a cell of hydrostatic pressure, making the floor reaction 33%
+       high.
+     - Leaving SOLID cells' faces partially open: the solve and the divergence
+       disagreed, and buoyancy was 54% low.
 
 #### M29 — Conservative Shallow Water & Terrain Fluxes ✅ (2026-12-12)
 
@@ -2245,7 +2465,8 @@ all modified provider libraries (compile evidence only).
 10,000 parser mutations completed without a finding (five original valid format
 seeds, 1,395 covered edges). These development runs used a checkout containing
 pre-existing M28 edits, so the ledger correctly leaves their revision qualification
-unverified. A separate clean checkout of `c6f64e8733e5` then built all targets and the SDK zip,
+unverified. (M28 has since been committed and registered as integrated; its
+revision qualification awaits the next clean-checkout capture.) A separate clean checkout of `c6f64e8733e5` then built all targets and the SDK zip,
 passed **58/58 CTests** (SDL3/Vibrant optional targets disabled), validated the
 external installed-SDK consumer and pinned packaged-game CRC, and passed Ink and
 native Vulkan replay/regression gates. Its ledger has **39 validated / 207

@@ -4,14 +4,17 @@
 #include "sage_jobs.h"
 #include "sage_material.h"
 #include "sage_phys.h"
+#include "sage_pressure.h"
 #include "sage_sky.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define SAGE_FLUID_ABI_VERSION 3u /* 3 = M26 diagnostics: adaptive substepping + PBF stats */
+#define SAGE_FLUID_ABI_VERSION 4u /* 3 = M26 diagnostics; 4 = M28 PIC/FLIP config + stats */
 #define SAGE_FLUID_DIAGNOSTIC_DENSITY 1u
 #define SAGE_FLUID_DIAGNOSTIC_CFL 2u
 #define SAGE_FLUID_MEMORY_LIMIT (8u * 1024u * 1024u)
+#define SAGE_FLUID_MAX_CAPACITY 32768u          /* PBF, VK PBF and plugin backends */
+#define SAGE_FLUID_FLIP_MAX_CAPACITY (1u << 21) /* SAGE_FLUID_CPU_FLIP desktop tiers */
 typedef enum SageFluidTier {
     SAGE_FLUID_TIER_LOW = 1,
     SAGE_FLUID_TIER_GAMEPLAY = 2,
@@ -23,7 +26,8 @@ typedef enum SageFluidBackend {
     SAGE_FLUID_SPLISHSPLASH = 3,
     SAGE_FLUID_NVFLOW = 4,  /* Reserved external NvFlow adapter (plugin registration). */
     SAGE_FLUID_CPU_GAS = 5, /* Portable sparse Eulerian smoke/fire, CPU + sage_jobs. */
-    SAGE_FLUID_VK_GAS = 6   /* Reserved Vulkan sparse Eulerian backend. */
+    SAGE_FLUID_VK_GAS = 6,  /* Reserved Vulkan sparse Eulerian backend. */
+    SAGE_FLUID_CPU_FLIP = 7 /* M28 hybrid PIC/FLIP liquid on a staggered grid (see below). */
 } SageFluidBackend;
 /* Independent extension: SAGEMTL1 v1 and SageMaterialDesc remain unchanged. */
 typedef struct SageFluidMaterialExt {
@@ -84,6 +88,62 @@ typedef struct SageFluidConfig {
      * substep, within max_substeps; 0 keeps the legacy fixed-dt deterministic
      * path where only the per-particle speed clamp bounds travel. */
     int32_t adaptive_substeps;
+    /* M28 hybrid PIC/FLIP liquid (SAGE_FLUID_CPU_FLIP), ABI 4.
+     *
+     * Particles carry the liquid; a staggered MAC grid with cell size
+     * 2 * spacing_m (2 particles per axis per cell when seeded at spacing_m)
+     * projects their velocity each substep:
+     *   1. cut-cell solid boundary: colliders are sampled at cell corners and
+     *      each face gets its open (liquid-side) area fraction from those
+     *      distances. A cell is SOLID when every corner is inside a collider,
+     *      or when it is cut, holds no particle and its center is inside; a
+     *      particle marks any other cell FLUID, so liquid in the open part of
+     *      a cut cell is solved through partial faces and slides along curved
+     *      or sloped colliders instead of resting on voxel steps; else AIR;
+     *   2. particle-to-grid: trilinear (tent) weights scatter momentum to faces,
+     *      face velocity = momentum / weight (partition of unity, so grid
+     *      momentum equals particle momentum before normalization);
+     *   3. extrapolate into faces without weight; save the grid velocity;
+     *   4. add gravity to grid faces (the only place gravity is applied), set
+     *      domain-wall faces to zero and closed faces to the collider velocity
+     *      (the only place collision impulses are applied);
+     *   5. pressure projection with sage_pressure: FLUID unknowns, open face
+     *      fractions as face coefficients (closed faces and SOLID cells are
+     *      Neumann), AIR Dirichlet p = 0 at the cell center (first-order free
+     *      surface), the divergence of the open part's liquid flux plus the
+     *      closed part's collider flux, optional volume-drift target;
+     *   6. grid-to-particle: v = flip_blend * (v_p + (u_new - u_saved)) +
+     *      (1 - flip_blend) * u_new, sampled at the particle;
+     *   7. RK2 midpoint advection through the projected grid velocity, collider
+     *      push-out along the distance gradient and domain clamping (position
+     *      only: the grid already applied the impulse);
+     *   8. mass-neutral reseeding (optional): particles in cells above twice
+     *      the nominal count move to interior cells below a quarter of it.
+     * Particles are never created or destroyed by the solver: total mass is
+     * count * density * spacing^dimensions and changes only through emit.
+     * The liquid domain is bounds_min + n * cell with n = floor(extent / cell)
+     * per axis (the remainder up to bounds_max is outside the grid). Closed,
+     * free-slip domain walls. Colliders are called on the calling thread, once
+     * per cell corner (classification) and once per particle per substep
+     * (push-out); reaction callbacks receive, once per collider per substep,
+     * the pressure impulse the liquid applied to the closed part of the faces
+     * that collider owns (the opposite of the impulse the projection applied
+     * to the liquid there).
+     * With `gpu` set, AUTO may select the VK pressure backend for large grids;
+     * then call advance outside a GPU frame (sage_pressure.h). capacity may be
+     * up to SAGE_FLUID_FLIP_MAX_CAPACITY. */
+    float flip_blend;                          /* 0 = PIC, 1 = FLIP; default 0.95 */
+    float flip_cfl;                            /* Adaptive substep travel bound in grid
+                                                  cells, default 1.0 */
+    SagePressureSolverKind flip_pressure_solver; /* Default AUTO; FFT is rejected (walls) */
+    uint32_t flip_pressure_iterations;         /* Default 200 */
+    float flip_pressure_tolerance;             /* Relative residual, default 1e-5 */
+    float flip_volume_correction;              /* Volume-drift correction, [0, 1], default
+                                                  0.5: each substep targets divergence
+                                                  beta * (fill - 1) / dt, expanding over-full
+                                                  cells and contracting under-full interior
+                                                  cells (not free-surface cells). 0 = off. */
+    int32_t flip_reseed;                       /* Mass-neutral reseeding, default 1 */
 } SageFluidConfig;
 typedef struct SageFluidStats {
     SageFluidBackend backend;
@@ -106,6 +166,30 @@ typedef struct SageFluidStats {
     uint64_t substeps_total;          /* Cumulative physics substeps (adaptive or fixed) */
     uint64_t substep_limit_hits;      /* Advances where the bound clamped the substep count */
     double clamped_interval_seconds;  /* Time simulated under the per-particle speed clamp */
+    /* M28 PIC/FLIP diagnostics (zero for other backends), ABI 4. Volume
+     * estimates start from the cell fill: each particle's volume
+     * (spacing^dims) scattered to cell centers with the transfer's tent
+     * weights, divided by the cell volume (the fills sum to exactly
+     * count * spacing^dims). The reconstructed liquid is the region where the
+     * trilinear interpolation of the fill is >= 1/2 (a seeded lattice block
+     * reconstructs to its geometric volume); particles spread thinner than
+     * half a cell (spray, under-resolved sheets) and clumped particles both
+     * shrink it. compressed_volume_m3 = sum of max(0, fill - 1) * cell volume
+     * isolates the clumping part. */
+    uint32_t grid_dims[3], fluid_cells;
+    float grid_cell_size_m;
+    double particle_mass_kg;          /* count * particle mass */
+    float reconstructed_volume_m3;    /* volume inside the fill = 1/2 surface */
+    float compressed_volume_m3;       /* over-full (clumped) volume, see above */
+    float kinetic_energy_j;           /* 0.5 * m * sum |v|^2 over particles */
+    float transfer_momentum_error;    /* |grid - particle| / sum m|v| of the last transfer */
+    float divergence_l2;              /* RMS FLUID-cell divergence after projection minus the
+                                         volume-correction target, 1/s */
+    float pressure_residual;          /* Last solve, sage_pressure normalized residual */
+    uint32_t pressure_iterations, pressure_solver, pressure_status; /* Last solve */
+    uint64_t pressure_failed_solves;  /* Cumulative solves that missed the tolerance */
+    uint64_t reseeded_particles;      /* Cumulative mass-neutral relocations */
+    uint64_t pressure_bytes;          /* Pressure workspace held (inside allocated_bytes) */
 } SageFluidStats;
 typedef struct SageFluidGasInfo {
     uint32_t dimensions[3], active_blocks;

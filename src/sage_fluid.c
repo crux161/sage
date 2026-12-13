@@ -6,6 +6,7 @@
 #include <string.h>
 const SageFluidOps *sage_fluid_vk_ops(void);
 const SageFluidOps *sage_fluid_gas_ops(void);
+const SageFluidOps *sage_fluid_flip_ops(void);
 #define PI 3.14159265358979323846f
 #define NONE UINT32_MAX
 static float clampf(float x, float a, float b) { return fmaxf(a, fminf(b, x)); }
@@ -517,6 +518,13 @@ SageFluidConfig sage_fluid_config_default(void) {
     c.gas_emission_density = 8.0f;
     c.gas_emitter_radius_m = .25f;
     c.adaptive_substeps = 1;
+    c.flip_blend = .95f;
+    c.flip_cfl = 1.0f;
+    c.flip_pressure_solver = SAGE_PRESSURE_SOLVER_AUTO;
+    c.flip_pressure_iterations = 200;
+    c.flip_pressure_tolerance = 1e-5f;
+    c.flip_volume_correction = .5f;
+    c.flip_reseed = 1;
     return c;
 }
 static const SageFluidOps *find_ops(SageFluidBackend b) {
@@ -526,6 +534,8 @@ static const SageFluidOps *find_ops(SageFluidBackend b) {
         return sage_fluid_vk_ops();
     if (b == SAGE_FLUID_CPU_GAS)
         return sage_fluid_gas_ops();
+    if (b == SAGE_FLUID_CPU_FLIP)
+        return sage_fluid_flip_ops();
     for (uint32_t i = 0; i < plugin_count; ++i)
         if (plugins[i].backend == b)
             return plugins + i;
@@ -554,7 +564,9 @@ int32_t sage_fluid_backend_has_gas(SageFluidBackend b) {
 SageFluidWorld *sage_fluid_create(const SageFluidConfig *config, const SageAllocator *allocator) {
     SageFluidConfig c = config ? *config : sage_fluid_config_default();
     const SageFluidOps *o = find_ops(c.backend);
-    if (!o || !c.capacity || c.capacity > 32768 || (c.dimensions != 2 && c.dimensions != 3) ||
+    uint32_t max_capacity =
+        c.backend == SAGE_FLUID_CPU_FLIP ? SAGE_FLUID_FLIP_MAX_CAPACITY : SAGE_FLUID_MAX_CAPACITY;
+    if (!o || !c.capacity || c.capacity > max_capacity || (c.dimensions != 2 && c.dimensions != 3) ||
         !c.iterations || c.iterations > 16 || !c.max_substeps || c.max_substeps > 64 ||
         !isfinite(c.spacing_m) || c.spacing_m < .001f || c.spacing_m > 10 ||
         !isfinite(c.fixed_dt) || c.fixed_dt < .0001f || c.fixed_dt > .05f || !finite3(c.gravity) ||
