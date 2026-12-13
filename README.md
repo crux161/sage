@@ -279,5 +279,24 @@ through **M30** are complete:
 **M31, Capability Ledger, Observability & Continuous Qualification,** has its
 diagnostic foundation in place: correlated tracing, a capability ledger and
 regression tooling. Its physical-device, external-comparison and remote-CI gates
-remain open. M32 onward is planned. See [the detailed roadmap](docs/ROADMAP.md)
-for milestones, exit criteria, measurements, and backend plans.
+remain open.
+
+**M32, Task Scheduling, ECS Scale & Resource Lifetimes,** is implemented in
+scope:
+- `sage_jobs` has dependency-aware tasks with priorities, cooperative
+  cancellation, bounded tables and a main-thread pump with a time budget. It also
+  supports concurrent `parallel_for` batches.
+- `sage_ecs` adds extension components, deferred command buffers and declared
+  read/write access. Its parallel phases match serial results bit for bit.
+- `sage_stream` has per-world resident limits and opt-in asynchronous cell
+  preparation with backpressure.
+
+Physical KUMO hardware and large core counts remain unmeasured. M33 onward is
+planned. See [the detailed roadmap](docs/ROADMAP.md) for milestones, exit
+criteria, measurements, and backend plans.
+
+```sh
+cmake --build build --target sage_m32_test sage_m32_bench
+./build/sage_m32_test
+./build/sage_m32_bench            # --workers=0,1,3,7 or --smoke
+```

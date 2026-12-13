@@ -145,7 +145,7 @@ pins down concrete requirements that shape M1–M4:
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path + M20.5 Vibrant `.vbr` complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` and Vibrant HDDA cinematic rendering with the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
 | Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done** — `sage_flow` staggered-MAC incompressible reference with Chorin splitting, limited RK2/MacCormack transport, a damped-Jacobi pressure reference and PBF diagnostics. **M27 Done** (KUMO device timing open) — versioned `sage_pressure` interface shared with M26: Jacobi, red–black Gauss–Seidel, SOR with an operator-derived ω, an in-house periodic FFT solver, CG with diagonal, MIC(0) or multigrid preconditioning, and a Vulkan-compute multigrid CG (fp32 on the GPU inside double-precision refinement, 7× faster than the CPU at 128³–256³); per-island gauges, monitored budgets and explicit failure policies. AUTO uses FFT where eligible, else the GPU path for large grids when given a device, else CPU multigrid CG, by measured time to tolerance. **M28 Done** — `SAGE_FLUID_CPU_FLIP` hybrid PIC/FLIP liquid behind the existing `sage_fluid` API: tent-weight transfers on a staggered grid, `sage_pressure` projection with a free surface, documented blend (pure PIC as baseline), gravity and collision impulses applied once on the grid, RK2 advection, extrapolation, a volume-drift divergence target, mass-neutral reseeding, moving M19 SDF colliders as a cut-cell boundary with reaction impulses, shown in the M20 demo (L switches PBF/FLIP/PIC); exact mass, ≤ 0.4% volume drift over 10 s, 54% vs 0.9% vortex energy kept against PIC, 0.9 to 209 ms per frame from 4k to 262k particles. **M29 Done** — conservative tiled shallow water, M9/M12 integration and SAGESWE1 checkpoints. **M30 Done** — shared limited field sampling, versioned Perlin/curl noise and bounded Vulkan distance updates. |
-| Production capability & shipping qualification | **M31 diagnostic foundation implemented; qualification gaps open. M32–M60 planned** — no engine-wide parity claim |
+| Production capability & shipping qualification | **M31 diagnostic foundation implemented; qualification gaps open. M32 scoped implementation complete (scheduler, ECS access/commands, async streaming); M33–M60 planned** — no engine-wide parity claim |
 
 ## RAGE feature map
 
@@ -2295,7 +2295,7 @@ not claims that Lab already implements them.
 | --- | --- | --- |
 | Rendering | PBR/SSS/RT and individual reference tests exist. Temporal reconstruction, comprehensive GI, large-scene lighting and performance qualification remain | M21–M25; M33, M45–M47 |
 | Fluids | M20 portable PBF liquid, sparse gas, depth-aware liquid/volume rendering and the three-tier demo are complete; an NVIDIA NvFlow adapter remains optional. **M26 Done** — incompressible-flow CPU reference and numerical contracts (`sage_flow` staggered MAC, Chorin projection, RK2 transport, damped-Jacobi pressure) plus PBF diagnostics/adaptive substepping | M20; M26–M30; M42 |
-| Runtime scheduling | ECS is single-thread owned; current jobs API permits one owning batch per pool. No general dependency scheduler is established | M32 |
+| Runtime scheduling | **M32:** dependency-aware tasks with priorities, cancellation, bounded tables and main-thread budgets; concurrent `parallel_for` batches; ECS systems with declared access run in parallel phases. Remaining: one scheduling mutex (no work stealing), no physical KUMO or >12-thread measurements | M32 |
 | Scene identity and authoring | S3 landed persistent GUIDs, hierarchy, labels/asset refs and self-describing SAGEBIN1 scenes; S4 landed reflective META schemas, validation and a mutable editor; S5 landed deterministic tick snapshots, replay scrubbing, PIE play/pause/step and hot-reload hooks. Full lifecycle polish continues in M35/M53 | M35, M53 |
 | Content pipeline | Typed packs, import and incremental packing exist; shared build caches, robust reimport and distributed cooking need production workflows | S2; M34 |
 | Scripting and nodes | M11 compact custom VM is not a Lua integration or a complete designer programming environment; header exposes nil/number/string values, 64 globals and 32 fibers | S4–S5; M36 |
@@ -2303,7 +2303,7 @@ not claims that Lab already implements them.
 | Multiplayer | No production replication/prediction stack established; previously explicitly out of scope | M38–M39, M58 |
 | Animation | Blends, root motion, IK and ragdolls exist; current skeleton cap is 64 joints and state-machine cap is 8 states. Retargeting, motion matching and full authoring are distinct upgrades | M40–M41 |
 | VFX | Preset particles, decals and destruction exist; an extensible artist-authored CPU/GPU effect system is a larger capability | M42, M48 |
-| Large worlds | Cell streaming, terrain, HLOD and portals exist; current public limits include 16 props/cell and 49 resident cells, with float transforms | M32, M35, M43–M45 |
+| Large worlds | Cell streaming, terrain, HLOD and portals exist. M32 raised the resident ceiling to a per-world limit (up to 4,096 cells, radius 31), added prop overflow (16 inline + up to 65,536 per cell) and async preparation. Transforms are still float | M32, M35, M43–M45 |
 | Procedural environments | Runtime procedural examples are not a complete terrain/foliage/road/biome authoring pipeline | S7; M44 |
 | AI | Navmesh/A*, local avoidance, utility behavior and traffic exist; current population caps include 64 pedestrians and 32 vehicles | M49 |
 | Audio | Streaming, spatial panning, occlusion, reverb and musical timing exist; authorable DSP, spatial output options and dialogue workflow need upgrades | M50 |
@@ -2486,15 +2486,19 @@ physical-device or production qualification.
 
 ### M32 — Task Scheduling, ECS Scale & Resource Lifetimes
 
+**Status (2026-12-12):** scoped implementation complete. It was measured on an
+Apple M4 Pro host and on KUMO under QEMU emulation. Physical KUMO hardware and
+machines with more than 12 hardware threads remain unmeasured.
+
 **Dependencies:** M31; coordinate ownership rules with S3–S5.
 
-- [ ] Dependency-aware task submission, priorities, cancellation and bounded
+- [x] Dependency-aware task submission, priorities, cancellation and bounded
   queues; asynchronous I/O/decompression/uploads without single-batch pool
   ownership serializing unrelated work. Keep inline and deterministic modes.
-- [ ] Explicit ECS read/write access, deferred structural commands, safe snapshot
+- [x] Explicit ECS read/write access, deferred structural commands, safe snapshot
   iteration and extension components; retain generational lifetime checks and
   test generation wrap policy. Measure locality and scheduler overhead.
-- [ ] Per-world/subsystem resource ownership, memory arenas where justified,
+- [x] Per-world/subsystem resource ownership, memory arenas where justified,
   backpressure, streaming priorities and main-thread work budgets. Remove fixed
   demo ceilings through versioned APIs, not unsafe array-size substitutions.
 
@@ -2502,6 +2506,195 @@ physical-device or production qualification.
 without races, deadlocks or unbounded queues; cancellation/shutdown and exhausted
 budgets preserve a valid world. Publish scaling versus the current baseline on
 small and large core counts, including the constrained target.
+
+**Delivered (all additions are versioned; existing calls keep their behavior):**
+
+- **`sage_jobs` ABI 2.** `sage_jobs_create_ex` sizes a preallocated task table and
+  dependency-edge table (defaults 1,024 tasks and 4× edges).
+  - `sage_jobs_submit` takes a priority (high, normal, low or background) and up
+    to the edge limit of dependencies. Flags:
+    - `HELD`: the task waits for `task_release_hold`.
+    - `MAIN_THREAD`: the task runs only in `sage_jobs_pump_main(budget_ns, max_tasks)`.
+    - `ALWAYS_RUN`: the task runs even when a dependency failed.
+    - `DETACHED`: no handle is kept.
+  - Ready tasks run by priority, and FIFO within a priority. Simultaneous
+    dependents are released in submission order. Background work is limited to
+    `background_lanes` workers.
+  - Cancellation is cooperative: `sage_jobs_task_cancelled`.
+    - A failed or cancelled dependency cancels its dependents, transitively.
+    - `sage_jobs_quiesce(CANCEL)` drains the pool, and `destroy` cancels queued
+      work and joins.
+  - A full table returns `SAGE_ERR_LIMIT`. Rejections are counted, so queues stay
+    bounded and callers see backpressure. `sage_jobs_dispatch` keeps its old
+    `SAGE_ERR_BUSY` meaning for a full table, but no longer serializes behind one
+    owning batch.
+  - Concurrency:
+    - Any number of threads may run `parallel_for` batches and submit tasks at
+      once.
+    - Waits run the awaited task inline if it is still queued, and otherwise help
+      with other ready work (bounded depth), so nested waits beyond the worker
+      count cannot deadlock.
+    - Zero-worker pools run tasks at submission in a deterministic order.
+  - Wakeups are limited to the number of ready tasks.
+  - `sage_jobs_get_stats` reports live, peak, rejected, cancelled and failed
+    counts.
+- **`sage_ecs` ABI 2.**
+  - Extension components: up to 256 types, with names, size and alignment checks.
+    - Each pool keeps a structural version, so a view can detect that it is stale.
+    - `component_snapshot` gives safe iteration while removing.
+    - World snapshots (format version 2) carry extension pools, and restore
+      rejects unregistered ones.
+  - Deferred command buffers:
+    - Commands may create pending entities; pending handles are resolved after
+      apply.
+    - A preflight check makes apply all-or-nothing on errors.
+    - Stale handles are skipped, and byte limits are enforced.
+  - `sage_ecs_system_register_ex` declares component and resource reads and
+    writes.
+    - Access is enforced at run time: a violation is refused and counted.
+    - Each system gets its own command buffer, applied in registration order.
+  - With a scheduler bound (`sage_jobs_bind_world`), non-conflicting systems in a
+    phase run concurrently.
+    - Legacy and exclusive systems remain barriers.
+    - A full scheduler falls back to serial execution.
+  - Generation policy is WRAP (default, as before) or RETIRE, which retires a
+    slot after its last generation.
+  - `sage_ecs_world_get_stats` reports world statistics.
+- **`sage_stream` ABI 2.** Resident slots, the missing-cell list and sync jobs are
+  allocated per world, up to 4,096 cells and radius 31; the 49-cell ceiling is
+  gone.
+  - `sage_stream_enable_async` prepares cells on the job pool:
+    - near and far priorities;
+    - an in-flight limit for backpressure;
+    - cancellation when the focus moves away;
+    - commits limited per update by `max_commits_per_frame`.
+  - Providers may append props beyond the 16 inline ones
+    (`sage_stream_cell_append_prop` / `sage_stream_cell_props`).
+
+**Exit evidence (`sage_m32_test`, `sage_m32_bench`).**
+
+- **Combined workload.** One pool runs the following concurrently:
+  - declared ECS systems: steering, damage, integration and spawning through
+    commands;
+  - an animation system that samples the humanoid walk clip, with nested
+    `parallel_for`;
+  - Jolt physics as an exclusive system over 48 spheres;
+  - asynchronous streaming;
+  - SAGEVDB1 volume seeks (60 of 60 completed).
+- **Determinism.** The world digest is identical with 0 and 7 workers. After
+  shutdown with work in flight, the world still advances serially.
+- **Other workloads.** The test also covers:
+  - priority order, cancellation propagation, held tasks and table/edge limits;
+  - main-thread budgets, and 256 nested waits over a single worker;
+  - four concurrent submitters, eight outstanding legacy dispatches and
+    teardown with outstanding work;
+  - 81-cell residency, async commits within budget, cancellation after a
+    teleport, and 40 props per cell;
+  - WRAP aliasing versus RETIRE.
+- **Parallel phases.** World digests match bit for bit across legacy serial,
+  declared serial, 1, 3 and 7 workers, and a two-entry scheduler forced to fall
+  back.
+- **Checks run.**
+  - 62 of 63 host CTests passed; the Vibrant fixture was skipped as usual.
+  - ThreadSanitizer passed the M32 test in 8 of 8 repeated runs, plus the volume
+    and M31 tests. ASan/UBSan passed.
+  - The M32 test passes on KUMO (`aarch64-unknown-kumo`, NIMBUS SDK) under QEMU
+    with one emulated Cortex-A72. That run excludes the volume step, because the
+    packer is host-only.
+
+**Host scaling** (Apple M4 Pro, 12 hardware threads: 8 performance + 4 efficiency).
+Baseline is M31 `main` (`4a8cb0b`) built from the same benchmark source; medians.
+
+| Workers | `parallel_for` 400k ms (M31 → M32) | 4 threads × `parallel_for` ms | 1,000 × 20 µs tasks ms (M31 dispatch+wait each → M32 submit all, wait) | 8 systems × 20k entities, ms/frame |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 135.8 → 131.6 | 35.7 → 35.9 | 82.5 → 82.6 | 13.9 → 13.9 |
+| 1 | 70.1 → 67.2 | 35.2 → 32.9 | 86.5 → 39.8 | 13.9 → 7.7 |
+| 3 | 37.7 → 37.4 | 34.4 → 24.0 | 85.2 → 20.7 | 13.8 → 4.0 |
+| 7 | 19.5 → 18.9 | 39.6 → 16.3 | 99.0 → 10.4 | 13.7 → 2.1 |
+| 13 | 19.0 → 16.0 | 38.4 → 14.9 | 116.5 → 8.9 | 13.8 → 2.1 |
+
+- **Concurrent `parallel_for`.** In M31, concurrent batches fell back to inline
+  execution (`BUSY`). In M32 they share the workers.
+- **Task submission.** M31 serialized dispatches behind one batch, so the
+  1,000-task column compares M31's only usable pattern, dispatch-and-wait, with
+  M32's submit-all-then-wait. Dispatch-and-wait in M32 stays at 79–87 ms.
+- **ECS.** M31 ran systems serially. M32 runs eight disjoint systems in one phase
+  (8 in flight). There are only 8 systems, so 13 workers add nothing over 7.
+- **Scheduler overhead.** Empty task overhead:
+
+  | Workers | ns per empty task | ns per link of an empty chain |
+  | ---: | ---: | ---: |
+  | 0 | 23 | 24 |
+  | 1 | 42 | 51 |
+  | 3 | 88 | 74 |
+  | 7 | 232–372 | 60–68 |
+  | 13 | 2,800–2,900 | about 78 |
+
+  At 13 workers the 13 workers plus the submitting thread oversubscribe 12
+  hardware threads, so independent zero-work tasks convoy on the single
+  scheduling mutex. Keep tasks coarse (≥ several µs), or use `parallel_for`
+  for fine-grained data parallelism.
+- **ECS access cost.**
+
+  | Access | ns per entity |
+  | --- | ---: |
+  | Dense view | 0.56 (M31 0.56) |
+  | Random-order get | 2.98–3.13 (M31 2.90) |
+  | Command record, create + set | 9.2 |
+  | Command apply, create + set | 58.6 |
+
+  The random-order get carries the access check, which a per-world counter of
+  running declared systems keeps to one load when none is running.
+- **Streaming main thread**, 7 workers, 600 updates at 25 m per frame:
+  - sync, radius 2: 0.046 ms mean, 0.156 ms p99 (M31 0.037 / 0.130);
+  - async, radius 2: 0.009 / 0.031;
+  - sync, radius 4 (81 cells): 0.141 / 0.246;
+  - async, radius 4: 0.033 / 0.095.
+- **Combined workload.** The small fixture runs at 0.82 ms per frame inline and
+  0.80 ms with 7 workers. It is a correctness fixture dominated by the exclusive
+  physics barrier, not a scaling claim.
+
+**Constrained target (KUMO, emulated).** The NIMBUS SDK `nimbus-run` runner
+boots QEMU `virt` with **one** Cortex-A72 vCPU and 2 GiB, so worker threads are
+time-sliced onto a single core. These numbers show behavior with oversubscribed
+workers and the cost of the API, not hardware speed. TCG emulation is roughly
+10–20× slower than the host. M31 → M32, same source:
+
+| Measurement | 0 workers | 1 worker | 3 workers |
+| --- | ---: | ---: | ---: |
+| `parallel_for` 400k ms | 1785 → 1658 | 1791 → 1679 | 1792 → 1682 |
+| 8 systems × 20k entities, ms/frame | 235.6 → 234.1 | 238.8 → 234.6 | 235.4 → 234.2 |
+| Empty task / chain link, ns (M32) | 3485 / 3491 | 3514 / 3587 | 3562 / 3600 |
+
+- **Parallel phases.** These add no overhead on one core.
+- **Scheduler cost.** Per-task cost is flat across worker counts. Emulation
+  dominates it: inline execution costs the same.
+- **Streaming.** With 7 workers, async preparation reduces the per-update
+  streaming time on the main thread:
+  - radius 2: from 1.07 ms mean / 2.36 ms p99 to 0.029 / 0.091 ms;
+  - radius 4: from 2.15 ms to 0.058 ms.
+  
+  The work still consumes the single core, so frame time improves only through
+  pacing.
+- **Access cost.** Random-order get went from 34.9 to 36.3 ns. Command apply is
+  emulation-bound at about 9.9 µs per entity.
+- **Correctness.** `sage_m32_test` passed on KUMO (`NIMBUS-STATUS ... 0`).
+- **Runner workaround.** The SDK's runner could not stage from the read-only
+  published SDK directory, because it copies the read-only boot image and then
+  writes into it. A writable copy of the relocatable SDK was used instead.
+- **Not measured.** RK3588 hardware and its 4+4 core layout.
+
+**Remaining gaps:**
+- Physical KUMO/RK3588 and >12-thread host runs.
+- Work stealing or per-worker queues, which would replace the single scheduling
+  mutex.
+- Intra-system chunking or archetype storage.
+- Access checks for the typed legacy render, physics and audio getters.
+- Asynchronous file I/O and decompression for streamed cells, and off-thread GPU
+  uploads.
+- Clean-checkout ledger capture of this revision.
+
+These are recorded in `qualification/capabilities.json`.
 
 ### M33 — Render Graph & Production GPU Resource Management
 

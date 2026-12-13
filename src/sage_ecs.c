@@ -15,6 +15,26 @@
 #define SAGE_GUID_MAP_INITIAL_CAPACITY 64u
 #define SAGE_MAX_HIERARCHY_DEPTH 1024u
 
+/* ECS_ATOMIC_ADD: relaxed 64-bit statistics counters. ECS_ATOMIC_ADD32 and
+ * ECS_ATOMIC_LOAD32: the 32-bit count of declared systems running. */
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define SAGE_ECS_TLS __declspec(thread)
+#define ECS_ATOMIC_ADD(p, v) ((void)_InterlockedExchangeAdd64((volatile __int64*)(p), (__int64)(v)))
+#define ECS_ATOMIC_ADD32(p, v) ((void)_InterlockedExchangeAdd((volatile long*)(p), (long)(v)))
+#define ECS_ATOMIC_LOAD32(p) ((uint32_t)(*(volatile long*)(p)))
+#elif defined(__clang__) || defined(__GNUC__)
+#define SAGE_ECS_TLS __thread
+#define ECS_ATOMIC_ADD(p, v) ((void)__atomic_fetch_add((p), (v), __ATOMIC_RELAXED))
+#define ECS_ATOMIC_ADD32(p, v) ((void)__atomic_fetch_add((p), (uint32_t)(v), __ATOMIC_RELAXED))
+#define ECS_ATOMIC_LOAD32(p) __atomic_load_n((p), __ATOMIC_RELAXED)
+#else
+#define SAGE_ECS_TLS
+#define ECS_ATOMIC_ADD(p, v) ((void)(*(p) += (v)))
+#define ECS_ATOMIC_ADD32(p, v) ((void)(*(p) += (uint32_t)(v)))
+#define ECS_ATOMIC_LOAD32(p) (*(p))
+#endif
+
 typedef enum SagePoolId {
     SAGE_POOL_TRANSFORM = 0,
     SAGE_POOL_RENDER_BINDING,
@@ -34,12 +54,31 @@ typedef struct SageComponentPool {
     uint32_t count;
     uint32_t capacity;
     size_t component_size;
+    uint64_t version; /* M32 structural version */
 } SageComponentPool;
+
+#define SAGE_ACCESS_WORDS (SAGE_ECS_MAX_COMPONENT_TYPES / 64)
 
 typedef struct SageSystemEntry {
     SageSystemFn function;
     void* user_data;
+    /* M32 declared access (declared == 0: legacy, exclusive, unchecked) */
+    int declared;
+    uint32_t flags;
+    char* name;
+    uint64_t read[SAGE_ACCESS_WORDS];
+    uint64_t write[SAGE_ACCESS_WORDS];
+    uint32_t* resources; /* read keys then write keys */
+    uint32_t resource_reads, resource_writes;
+    SageEcsCommands* commands;
 } SageSystemEntry;
+
+/* M32 extension component type */
+typedef struct SageExtComponent {
+    char* name;
+    uint32_t size;
+    uint32_t stride;
+} SageExtComponent;
 
 typedef struct SageSystemList {
     SageSystemEntry* entries;
@@ -97,7 +136,49 @@ struct SageWorld {
     uint64_t frame_index;
     uint64_t simulation_tick;
     int stepping;
+
+    /* M32 */
+    SageComponentPool* ext_pools;
+    SageExtComponent* ext_types;
+    uint32_t ext_count;
+    uint32_t ext_capacity;
+    SageEcsScheduler scheduler;
+    int has_scheduler;
+    uint32_t generation_policy;
+    uint32_t retired_slots;
+    uint64_t access_violations; /* atomic */
+    uint32_t declared_running;  /* atomic: declared systems executing now */
+    uint64_t commands_applied;
+    uint64_t commands_skipped;
+    uint64_t parallel_phases;
+    uint64_t serial_fallbacks;
+    uint64_t concurrent_peak;
+    struct SageSystemRun* runs;
+    uint64_t* run_handles;
+    uint64_t* run_deps;
+    uint32_t run_capacity;
 };
+
+/* M32 access enforcement: the declared system running on this thread. */
+static SAGE_ECS_TLS const SageWorld* tls_access_world;
+static SAGE_ECS_TLS const SageSystemEntry* tls_access_entry;
+
+static int access_bit(const uint64_t* words, uint32_t id) {
+    return (int)((words[id >> 6] >> (id & 63u)) & 1u);
+}
+
+static int access_ok(const SageWorld* world, uint32_t id, int write) {
+    const SageSystemEntry* e;
+    /* A thread's access entry is set only while it runs a declared system of
+     * some world, which first raises that world's count: when the count is
+     * zero no check can apply, and the thread-local read is skipped. */
+    if (!ECS_ATOMIC_LOAD32(&world->declared_running)) return 1;
+    e = tls_access_entry;
+    if (!e || tls_access_world != world || id >= SAGE_ECS_MAX_COMPONENT_TYPES) return 1;
+    if (access_bit(e->write, id) || (!write && access_bit(e->read, id))) return 1;
+    ECS_ATOMIC_ADD(&((SageWorld*)world)->access_violations, 1u);
+    return 0;
+}
 
 /* Worlds are single-thread owned; the serial only seeds per-world GUID streams
  * so distinct worlds in one process draw distinct auto-GUID sequences. */
@@ -218,6 +299,7 @@ static SageResult pool_set(SageComponentPool* pool,
     if (pool->count >= pool->capacity) return SAGE_ERR_LIMIT;
 
     dense = pool->count++;
+    pool->version++;
     pool->entities[dense] = entity;
     pool->sparse[index] = dense + 1u;
     memcpy(pool_slot(pool->components, pool, dense), component, pool->component_size);
@@ -228,6 +310,7 @@ static SageResult pool_set(SageComponentPool* pool,
 
 static void pool_swap_remove(SageComponentPool* pool, SageEntity entity, uint32_t dense) {
     uint32_t last = pool->count - 1u;
+    pool->version++;
     pool->sparse[SAGE_ENTITY_INDEX(entity)] = 0;
     if (dense != last) {
         SageEntity moved = pool->entities[last];
@@ -264,6 +347,7 @@ static SageResult component_set(SageWorld* world,
                                 const void* component,
                                 size_t component_size) {
     if (!world || !component) return SAGE_ERR_ARGUMENT;
+    if (!access_ok(world, (uint32_t)pool_id, 1)) return SAGE_ERR_BUSY;
     if (!world_entity_valid(world, entity)) return SAGE_ERR_INVALID_ENTITY;
     return pool_set(&world->pools[pool_id], world->max_entities, entity,
                     component, component_size, world->stepping, &world->allocator);
@@ -281,6 +365,7 @@ static SageResult component_remove(SageWorld* world,
                                   SageEntity entity,
                                   SagePoolId pool_id) {
     if (!world) return SAGE_ERR_ARGUMENT;
+    if (!access_ok(world, (uint32_t)pool_id, 1)) return SAGE_ERR_BUSY;
     if (!world_entity_valid(world, entity)) return SAGE_ERR_INVALID_ENTITY;
     return pool_remove(&world->pools[pool_id], entity, world->stepping);
 }
@@ -289,6 +374,7 @@ static const void* component_get(const SageWorld* world,
                                 SageEntity entity,
                                 SagePoolId pool_id) {
     if (!world_entity_valid(world, entity)) return NULL;
+    if (!access_ok(world, (uint32_t)pool_id, 0)) return NULL;
     return pool_get(&world->pools[pool_id], entity);
 }
 
@@ -304,6 +390,7 @@ static SageResult component_view(SageWorld* world,
     uint32_t count = 0;
 
     if (!world || !out_view) return SAGE_ERR_ARGUMENT;
+    if (!access_ok(world, (uint32_t)pool_id, 0)) return SAGE_ERR_BUSY;
     pool = &world->pools[pool_id];
     if (pool->components) {
         entities = pool->entities;
@@ -392,6 +479,13 @@ SageWorld* sage_ecs_world_create(const SageWorldConfig* config) {
     return sage_ecs_world_create_ex(config, NULL);
 }
 
+static void system_entry_free(SageWorld* world, SageSystemEntry* e) {
+    sage_free(&world->allocator, e->name);
+    sage_free(&world->allocator, e->resources);
+    sage_ecs_commands_destroy(e->commands);
+    memset(e, 0, sizeof(*e));
+}
+
 static void entity_meta_clear(SageWorld* world, SageEntityMeta* meta) {
     uint32_t i;
     sage_free(&world->allocator, meta->label);
@@ -408,7 +502,21 @@ void sage_ecs_world_destroy(SageWorld* world) {
     if (!world) return;
     allocator = world->allocator;
     for (i = 0; i < SAGE_POOL_COUNT; ++i) pool_destroy(&world->pools[i], &allocator);
-    for (i = 0; i < SAGE_PHASE_COUNT; ++i) sage_free(&allocator, world->systems[i].entries);
+    for (i = 0; i < world->ext_count; ++i) {
+        pool_destroy(&world->ext_pools[i], &allocator);
+        sage_free(&allocator, world->ext_types[i].name);
+    }
+    sage_free(&allocator, world->ext_pools);
+    sage_free(&allocator, world->ext_types);
+    sage_free(&allocator, world->runs);
+    sage_free(&allocator, world->run_handles);
+    sage_free(&allocator, world->run_deps);
+    for (i = 0; i < SAGE_PHASE_COUNT; ++i) {
+        uint32_t k;
+        for (k = 0; k < world->systems[i].count; ++k)
+            system_entry_free(world, &world->systems[i].entries[k]);
+        sage_free(&allocator, world->systems[i].entries);
+    }
     for (i = 0u; i < world->meta_count; ++i) entity_meta_clear(world, &world->meta[i]);
     sage_free(&allocator, world->meta);
     sage_free(&allocator, world->guid_map);
@@ -960,13 +1068,20 @@ SageResult sage_ecs_entity_destroy(SageWorld* world, SageEntity entity) {
     meta_remove(world, index);
     for (i = 0; i < SAGE_POOL_COUNT; ++i)
         pool_remove_if_present(&world->pools[i], entity);
+    for (i = 0; i < world->ext_count; ++i)
+        pool_remove_if_present(&world->ext_pools[i], entity);
 
     world->alive[index] = 0;
     generation = (world->generations[index] + 1u) & SAGE_ENTITY_GENERATION_MASK;
+    world->live_entities--;
+    if (generation == 0 && world->generation_policy == SAGE_ECS_GENERATION_RETIRE) {
+        /* Exhausted: retire the slot so no stale handle can alias it. */
+        world->retired_slots++;
+        return SAGE_OK;
+    }
     if (generation == 0) generation = 1;
     world->generations[index] = (uint16_t)generation;
     world->free_indices[world->free_count++] = index;
-    world->live_entities--;
     return SAGE_OK;
 }
 
@@ -1132,7 +1247,18 @@ SageResult sage_ecs_transform_world_get(const SageWorld* world,
                                         SageTransform* out_world) {
     if (!world || !out_world) return SAGE_ERR_ARGUMENT;
     if (!world_entity_valid(world, entity)) return SAGE_ERR_INVALID_ENTITY;
-    return transform_world_rec(world, entity, out_world, 0u);
+    if (!access_ok(world, SAGE_ECS_COMPONENT_TRANSFORM, 0) ||
+        !access_ok(world, SAGE_ECS_COMPONENT_HIERARCHY, 0))
+        return SAGE_ERR_BUSY;
+    {
+        /* The walk reads ancestors through the checked getters. */
+        const SageSystemEntry* saved = tls_access_entry;
+        SageResult r;
+        tls_access_entry = NULL;
+        r = transform_world_rec(world, entity, out_world, 0u);
+        tls_access_entry = saved;
+        return r;
+    }
 }
 
 #define SAGE_DEFINE_COMPONENT_API(name, type, view_type, pool_id) \
@@ -1165,19 +1291,75 @@ SAGE_DEFINE_COMPONENT_API(audio_trigger, SageAudioTrigger, SageAudioTriggerView,
 
 #undef SAGE_DEFINE_COMPONENT_API
 
-SageResult sage_ecs_system_register(SageWorld* world,
-                                    SageSystemPhase phase,
-                                    SageSystemFn function,
-                                    void* user_data) {
-    SageSystemList* list;
+static void access_set(uint64_t* words, uint32_t id) {
+    words[id >> 6] |= (uint64_t)1u << (id & 63u);
+}
+
+static int access_intersects(const uint64_t* a, const uint64_t* b) {
+    uint32_t w;
+    for (w = 0; w < SAGE_ACCESS_WORDS; ++w)
+        if (a[w] & b[w]) return 1;
+    return 0;
+}
+
+static int keys_intersect(const uint32_t* a, uint32_t an, const uint32_t* b, uint32_t bn) {
+    uint32_t i, j;
+    for (i = 0; i < an; ++i)
+        for (j = 0; j < bn; ++j)
+            if (a[i] == b[j]) return 1;
+    return 0;
+}
+
+/* Two declared systems conflict when either writes what the other touches. */
+static int systems_conflict(const SageSystemEntry* a, const SageSystemEntry* b) {
+    const uint32_t* ar = a->resources;
+    const uint32_t* aw = a->resources ? a->resources + a->resource_reads : NULL;
+    const uint32_t* br = b->resources;
+    const uint32_t* bw = b->resources ? b->resources + b->resource_reads : NULL;
+    if (access_intersects(a->write, b->write) || access_intersects(a->write, b->read) ||
+        access_intersects(a->read, b->write))
+        return 1;
+    return keys_intersect(aw, a->resource_writes, bw, b->resource_writes) ||
+           keys_intersect(aw, a->resource_writes, br, b->resource_reads) ||
+           keys_intersect(ar, a->resource_reads, bw, b->resource_writes);
+}
+
+typedef struct SageSystemRun {
+    SageWorld* world;
+    SageSystemEntry* entry;
+    SageSystemContext context;
+} SageSystemRun;
+
+static SageResult ensure_run_scratch(SageWorld* world, uint32_t count) {
+    SageSystemRun* runs;
+    uint64_t* handles;
+    uint64_t* deps;
+    if (count <= world->run_capacity) return SAGE_OK;
+    runs = (SageSystemRun*)sage_realloc(&world->allocator, world->runs,
+                                        (size_t)count * sizeof(*runs));
+    if (!runs) return SAGE_ERR_NOMEM;
+    world->runs = runs;
+    handles = (uint64_t*)sage_realloc(&world->allocator, world->run_handles,
+                                      (size_t)count * sizeof(*handles));
+    if (!handles) return SAGE_ERR_NOMEM;
+    world->run_handles = handles;
+    deps = (uint64_t*)sage_realloc(&world->allocator, world->run_deps,
+                                   (size_t)count * sizeof(*deps));
+    if (!deps) return SAGE_ERR_NOMEM;
+    world->run_deps = deps;
+    world->run_capacity = count;
+    return SAGE_OK;
+}
+
+static SageResult system_add(SageWorld* world, SageSystemPhase phase, SageSystemEntry* entry) {
+    SageSystemList* list = &world->systems[phase];
     SageSystemEntry* entries;
-    uint32_t capacity;
+    uint32_t capacity, total = 0u, p;
+    SageResult r;
 
-    if (!world || !function || (unsigned)phase >= (unsigned)SAGE_PHASE_COUNT)
-        return SAGE_ERR_ARGUMENT;
-    if (world->stepping) return SAGE_ERR_BUSY;
-
-    list = &world->systems[phase];
+    for (p = 0; p < SAGE_PHASE_COUNT; ++p) total += world->systems[p].count;
+    r = ensure_run_scratch(world, total + 1u);
+    if (r != SAGE_OK) return r;
     if (list->count == list->capacity) {
         capacity = list->capacity ? list->capacity * 2u : 4u;
         if (capacity < list->capacity ||
@@ -1189,10 +1371,83 @@ SageResult sage_ecs_system_register(SageWorld* world,
         list->entries = entries;
         list->capacity = capacity;
     }
-    list->entries[list->count].function = function;
-    list->entries[list->count].user_data = user_data;
-    list->count++;
+    entry->commands = sage_ecs_commands_create(&world->allocator, 0u);
+    if (!entry->commands) return SAGE_ERR_NOMEM;
+    list->entries[list->count++] = *entry;
     return SAGE_OK;
+}
+
+SageResult sage_ecs_system_register(SageWorld* world,
+                                    SageSystemPhase phase,
+                                    SageSystemFn function,
+                                    void* user_data) {
+    SageSystemEntry entry;
+    if (!world || !function || (unsigned)phase >= (unsigned)SAGE_PHASE_COUNT)
+        return SAGE_ERR_ARGUMENT;
+    if (world->stepping) return SAGE_ERR_BUSY;
+    memset(&entry, 0, sizeof(entry));
+    entry.function = function;
+    entry.user_data = user_data;
+    entry.flags = SAGE_SYSTEM_EXCLUSIVE;
+    return system_add(world, phase, &entry);
+}
+
+SageResult sage_ecs_system_register_ex(SageWorld* world, const SageSystemDesc* desc) {
+    SageSystemEntry entry;
+    uint32_t i, resource_reads = 0u, resource_writes = 0u;
+    SageResult r;
+
+    if (!world || !desc || desc->struct_size < sizeof(SageSystemDesc) || !desc->function ||
+        desc->phase >= (uint32_t)SAGE_PHASE_COUNT ||
+        (desc->read_count && !desc->reads) || (desc->write_count && !desc->writes) ||
+        (desc->flags & ~(uint32_t)SAGE_SYSTEM_EXCLUSIVE))
+        return SAGE_ERR_ARGUMENT;
+    if (world->stepping) return SAGE_ERR_BUSY;
+    memset(&entry, 0, sizeof(entry));
+    entry.function = desc->function;
+    entry.user_data = desc->user_data;
+    entry.declared = 1;
+    entry.flags = desc->flags;
+    for (i = 0; i < desc->read_count; ++i) {
+        uint32_t id = desc->reads[i];
+        if (id & 0x80000000u) resource_reads++;
+        else if (!sage_ecs_component_size(world, id)) return SAGE_ERR_ARGUMENT;
+        else access_set(entry.read, id);
+    }
+    for (i = 0; i < desc->write_count; ++i) {
+        uint32_t id = desc->writes[i];
+        if (id & 0x80000000u) resource_writes++;
+        else if (!sage_ecs_component_size(world, id)) return SAGE_ERR_ARGUMENT;
+        else access_set(entry.write, id);
+    }
+    if (resource_reads + resource_writes) {
+        uint32_t r_at = 0u, w_at = resource_reads;
+        entry.resources = (uint32_t*)sage_alloc(&world->allocator,
+            (size_t)(resource_reads + resource_writes) * sizeof(uint32_t));
+        if (!entry.resources) return SAGE_ERR_NOMEM;
+        for (i = 0; i < desc->read_count; ++i)
+            if (desc->reads[i] & 0x80000000u) entry.resources[r_at++] = desc->reads[i];
+        for (i = 0; i < desc->write_count; ++i)
+            if (desc->writes[i] & 0x80000000u) entry.resources[w_at++] = desc->writes[i];
+        entry.resource_reads = resource_reads;
+        entry.resource_writes = resource_writes;
+    }
+    if (desc->name) {
+        size_t n = strlen(desc->name);
+        entry.name = (char*)sage_alloc(&world->allocator, n + 1u);
+        if (!entry.name) {
+            sage_free(&world->allocator, entry.resources);
+            return SAGE_ERR_NOMEM;
+        }
+        memcpy(entry.name, desc->name, n + 1u);
+    }
+    r = system_add(world, (SageSystemPhase)desc->phase, &entry);
+    if (r != SAGE_OK) {
+        sage_free(&world->allocator, entry.name);
+        sage_free(&world->allocator, entry.resources);
+        sage_ecs_commands_destroy(entry.commands);
+    }
+    return r;
 }
 
 SageResult sage_ecs_system_unregister(SageWorld* world,
@@ -1210,6 +1465,7 @@ SageResult sage_ecs_system_unregister(SageWorld* world,
     for (i = 0; i < list->count; ++i) {
         if (list->entries[i].function == function &&
             list->entries[i].user_data == user_data) {
+            system_entry_free(world, &list->entries[i]);
             if (i + 1u < list->count) {
                 memmove(&list->entries[i], &list->entries[i + 1u],
                         (size_t)(list->count - i - 1u) * sizeof(*list->entries));
@@ -1221,21 +1477,131 @@ SageResult sage_ecs_system_unregister(SageWorld* world,
     return SAGE_ERR_NOT_FOUND;
 }
 
+SageResult sage_ecs_world_set_scheduler(SageWorld* world, const SageEcsScheduler* scheduler) {
+    if (!world) return SAGE_ERR_ARGUMENT;
+    if (world->stepping) return SAGE_ERR_BUSY;
+    if (!scheduler) {
+        world->has_scheduler = 0;
+        memset(&world->scheduler, 0, sizeof(world->scheduler));
+        return SAGE_OK;
+    }
+    if (scheduler->struct_size < sizeof(SageEcsScheduler) || !scheduler->submit ||
+        !scheduler->wait)
+        return SAGE_ERR_ARGUMENT;
+    world->scheduler = *scheduler;
+    world->has_scheduler = 1;
+    return SAGE_OK;
+}
+
+static void run_system(SageSystemRun* run) {
+    const SageWorld* saved_world = tls_access_world;
+    const SageSystemEntry* saved_entry = tls_access_entry;
+    const int declared = run->entry->declared != 0;
+    if (declared) ECS_ATOMIC_ADD32(&run->world->declared_running, 1);
+    tls_access_world = run->world;
+    tls_access_entry = declared ? run->entry : NULL;
+    run->entry->function(run->world, &run->context, run->entry->user_data);
+    tls_access_world = saved_world;
+    tls_access_entry = saved_entry;
+    if (declared) ECS_ATOMIC_ADD32(&run->world->declared_running, (uint32_t)-1);
+}
+
+static SageResult run_system_task(void* arg) {
+    run_system((SageSystemRun*)arg);
+    return SAGE_OK;
+}
+
+static SageResult apply_commands(SageWorld* world, SageEcsCommands* commands,
+                                 SageEcsApplyReport* report);
+
+/* Waits for in-flight systems [from, to) in registration order. */
+static void wait_systems(SageWorld* world, uint32_t from, uint32_t to) {
+    uint32_t i;
+    for (i = from; i < to; ++i) {
+        if (world->run_handles[i]) {
+            (void)world->scheduler.wait(world->scheduler.context, world->run_handles[i], NULL);
+            world->run_handles[i] = 0u;
+        }
+    }
+}
+
 static void run_phase(SageWorld* world,
                       SageSystemPhase phase,
                       float delta_seconds,
                       float interpolation) {
     SageSystemList* list = &world->systems[phase];
     SageSystemContext context;
-    uint32_t i;
+    uint32_t i, segment = 0u, in_flight = 0u;
+    int parallel = 0;
 
     context.phase = phase;
     context.delta_seconds = delta_seconds;
     context.interpolation = interpolation;
     context.frame_index = world->frame_index;
     context.simulation_tick = world->simulation_tick;
-    for (i = 0; i < list->count; ++i)
-        list->entries[i].function(world, &context, list->entries[i].user_data);
+    context.commands = NULL;
+    if (!list->count) return;
+
+    if (world->has_scheduler && world->scheduler.concurrency > 1u) {
+        for (i = 0; i < list->count; ++i)
+            if (list->entries[i].declared && !(list->entries[i].flags & SAGE_SYSTEM_EXCLUSIVE))
+                parallel = 1;
+    }
+
+    for (i = 0; i < list->count; ++i) {
+        SageSystemEntry* e = &list->entries[i];
+        SageSystemRun* run = &world->runs[i];
+        run->world = world;
+        run->entry = e;
+        run->context = context;
+        run->context.commands = e->commands;
+        world->run_handles[i] = 0u;
+        if (!parallel) {
+            run_system(run);
+            continue;
+        }
+        if (!e->declared || (e->flags & SAGE_SYSTEM_EXCLUSIVE)) {
+            wait_systems(world, segment, i);
+            in_flight = 0u;
+            run_system(run);
+            segment = i + 1u;
+            continue;
+        }
+        {
+            uint32_t j, dep_count = 0u;
+            SageResult r;
+            for (j = segment; j < i; ++j)
+                if (world->run_handles[j] && systems_conflict(e, &list->entries[j]))
+                    world->run_deps[dep_count++] = world->run_handles[j];
+            r = world->scheduler.submit(world->scheduler.context, run_system_task, run,
+                                        world->run_deps, dep_count, &world->run_handles[i]);
+            if (r != SAGE_OK) {
+                /* Scheduler full: finish what is in flight and run serially. */
+                world->run_handles[i] = 0u;
+                wait_systems(world, segment, i);
+                in_flight = 0u;
+                world->serial_fallbacks++;
+                run_system(run);
+                segment = i + 1u;
+                continue;
+            }
+            in_flight++;
+            if (in_flight > world->concurrent_peak) world->concurrent_peak = in_flight;
+        }
+    }
+    if (parallel) {
+        wait_systems(world, segment, list->count);
+        world->parallel_phases++;
+    }
+
+    /* Deferred structural commands, in registration order. */
+    for (i = 0; i < list->count; ++i) {
+        SageEcsCommands* commands = list->entries[i].commands;
+        if (commands && sage_ecs_commands_count(commands)) {
+            (void)apply_commands(world, commands, NULL);
+            sage_ecs_commands_reset(commands);
+        }
+    }
 }
 
 SageResult sage_ecs_advance(SageWorld* world, float frame_delta_seconds) {
@@ -1303,6 +1669,7 @@ float sage_ecs_interpolation(const SageWorld* world) {
 SageResult sage_ecs_transform_previous_view(SageWorld* world, SageTransformView* out_view) {
     SageComponentPool* pool;
     if (!world || !out_view) return SAGE_ERR_ARGUMENT;
+    if (!access_ok(world, SAGE_ECS_COMPONENT_TRANSFORM, 0)) return SAGE_ERR_BUSY;
     pool = &world->pools[SAGE_POOL_TRANSFORM];
     out_view->entities = pool->shadow ? pool->entities : NULL;
     out_view->components = (SageTransform*)pool->shadow;
@@ -1326,7 +1693,7 @@ float sage_ecs_fixed_step(const SageWorld* world) {
  * S5 deterministic tick snapshots
  * =========================================================================*/
 #define SAGE_ECS_SNAP_MAGIC "SAGEECS1"
-#define SAGE_ECS_SNAP_VERSION 1u
+#define SAGE_ECS_SNAP_VERSION 2u /* M32: extension pools */
 
 typedef struct SnapBuf {
     uint8_t* data;
@@ -1478,6 +1845,18 @@ SageResult sage_ecs_world_snapshot(const SageWorld* world,
         }
     }
 
+    /* M32 extension pools, in registration order. */
+    snap_u32(&b, world->ext_count);
+    for (p = 0u; p < world->ext_count; ++p) {
+        const SageComponentPool* pool = &world->ext_pools[p];
+        snap_u32(&b, world->ext_types[p].size);
+        snap_u32(&b, pool->count);
+        if (pool->count > 0u) {
+            snap_put(&b, pool->entities, (size_t)pool->count * sizeof(SageEntity));
+            snap_put(&b, pool->components, (size_t)pool->count * world->ext_types[p].size);
+        }
+    }
+
     if (b.failed) {
         sage_free(allocator, b.data);
         return SAGE_ERR_NOMEM;
@@ -1543,6 +1922,7 @@ SageResult sage_ecs_world_restore(SageWorld* world, const uint8_t* bytes, size_t
         SageComponentPool* pool = &world->pools[p];
         uint32_t count = read_u32(&r);
         size_t comp_size = pool->component_size;
+        pool->version++;
         if (r.failed || count > max_entities) return SAGE_ERR_ARGUMENT;
         if (count > 0u) {
             const void* ents;
@@ -1648,6 +2028,37 @@ SageResult sage_ecs_world_restore(SageWorld* world, const uint8_t* bytes, size_t
                 meta->ref_capacity = cap;
             }
             meta->refs[meta->ref_count++] = ref;
+        }
+    }
+
+    /* M32 extension pools: the world must have the same registrations. */
+    {
+        uint32_t ext_count = read_u32(&r);
+        if (r.failed || ext_count != world->ext_count) return SAGE_ERR_ARGUMENT;
+        for (p = 0u; p < ext_count; ++p) {
+            SageComponentPool* pool = &world->ext_pools[p];
+            uint32_t elem = read_u32(&r);
+            uint32_t count = read_u32(&r);
+            if (r.failed || elem != world->ext_types[p].size || count > max_entities)
+                return SAGE_ERR_ARGUMENT;
+            pool->version++;
+            if (count > 0u) {
+                const void* ents = snap_read(&r, (size_t)count * sizeof(SageEntity));
+                const void* comps = snap_read(&r, (size_t)count * elem);
+                if (r.failed) return SAGE_ERR_ARGUMENT;
+                if (pool_init(pool, max_entities, elem, &world->allocator) != SAGE_OK)
+                    return SAGE_ERR_NOMEM;
+                memcpy(pool->entities, ents, (size_t)count * sizeof(SageEntity));
+                memcpy(pool->components, comps, (size_t)count * elem);
+                pool->count = count;
+                memset(pool->sparse, 0, ((size_t)max_entities + 1u) * sizeof(uint32_t));
+                for (i = 0u; i < count; ++i)
+                    pool->sparse[SAGE_ENTITY_INDEX(pool->entities[i])] = i + 1u;
+            } else {
+                pool->count = 0u;
+                if (pool->sparse)
+                    memset(pool->sparse, 0, ((size_t)max_entities + 1u) * sizeof(uint32_t));
+            }
         }
     }
     return r.failed ? SAGE_ERR_ARGUMENT : SAGE_OK;
@@ -1856,6 +2267,472 @@ SageResult sage_ecs_pick_ray(const SageWorld* world,
     return SAGE_OK;
 }
 
+/* =========================================================================
+ * M32: generic and extension components
+ * =========================================================================*/
+static const size_t builtin_sizes[SAGE_POOL_COUNT] = {
+    sizeof(SageTransform), sizeof(SageRenderBinding), sizeof(SagePhysicsBody),
+    sizeof(SageAudioTrigger), sizeof(SageHierarchy)
+};
+static const char* const builtin_names[SAGE_POOL_COUNT] = {
+    "transform", "render_binding", "physics_body", "audio_trigger", "hierarchy"
+};
+
+static SageComponentPool* pool_for(const SageWorld* world, uint32_t id, size_t* out_size) {
+    if (id < SAGE_POOL_COUNT) {
+        if (out_size) *out_size = builtin_sizes[id];
+        return (SageComponentPool*)&world->pools[id];
+    }
+    if (id >= SAGE_ECS_COMPONENT_FIRST_EXTENSION &&
+        id - SAGE_ECS_COMPONENT_FIRST_EXTENSION < world->ext_count) {
+        uint32_t k = id - SAGE_ECS_COMPONENT_FIRST_EXTENSION;
+        if (out_size) *out_size = world->ext_types[k].size;
+        return &world->ext_pools[k];
+    }
+    return NULL;
+}
+
+uint32_t sage_ecs_component_size(const SageWorld* world, uint32_t component) {
+    size_t size = 0u;
+    if (!world || !pool_for(world, component, &size)) return 0u;
+    return (uint32_t)size;
+}
+
+uint32_t sage_ecs_component_find(const SageWorld* world, const char* name) {
+    uint32_t i;
+    if (!world || !name) return SAGE_ECS_COMPONENT_INVALID;
+    for (i = 0u; i < SAGE_POOL_COUNT; ++i)
+        if (strcmp(builtin_names[i], name) == 0) return i;
+    for (i = 0u; i < world->ext_count; ++i)
+        if (strcmp(world->ext_types[i].name, name) == 0)
+            return SAGE_ECS_COMPONENT_FIRST_EXTENSION + i;
+    return SAGE_ECS_COMPONENT_INVALID;
+}
+
+SageResult sage_ecs_component_register(SageWorld* world, const SageComponentDesc* desc,
+                                       uint32_t* out_id) {
+    uint32_t alignment, k;
+    size_t name_len;
+    char* name;
+    if (!world || !desc || !out_id || desc->struct_size < sizeof(SageComponentDesc) ||
+        !desc->name || !desc->name[0] || desc->flags || desc->size == 0u || desc->size > 65536u)
+        return SAGE_ERR_ARGUMENT;
+    alignment = desc->alignment ? desc->alignment : 8u;
+    if (alignment > 16u || (alignment & (alignment - 1u)) || desc->size % alignment)
+        return SAGE_ERR_ARGUMENT;
+    if (world->stepping) return SAGE_ERR_BUSY;
+    if (sage_ecs_component_find(world, desc->name) != SAGE_ECS_COMPONENT_INVALID)
+        return SAGE_ERR_ARGUMENT;
+    if (SAGE_ECS_COMPONENT_FIRST_EXTENSION + world->ext_count >= SAGE_ECS_MAX_COMPONENT_TYPES)
+        return SAGE_ERR_LIMIT;
+    if (world->ext_count == world->ext_capacity) {
+        uint32_t cap = world->ext_capacity ? world->ext_capacity * 2u : 8u;
+        SageComponentPool* pools = (SageComponentPool*)sage_realloc(
+            &world->allocator, world->ext_pools, (size_t)cap * sizeof(*pools));
+        SageExtComponent* types;
+        if (!pools) return SAGE_ERR_NOMEM;
+        world->ext_pools = pools;
+        types = (SageExtComponent*)sage_realloc(&world->allocator, world->ext_types,
+                                                (size_t)cap * sizeof(*types));
+        if (!types) return SAGE_ERR_NOMEM;
+        world->ext_types = types;
+        world->ext_capacity = cap;
+    }
+    name_len = strlen(desc->name);
+    name = (char*)sage_alloc(&world->allocator, name_len + 1u);
+    if (!name) return SAGE_ERR_NOMEM;
+    memcpy(name, desc->name, name_len + 1u);
+    k = world->ext_count++;
+    memset(&world->ext_pools[k], 0, sizeof(world->ext_pools[k]));
+    world->ext_types[k].name = name;
+    world->ext_types[k].size = desc->size;
+    world->ext_types[k].stride = desc->size;
+    *out_id = SAGE_ECS_COMPONENT_FIRST_EXTENSION + k;
+    return SAGE_OK;
+}
+
+SageResult sage_ecs_component_set(SageWorld* world, SageEntity entity, uint32_t component,
+                                  const void* data) {
+    SageComponentPool* pool;
+    size_t size = 0u;
+    if (!world || !data) return SAGE_ERR_ARGUMENT;
+    pool = pool_for(world, component, &size);
+    if (!pool || component == SAGE_ECS_COMPONENT_HIERARCHY) return SAGE_ERR_ARGUMENT;
+    if (!access_ok(world, component, 1)) return SAGE_ERR_BUSY;
+    if (!world_entity_valid(world, entity)) return SAGE_ERR_INVALID_ENTITY;
+    return pool_set(pool, world->max_entities, entity, data, size, world->stepping,
+                    &world->allocator);
+}
+
+const void* sage_ecs_component_get(const SageWorld* world, SageEntity entity,
+                                   uint32_t component) {
+    SageComponentPool* pool;
+    if (!world) return NULL;
+    pool = pool_for(world, component, NULL);
+    if (!pool || !world_entity_valid(world, entity)) return NULL;
+    if (!access_ok(world, component, 0)) return NULL;
+    return pool_get(pool, entity);
+}
+
+void* sage_ecs_component_get_mut(SageWorld* world, SageEntity entity, uint32_t component) {
+    SageComponentPool* pool;
+    uint32_t dense;
+    if (!world) return NULL;
+    pool = pool_for(world, component, NULL);
+    if (!pool || component == SAGE_ECS_COMPONENT_HIERARCHY ||
+        !world_entity_valid(world, entity))
+        return NULL;
+    if (!access_ok(world, component, 1)) return NULL;
+    dense = pool_dense_index(pool, entity);
+    return dense == UINT32_MAX ? NULL : pool_slot(pool->components, pool, dense);
+}
+
+SageResult sage_ecs_component_remove(SageWorld* world, SageEntity entity, uint32_t component) {
+    SageComponentPool* pool;
+    if (!world) return SAGE_ERR_ARGUMENT;
+    pool = pool_for(world, component, NULL);
+    if (!pool || component == SAGE_ECS_COMPONENT_HIERARCHY) return SAGE_ERR_ARGUMENT;
+    if (!access_ok(world, component, 1)) return SAGE_ERR_BUSY;
+    if (!world_entity_valid(world, entity)) return SAGE_ERR_INVALID_ENTITY;
+    return pool_remove(pool, entity, world->stepping);
+}
+
+SageResult sage_ecs_component_view(SageWorld* world, uint32_t component,
+                                   SageComponentView* out_view) {
+    SageComponentPool* pool;
+    size_t size = 0u;
+    if (!world || !out_view) return SAGE_ERR_ARGUMENT;
+    pool = pool_for(world, component, &size);
+    if (!pool) return SAGE_ERR_ARGUMENT;
+    if (!access_ok(world, component, 0)) return SAGE_ERR_BUSY;
+    out_view->entities = pool->components ? pool->entities : NULL;
+    out_view->components = pool->components;
+    out_view->count = pool->components ? pool->count : 0u;
+    out_view->stride = (uint32_t)size;
+    out_view->version = pool->version;
+    return SAGE_OK;
+}
+
+uint64_t sage_ecs_component_version(const SageWorld* world, uint32_t component) {
+    const SageComponentPool* pool = world ? pool_for(world, component, NULL) : NULL;
+    return pool ? pool->version : 0u;
+}
+
+uint32_t sage_ecs_component_snapshot(const SageWorld* world, uint32_t component,
+                                     SageEntity* out_entities, uint32_t capacity) {
+    const SageComponentPool* pool = world ? pool_for(world, component, NULL) : NULL;
+    uint32_t n;
+    if (!pool || !pool->components) return 0u;
+    n = pool->count < capacity ? pool->count : capacity;
+    if (out_entities && n) memcpy(out_entities, pool->entities, (size_t)n * sizeof(SageEntity));
+    return pool->count;
+}
+
+/* =========================================================================
+ * M32: deferred structural command buffers
+ * =========================================================================*/
+enum { CMD_CREATE = 1, CMD_DESTROY, CMD_SET, CMD_REMOVE, CMD_PARENT };
+
+typedef struct SageCmdHeader {
+    uint32_t op;
+    uint32_t component;
+    uint32_t size;   /* Payload bytes */
+    SageEntity entity;
+    SageEntity other;
+    uint32_t reserved;
+} SageCmdHeader;
+
+struct SageEcsCommands {
+    SageAllocator allocator;
+    uint8_t* data;
+    size_t size, capacity, max_bytes;
+    uint32_t count, creates;
+    SageEntity* resolved;
+    uint32_t resolved_count;
+    int applied;
+};
+
+static size_t cmd_align8(size_t n) {
+    return (n + 7u) & ~(size_t)7u;
+}
+
+SageEcsCommands* sage_ecs_commands_create(const SageAllocator* allocator, size_t max_bytes) {
+    SageAllocator a = (allocator && allocator->alloc && allocator->realloc && allocator->free)
+                          ? *allocator : sage_allocator_default();
+    SageEcsCommands* c = (SageEcsCommands*)sage_calloc(&a, 1u, sizeof(*c));
+    if (!c) return NULL;
+    c->allocator = a;
+    c->max_bytes = max_bytes;
+    return c;
+}
+
+void sage_ecs_commands_destroy(SageEcsCommands* c) {
+    SageAllocator a;
+    if (!c) return;
+    a = c->allocator;
+    sage_free(&a, c->data);
+    sage_free(&a, c->resolved);
+    sage_free(&a, c);
+}
+
+void sage_ecs_commands_reset(SageEcsCommands* c) {
+    if (!c) return;
+    c->size = 0u;
+    c->count = 0u;
+    c->creates = 0u;
+    c->resolved_count = 0u;
+    c->applied = 0;
+}
+
+uint32_t sage_ecs_commands_count(const SageEcsCommands* c) {
+    return c ? c->count : 0u;
+}
+
+size_t sage_ecs_commands_bytes(const SageEcsCommands* c) {
+    return c ? c->size : 0u;
+}
+
+static SageResult cmd_push(SageEcsCommands* c, uint32_t op, SageEntity entity,
+                           SageEntity other, uint32_t component, const void* data,
+                           uint32_t size) {
+    size_t need = sizeof(SageCmdHeader) + cmd_align8(size);
+    SageCmdHeader h;
+    if (!c) return SAGE_ERR_ARGUMENT;
+    if (c->applied) return SAGE_ERR_BUSY;
+    if (c->max_bytes && c->size + need > c->max_bytes) return SAGE_ERR_LIMIT;
+    if (c->size + need > c->capacity) {
+        size_t cap = c->capacity ? c->capacity * 2u : 1024u;
+        uint8_t* grown;
+        while (cap < c->size + need) cap *= 2u;
+        if (c->max_bytes && cap > c->max_bytes) cap = c->max_bytes;
+        grown = (uint8_t*)sage_realloc(&c->allocator, c->data, cap);
+        if (!grown) return SAGE_ERR_NOMEM;
+        c->data = grown;
+        c->capacity = cap;
+    }
+    memset(&h, 0, sizeof(h));
+    h.op = op;
+    h.component = component;
+    h.size = size;
+    h.entity = entity;
+    h.other = other;
+    memcpy(c->data + c->size, &h, sizeof(h));
+    if (size) memcpy(c->data + c->size + sizeof(h), data, size);
+    c->size += need;
+    c->count++;
+    return SAGE_OK;
+}
+
+static int cmd_target_ok(const SageEcsCommands* c, SageEntity e) {
+    if (e == SAGE_NULL_ENTITY) return 0;
+    if (SAGE_ECS_ENTITY_IS_PENDING(e)) return SAGE_ENTITY_INDEX(e) <= c->creates;
+    return 1;
+}
+
+SageEntity sage_ecs_cmd_create(SageEcsCommands* c) {
+    SageEntity pending;
+    if (!c || c->creates >= SAGE_ENTITY_INDEX_MASK) return SAGE_NULL_ENTITY;
+    pending = (SageEntity)(c->creates + 1u);
+    if (cmd_push(c, CMD_CREATE, pending, SAGE_NULL_ENTITY, 0u, NULL, 0u) != SAGE_OK)
+        return SAGE_NULL_ENTITY;
+    c->creates++;
+    return pending;
+}
+
+SageResult sage_ecs_cmd_destroy(SageEcsCommands* c, SageEntity e) {
+    if (!c || !cmd_target_ok(c, e)) return SAGE_ERR_ARGUMENT;
+    return cmd_push(c, CMD_DESTROY, e, SAGE_NULL_ENTITY, 0u, NULL, 0u);
+}
+
+SageResult sage_ecs_cmd_set(SageEcsCommands* c, SageEntity e, uint32_t component,
+                            const void* data, uint32_t size) {
+    if (!c || !data || !size || size > 65536u || !cmd_target_ok(c, e) ||
+        component == SAGE_ECS_COMPONENT_HIERARCHY)
+        return SAGE_ERR_ARGUMENT;
+    return cmd_push(c, CMD_SET, e, SAGE_NULL_ENTITY, component, data, size);
+}
+
+SageResult sage_ecs_cmd_remove(SageEcsCommands* c, SageEntity e, uint32_t component) {
+    if (!c || !cmd_target_ok(c, e) || component == SAGE_ECS_COMPONENT_HIERARCHY)
+        return SAGE_ERR_ARGUMENT;
+    return cmd_push(c, CMD_REMOVE, e, SAGE_NULL_ENTITY, component, NULL, 0u);
+}
+
+SageResult sage_ecs_cmd_set_parent(SageEcsCommands* c, SageEntity e, SageEntity parent) {
+    if (!c || !cmd_target_ok(c, e) || (parent && !cmd_target_ok(c, parent)))
+        return SAGE_ERR_ARGUMENT;
+    return cmd_push(c, CMD_PARENT, e, parent, 0u, NULL, 0u);
+}
+
+SageEntity sage_ecs_commands_resolve(const SageEcsCommands* c, SageEntity pending) {
+    uint32_t ordinal;
+    if (!c || !c->applied) return SAGE_NULL_ENTITY;
+    if (!SAGE_ECS_ENTITY_IS_PENDING(pending)) return pending;
+    ordinal = SAGE_ENTITY_INDEX(pending);
+    if (ordinal == 0u || ordinal > c->resolved_count) return SAGE_NULL_ENTITY;
+    return c->resolved[ordinal - 1u];
+}
+
+static SageEntity cmd_resolve(const SageEcsCommands* c, SageEntity e) {
+    if (!SAGE_ECS_ENTITY_IS_PENDING(e)) return e;
+    return c->resolved[SAGE_ENTITY_INDEX(e) - 1u];
+}
+
+static SageResult apply_commands(SageWorld* world, SageEcsCommands* c,
+                                 SageEcsApplyReport* out) {
+    SageEcsApplyReport report;
+    size_t at;
+    uint32_t i;
+    int saved_stepping;
+
+    memset(&report, 0, sizeof(report));
+    report.struct_size = (uint32_t)sizeof(report);
+    report.first_error = SAGE_OK;
+    if (!world || !c) return SAGE_ERR_ARGUMENT;
+    if (c->applied) return SAGE_ERR_ARGUMENT;
+
+    /* Preflight: nothing changes unless every command is well formed and
+     * every create has a slot. */
+    for (at = 0u; at < c->size;) {
+        SageCmdHeader h;
+        memcpy(&h, c->data + at, sizeof(h));
+        if (h.op == CMD_SET || h.op == CMD_REMOVE) {
+            size_t size = 0u;
+            if (!pool_for(world, h.component, &size) ||
+                h.component == SAGE_ECS_COMPONENT_HIERARCHY ||
+                (h.op == CMD_SET && size != h.size))
+                return SAGE_ERR_ARGUMENT;
+        }
+        at += sizeof(h) + cmd_align8(h.size);
+    }
+    if (c->creates > world->free_count) return SAGE_ERR_LIMIT;
+    if (c->creates) {
+        SageEntity* resolved = (SageEntity*)sage_realloc(&c->allocator, c->resolved,
+                                                         (size_t)c->creates * sizeof(SageEntity));
+        if (!resolved) return SAGE_ERR_NOMEM;
+        c->resolved = resolved;
+        for (i = 0u; i < c->creates; ++i) c->resolved[i] = SAGE_NULL_ENTITY;
+    }
+    c->resolved_count = c->creates;
+
+    saved_stepping = world->stepping;
+    world->stepping = 0;
+    for (at = 0u; at < c->size;) {
+        SageCmdHeader h;
+        const void* payload = c->data + at + sizeof(SageCmdHeader);
+        SageEntity e;
+        SageResult r = SAGE_OK;
+        int stale = 0;
+        memcpy(&h, c->data + at, sizeof(h));
+        at += sizeof(h) + cmd_align8(h.size);
+        if (h.op == CMD_CREATE) {
+            e = sage_ecs_entity_create(world);
+            c->resolved[SAGE_ENTITY_INDEX(h.entity) - 1u] = e;
+            if (e) report.created++;
+            else r = SAGE_ERR_LIMIT;
+        } else {
+            e = cmd_resolve(c, h.entity);
+            if (!world_entity_valid(world, e)) {
+                stale = 1;
+            } else if (h.op == CMD_DESTROY) {
+                r = sage_ecs_entity_destroy(world, e);
+                if (r == SAGE_OK) report.destroyed++;
+            } else if (h.op == CMD_SET) {
+                r = sage_ecs_component_set(world, e, h.component, payload);
+            } else if (h.op == CMD_REMOVE) {
+                r = sage_ecs_component_remove(world, e, h.component);
+                if (r == SAGE_ERR_NOT_FOUND) {
+                    stale = 1;
+                    r = SAGE_OK;
+                }
+            } else if (h.op == CMD_PARENT) {
+                SageEntity parent = h.other ? cmd_resolve(c, h.other) : SAGE_NULL_ENTITY;
+                if (h.other && !world_entity_valid(world, parent)) stale = 1;
+                else r = sage_ecs_set_parent(world, e, parent);
+            }
+        }
+        if (stale) {
+            report.skipped_stale++;
+        } else if (r != SAGE_OK) {
+            report.failed++;
+            if (report.first_error == SAGE_OK) report.first_error = r;
+        } else {
+            report.applied++;
+        }
+    }
+    world->stepping = saved_stepping;
+    c->applied = 1;
+    world->commands_applied += report.applied;
+    world->commands_skipped += report.skipped_stale;
+    if (out) {
+        uint32_t size = out->struct_size;
+        if (size > sizeof(report) || size < sizeof(uint32_t)) size = (uint32_t)sizeof(report);
+        memcpy(out, &report, size);
+        out->struct_size = size;
+    }
+    return report.first_error;
+}
+
+SageResult sage_ecs_commands_apply(SageWorld* world, SageEcsCommands* commands,
+                                   SageEcsApplyReport* out_report) {
+    if (!world || !commands) return SAGE_ERR_ARGUMENT;
+    if (world->stepping) return SAGE_ERR_BUSY;
+    return apply_commands(world, commands, out_report);
+}
+
+/* =========================================================================
+ * M32: generation policy and statistics
+ * =========================================================================*/
+SageResult sage_ecs_world_set_generation_policy(SageWorld* world, uint32_t policy) {
+    if (!world || policy > SAGE_ECS_GENERATION_RETIRE) return SAGE_ERR_ARGUMENT;
+    if (world->stepping) return SAGE_ERR_BUSY;
+    world->generation_policy = policy;
+    return SAGE_OK;
+}
+
+static uint64_t pool_bytes(const SageComponentPool* pool, uint32_t max_entities) {
+    if (!pool->components) return 0u;
+    return (uint64_t)pool->capacity *
+               (sizeof(SageEntity) + pool->component_size * (pool->shadow ? 2u : 1u)) +
+           ((uint64_t)max_entities + 1u) * sizeof(uint32_t);
+}
+
+SageResult sage_ecs_world_get_stats(const SageWorld* world, SageWorldStats* out) {
+    SageWorldStats st;
+    uint32_t i, p, size;
+    if (!world || !out || out->struct_size < sizeof(uint32_t)) return SAGE_ERR_ARGUMENT;
+    memset(&st, 0, sizeof(st));
+    st.struct_size = (uint32_t)sizeof(st);
+    st.max_entities = world->max_entities;
+    st.live_entities = world->live_entities;
+    st.free_slots = world->free_count;
+    st.retired_slots = world->retired_slots;
+    st.component_types = SAGE_POOL_COUNT + world->ext_count;
+    for (p = 0u; p < SAGE_PHASE_COUNT; ++p) {
+        st.systems += world->systems[p].count;
+        for (i = 0u; i < world->systems[p].count; ++i)
+            st.declared_systems += world->systems[p].entries[i].declared ? 1u : 0u;
+    }
+    for (i = 0u; i < SAGE_POOL_COUNT; ++i)
+        st.component_bytes += pool_bytes(&world->pools[i], world->max_entities);
+    for (i = 0u; i < world->ext_count; ++i)
+        st.component_bytes += pool_bytes(&world->ext_pools[i], world->max_entities);
+#if defined(__clang__) || defined(__GNUC__)
+    st.access_violations = __atomic_load_n(&world->access_violations, __ATOMIC_RELAXED);
+#else
+    st.access_violations = world->access_violations;
+#endif
+    st.commands_applied = world->commands_applied;
+    st.commands_skipped = world->commands_skipped;
+    st.parallel_phases = world->parallel_phases;
+    st.serial_fallbacks = world->serial_fallbacks;
+    st.concurrent_peak = world->concurrent_peak;
+    size = out->struct_size < sizeof(st) ? out->struct_size : (uint32_t)sizeof(st);
+    memcpy(out, &st, size);
+    out->struct_size = size;
+    return SAGE_OK;
+}
+
 const char* sage_ecs_result_string(SageResult result) {
     switch (result) {
         case SAGE_OK: return "ok";
@@ -1869,6 +2746,7 @@ const char* sage_ecs_result_string(SageResult result) {
         case SAGE_ERR_PHYSICS: return "physics operation failed";
         case SAGE_ERR_AUDIO: return "audio operation failed";
         case SAGE_ERR_UNSUPPORTED: return "optional seam not implemented";
+        case SAGE_ERR_CANCELLED: return "cancelled";
         default: return "unknown error";
     }
 }

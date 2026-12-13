@@ -3,6 +3,9 @@
  * SAGE's C-compatible world, component pools, and deterministic frame phases.
  * A world is single-thread owned; borrowed component pointers and views are
  * valid only until a structural change to the corresponding component pool.
+ * M32: systems that declare their component access may run concurrently on a
+ * bound scheduler (sage_jobs_bind_world); structural changes made during
+ * sage_ecs_advance() go through per-system command buffers.
  *
  * Units: positions and dimensions are meters; time is seconds; angles are
  * radians; mass is kilograms. The world is right-handed with +Y up. Quaternions
@@ -47,7 +50,8 @@ typedef enum SageResult {
     SAGE_ERR_RENDER = -7,
     SAGE_ERR_PHYSICS = -8,
     SAGE_ERR_AUDIO = -9,
-    SAGE_ERR_UNSUPPORTED = -10 /* optional seam/hook not implemented (e.g. console) */
+    SAGE_ERR_UNSUPPORTED = -10, /* optional seam/hook not implemented (e.g. console) */
+    SAGE_ERR_CANCELLED = -11    /* M32: work was cancelled before or while running */
 } SageResult;
 
 typedef struct SageWorld SageWorld;
@@ -365,12 +369,19 @@ typedef enum SageSystemPhase {
     SAGE_PHASE_COUNT = 4
 } SageSystemPhase;
 
+typedef struct SageEcsCommands SageEcsCommands;
+
 typedef struct SageSystemContext {
     SageSystemPhase phase;
     float delta_seconds;
     float interpolation;
     uint64_t frame_index;
     uint64_t simulation_tick;
+    /* M32: this system's deferred structural commands. The world applies
+     * every system's buffer after the phase, in registration order, so the
+     * result does not depend on which systems ran concurrently. NULL only if
+     * the buffer could not be allocated. */
+    SageEcsCommands* commands;
 } SageSystemContext;
 
 typedef void (*SageSystemFn)(SageWorld* world,
@@ -419,6 +430,211 @@ float sage_ecs_fixed_step(const SageWorld* world);
 uint64_t sage_ecs_frame_index(const SageWorld* world);
 uint64_t sage_ecs_simulation_tick(const SageWorld* world);
 float sage_ecs_interpolation(const SageWorld* world);
+
+/* =========================================================================
+ * M32: component type ids, extension components and structural versions
+ * =========================================================================*/
+#define SAGE_ECS_ABI_VERSION 2u
+
+enum {
+    SAGE_ECS_COMPONENT_TRANSFORM = 0,
+    SAGE_ECS_COMPONENT_RENDER_BINDING = 1,
+    SAGE_ECS_COMPONENT_PHYSICS_BODY = 2,
+    SAGE_ECS_COMPONENT_AUDIO_TRIGGER = 3,
+    SAGE_ECS_COMPONENT_HIERARCHY = 4, /* Read-only here; use sage_ecs_set_parent */
+    SAGE_ECS_COMPONENT_FIRST_EXTENSION = 16,
+    SAGE_ECS_MAX_COMPONENT_TYPES = 256
+};
+#define SAGE_ECS_COMPONENT_INVALID UINT32_MAX
+
+typedef struct SageComponentDesc {
+    uint32_t struct_size; /* sizeof(SageComponentDesc) */
+    uint32_t size;        /* Bytes, 1..65536; plain data copied with memcpy */
+    uint32_t alignment;   /* Power of two <= 16; 0 selects 8 */
+    uint32_t flags;       /* Reserved, 0 */
+    const char* name;     /* Unique per world; copied */
+} SageComponentDesc;
+
+/*
+ * Registers a plain-data component type (not while advancing). Ids are
+ * assigned in registration order from SAGE_ECS_COMPONENT_FIRST_EXTENSION.
+ * Extension components are removed with their entity and are captured by
+ * world snapshots; restore requires the same registrations in the same order.
+ */
+SageResult sage_ecs_component_register(SageWorld* world, const SageComponentDesc* desc,
+                                       uint32_t* out_id);
+uint32_t sage_ecs_component_find(const SageWorld* world, const char* name);
+/* Element size of a built-in or extension id, 0 if unknown. */
+uint32_t sage_ecs_component_size(const SageWorld* world, uint32_t component);
+
+/* Generic accessors for built-in and extension ids, with the same rules as the
+ * typed functions: adding or removing a component while advancing returns
+ * SAGE_ERR_BUSY, while updating an existing one is allowed. */
+SageResult sage_ecs_component_set(SageWorld* world, SageEntity entity, uint32_t component,
+                                  const void* data);
+const void* sage_ecs_component_get(const SageWorld* world, SageEntity entity,
+                                   uint32_t component);
+void* sage_ecs_component_get_mut(SageWorld* world, SageEntity entity, uint32_t component);
+SageResult sage_ecs_component_remove(SageWorld* world, SageEntity entity, uint32_t component);
+
+typedef struct SageComponentView {
+    const SageEntity* entities;
+    void* components;  /* count elements, stride bytes apart */
+    uint32_t count;
+    uint32_t stride;
+    uint64_t version;  /* Structural version when the view was taken */
+} SageComponentView;
+SageResult sage_ecs_component_view(SageWorld* world, uint32_t component,
+                                   SageComponentView* out_view);
+/*
+ * Structural version of a component pool: it changes whenever an entity gains
+ * or loses the component (and on restore), which is exactly when views of the
+ * pool become invalid. Compare it with SageComponentView.version to detect a
+ * stale view; 0 for unknown ids.
+ */
+uint64_t sage_ecs_component_version(const SageWorld* world, uint32_t component);
+/* Copies the pool's entities (dense order) for iteration that may change
+ * structure; returns the total count, copying at most capacity. */
+uint32_t sage_ecs_component_snapshot(const SageWorld* world, uint32_t component,
+                                     SageEntity* out_entities, uint32_t capacity);
+
+/* =========================================================================
+ * M32: deferred structural commands
+ * =========================================================================*/
+/* A pending entity names an entity a buffer will create. Real entities never
+ * have generation 0, so pending handles cannot be confused with them. */
+#define SAGE_ECS_ENTITY_IS_PENDING(entity) \
+    ((entity) != SAGE_NULL_ENTITY && SAGE_ENTITY_GENERATION(entity) == 0u)
+
+/* Records commands without touching a world; one buffer per thread. Storage
+ * grows through `allocator` up to max_bytes (0 = unbounded); a full buffer
+ * returns SAGE_ERR_LIMIT and records nothing. */
+SageEcsCommands* sage_ecs_commands_create(const struct SageAllocator* allocator,
+                                          size_t max_bytes);
+void sage_ecs_commands_destroy(SageEcsCommands* commands);
+void sage_ecs_commands_reset(SageEcsCommands* commands);
+uint32_t sage_ecs_commands_count(const SageEcsCommands* commands);
+size_t sage_ecs_commands_bytes(const SageEcsCommands* commands);
+
+/* Returns a pending entity, or SAGE_NULL_ENTITY when the buffer is full. */
+SageEntity sage_ecs_cmd_create(SageEcsCommands* commands);
+SageResult sage_ecs_cmd_destroy(SageEcsCommands* commands, SageEntity entity);
+SageResult sage_ecs_cmd_set(SageEcsCommands* commands, SageEntity entity,
+                            uint32_t component, const void* data, uint32_t size);
+SageResult sage_ecs_cmd_remove(SageEcsCommands* commands, SageEntity entity,
+                               uint32_t component);
+SageResult sage_ecs_cmd_set_parent(SageEcsCommands* commands, SageEntity entity,
+                                   SageEntity parent);
+
+typedef struct SageEcsApplyReport {
+    uint32_t struct_size;
+    uint32_t applied;       /* Commands that changed the world */
+    uint32_t created;
+    uint32_t destroyed;
+    uint32_t skipped_stale; /* Target or parent no longer alive: skipped */
+    uint32_t failed;        /* Rejected by the world (first_error says why) */
+    SageResult first_error;
+} SageEcsApplyReport;
+
+/*
+ * Applies the buffer in recording order (not while advancing; systems use
+ * their context buffer instead). Before changing anything it checks that every
+ * component id and size is known and that the world has a free slot for every
+ * create; otherwise it returns SAGE_ERR_ARGUMENT or SAGE_ERR_LIMIT and the
+ * world is unchanged. Commands whose target has died are skipped. A buffer
+ * applies once; reset it to reuse it. Returns SAGE_OK or the first error.
+ */
+SageResult sage_ecs_commands_apply(SageWorld* world, SageEcsCommands* commands,
+                                   SageEcsApplyReport* out_report);
+/* After apply: the real entity a pending entity became (until reset). */
+SageEntity sage_ecs_commands_resolve(const SageEcsCommands* commands, SageEntity pending);
+
+/* =========================================================================
+ * M32: declared system access and parallel phases
+ * =========================================================================*/
+/* A user-defined shared resource (physics world, audio mixer, ...) that is
+ * not a component. Systems conflict on resources exactly as on components. */
+#define SAGE_ECS_RESOURCE(key) (0x80000000u | (uint32_t)(key))
+
+enum {
+    /* Runs alone on the advancing thread, after every earlier system in the
+     * phase has finished. Systems registered with sage_ecs_system_register()
+     * are exclusive. */
+    SAGE_SYSTEM_EXCLUSIVE = 1u << 0
+};
+
+typedef struct SageSystemDesc {
+    uint32_t struct_size; /* sizeof(SageSystemDesc) */
+    uint32_t phase;       /* SageSystemPhase */
+    SageSystemFn function;
+    void* user_data;
+    const char* name;     /* Optional; copied */
+    const uint32_t* reads;  /* Component ids or SAGE_ECS_RESOURCE keys */
+    uint32_t read_count;
+    const uint32_t* writes;
+    uint32_t write_count;
+    uint32_t flags;       /* SAGE_SYSTEM_* */
+    uint32_t reserved;
+} SageSystemDesc;
+
+/*
+ * Registers a system with declared access. With a scheduler bound, two
+ * non-exclusive systems of one phase run concurrently unless one writes
+ * something the other reads or writes; conflicting systems keep registration
+ * order. Inside such a system, component accessors enforce the declaration:
+ * get/view need read or write access, set/get_mut/remove need write access.
+ * An undeclared access returns SAGE_ERR_BUSY (NULL for getters) and is counted
+ * in SageWorldStats.access_violations. A view is checked as a read; writing
+ * through it needs write access by contract. Without a scheduler, systems run
+ * serially in registration order with the same checks.
+ */
+SageResult sage_ecs_system_register_ex(SageWorld* world, const SageSystemDesc* desc);
+
+typedef struct SageEcsScheduler {
+    uint32_t struct_size;
+    uint32_t concurrency; /* Lanes including the advancing thread */
+    void* context;
+    SageResult (*submit)(void* context, SageResult (*function)(void* arg), void* arg,
+                         const uint64_t* dependencies, uint32_t dependency_count,
+                         uint64_t* out_handle);
+    /* Waits for and releases a handle; may run other work meanwhile. */
+    SageResult (*wait)(void* context, uint64_t handle, SageResult* out_result);
+} SageEcsScheduler;
+/* Normally set through sage_jobs_bind_world(). NULL restores serial phases.
+ * A full scheduler makes the phase fall back to serial execution. */
+SageResult sage_ecs_world_set_scheduler(SageWorld* world, const SageEcsScheduler* scheduler);
+
+/* =========================================================================
+ * M32: generation policy and world statistics
+ * =========================================================================*/
+typedef enum SageEntityGenerationPolicy {
+    /* Default: a slot's 12-bit generation wraps from 4095 to 1, so a handle
+     * held across 4095 reuses of its slot can alias a newer entity. */
+    SAGE_ECS_GENERATION_WRAP = 0,
+    /* A slot whose generation is exhausted is retired, never reused, so a
+     * stale handle can never alias. Capacity shrinks by one per retirement. */
+    SAGE_ECS_GENERATION_RETIRE = 1
+} SageEntityGenerationPolicy;
+SageResult sage_ecs_world_set_generation_policy(SageWorld* world, uint32_t policy);
+
+typedef struct SageWorldStats {
+    uint32_t struct_size;
+    uint32_t max_entities;
+    uint32_t live_entities;
+    uint32_t free_slots;
+    uint32_t retired_slots;
+    uint32_t component_types;  /* Built-in plus registered */
+    uint32_t systems;
+    uint32_t declared_systems;
+    uint64_t component_bytes;  /* Pool storage currently allocated */
+    uint64_t access_violations;
+    uint64_t commands_applied;
+    uint64_t commands_skipped;
+    uint64_t parallel_phases;  /* Phase runs that used the scheduler */
+    uint64_t serial_fallbacks; /* Phase runs the scheduler could not accept */
+    uint64_t concurrent_peak;  /* Most systems in flight at once */
+} SageWorldStats;
+SageResult sage_ecs_world_get_stats(const SageWorld* world, SageWorldStats* out_stats);
 
 const char* sage_ecs_result_string(SageResult result);
 

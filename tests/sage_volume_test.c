@@ -367,9 +367,12 @@ static int test_async(void) {
                 pthread_cond_wait(&gate.cond, &gate.mutex);
             pthread_mutex_unlock(&gate.mutex);
             CHECK(sage_volume_poll(p) == SAGE_ERR_BUSY);
-            uint64_t untouched = 99;
-            CHECK(sage_jobs_dispatch(jobs, noop, NULL, &untouched) == SAGE_ERR_BUSY &&
-                  untouched == 99);
+            /* M32: the blocked seek no longer owns the pool; unrelated work
+             * dispatched meanwhile completes while the seek is still gated. */
+            uint64_t unrelated = 0;
+            CHECK(sage_jobs_dispatch(jobs, noop, NULL, &unrelated) == SAGE_OK && unrelated);
+            CHECK(sage_jobs_wait(jobs, unrelated) == SAGE_OK);
+            CHECK(sage_volume_poll(p) == SAGE_ERR_BUSY);
         }
         for (int i = 0; i < 100; ++i) {
             SageVolumeInfo info;

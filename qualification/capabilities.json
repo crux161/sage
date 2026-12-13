@@ -77,14 +77,19 @@
         "src/sage_ecs.c"
       ],
       "tests": [
-        "sage_ecs_test"
+        "sage_ecs_test",
+        "sage_m32_test",
+        "sage_m32_bench_smoke"
       ],
       "native_case": "ctest.cpu",
       "limits": {
         "production_qualified": false,
         "evidence_scope": "registered tests and declared fixtures only"
       },
-      "gaps": []
+      "gaps": [
+        "Parallel phases schedule whole systems from declared access; there is no intra-system chunking or archetype storage. Undeclared (legacy) systems run as exclusive barriers.",
+        "Access enforcement covers the generic component API and built-in transform/hierarchy accessors; typed legacy getters for render/physics/audio components are not access-checked."
+      ]
     },
     {
       "id": "sage_jobs.cpu",
@@ -102,14 +107,19 @@
       ],
       "tests": [
         "sage_platform_test",
-        "sage_m31_test"
+        "sage_m31_test",
+        "sage_m32_test",
+        "sage_m32_bench_smoke"
       ],
       "native_case": "ctest.cpu",
       "limits": {
         "production_qualified": false,
         "evidence_scope": "registered tests and declared fixtures only"
       },
-      "gaps": []
+      "gaps": [
+        "M32 scheduler: scaling measured on one Apple M4 Pro host and under KUMO QEMU emulation only; no physical KUMO/RK3588 or large-core-count (>14 thread) run.",
+        "Waits help by running other ready tasks on the waiting thread (bounded to 32 nested helps); a long-running helped task can delay the waiter. No work stealing or per-worker deques: one mutex guards scheduling."
+      ]
     },
     {
       "id": "sage_profile.cpu",
@@ -617,14 +627,18 @@
         "src/sage_stream.c"
       ],
       "tests": [
-        "sage_stream_test"
+        "sage_stream_test",
+        "sage_m32_test",
+        "sage_m32_bench_smoke"
       ],
       "native_case": "ctest.cpu",
       "limits": {
         "production_qualified": false,
         "evidence_scope": "registered tests and declared fixtures only"
       },
-      "gaps": []
+      "gaps": [
+        "Async preparation runs on sage_jobs workers; there is no asynchronous file I/O or decompression path (cells are procedural or provider-generated), and GPU uploads remain main-thread."
+      ]
     },
     {
       "id": "sage_ai.cpu",
@@ -1881,7 +1895,7 @@
     },
     {
       "milestone": "M32",
-      "claim": "planned",
+      "claim": "scoped implementation complete",
       "evidence": "docs/ROADMAP.md",
       "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
     },
@@ -2065,6 +2079,7 @@
     "GPU clock calibration (durations have CPU anchors and uncertainty)"
   ],
   "audit_notes": [
+    "M32 (scheduler, ECS access/commands, async streaming) is registered against sage_m32_test and sage_m32_bench_smoke; its revision qualification awaits the next clean-checkout capture. KUMO evidence is QEMU emulation and cross-compilation, not physical hardware.",
     "M28 was committed after the M31 clean-checkout run; it is registered as integrated, and its revision qualification awaits the next clean-checkout capture.",
     "M30 historical MoltenVK driver label was inferred, not measured. M31 records raw properties from the actual Vulkan device; historical performance evidence is retained without retroactively assigning a driver."
   ]

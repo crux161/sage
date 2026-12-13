@@ -179,11 +179,37 @@ static void prepare_jobs_parallel(uint32_t begin_i, uint32_t end_i, uint32_t tid
 /* =========================================================================
  * SageStreamWorld Lifecycle & Streaming Update
  * =========================================================================*/
+typedef struct PendingCoord { int32_t cx, cz, dist2; } PendingCoord;
+
+/* M32 props beyond the inline SageWorldCell.props array */
+typedef struct SlotProps {
+    SageCellProp* props; /* All props of the cell once it overflows */
+    uint32_t count, capacity;
+} SlotProps;
+
+/* M32 asynchronous preparation slot */
+enum { ASYNC_FREE = 0, ASYNC_IN_FLIGHT, ASYNC_READY };
+typedef struct AsyncPrep {
+    CellPrepJob job;
+    SageTaskHandle task;
+    int32_t dist2;
+    int state;
+} AsyncPrep;
+
 struct SageStreamWorld {
     SageAllocator allocator;
     SageStreamConfig cfg;
-    SageWorldCell slots[SAGE_STREAM_MAX_RESIDENT_CELLS];
-    int slot_used[SAGE_STREAM_MAX_RESIDENT_CELLS];
+    SageWorldCell* slots;   /* slot_capacity entries */
+    int* slot_used;
+    SlotProps* slot_props;
+    uint32_t slot_capacity;
+    PendingCoord* missing;  /* (2 * load_radius + 1)^2 entries */
+    uint32_t missing_capacity;
+    CellPrepJob* sync_jobs; /* max_commits_per_frame entries */
+    AsyncPrep* async;
+    uint32_t async_capacity;
+    SageStreamAsyncConfig async_cfg;
+    SageStreamAsyncStats async_stats;
     uint64_t frame_counter;
     SageStreamStats stats;
     SageStreamCellProviderFn cell_provider;
@@ -217,10 +243,31 @@ SageStreamWorld* sage_stream_create(const SageStreamConfig* config,
     sw->allocator = alloc;
     sw->cfg = config ? *config : sage_stream_config_default();
     if (sw->cfg.cell_size_m < 16.0f) sw->cfg.cell_size_m = 128.0f;
-    if (sw->cfg.max_resident_cells == 0u || sw->cfg.max_resident_cells > SAGE_STREAM_MAX_RESIDENT_CELLS) {
+    if (sw->cfg.max_resident_cells == 0u ||
+        sw->cfg.max_resident_cells > SAGE_STREAM_RESIDENT_CELLS_LIMIT) {
         sw->cfg.max_resident_cells = 25u;
     }
+    if (sw->cfg.load_radius_cells < 0) sw->cfg.load_radius_cells = 0;
+    if (sw->cfg.load_radius_cells > SAGE_STREAM_LOAD_RADIUS_LIMIT)
+        sw->cfg.load_radius_cells = SAGE_STREAM_LOAD_RADIUS_LIMIT;
     if (sw->cfg.max_commits_per_frame == 0u) sw->cfg.max_commits_per_frame = 1u;
+    if (sw->cfg.max_commits_per_frame > sw->cfg.max_resident_cells)
+        sw->cfg.max_commits_per_frame = sw->cfg.max_resident_cells;
+    {
+        uint32_t side = 2u * (uint32_t)sw->cfg.load_radius_cells + 1u;
+        sw->slot_capacity = sw->cfg.max_resident_cells;
+        sw->missing_capacity = side * side;
+        sw->slots = (SageWorldCell*)sage_calloc(&alloc, sw->slot_capacity, sizeof(*sw->slots));
+        sw->slot_used = (int*)sage_calloc(&alloc, sw->slot_capacity, sizeof(*sw->slot_used));
+        sw->slot_props = (SlotProps*)sage_calloc(&alloc, sw->slot_capacity, sizeof(*sw->slot_props));
+        sw->missing = (PendingCoord*)sage_calloc(&alloc, sw->missing_capacity, sizeof(*sw->missing));
+        sw->sync_jobs = (CellPrepJob*)sage_calloc(&alloc, sw->cfg.max_commits_per_frame,
+                                                  sizeof(*sw->sync_jobs));
+        if (!sw->slots || !sw->slot_used || !sw->slot_props || !sw->missing || !sw->sync_jobs) {
+            sage_stream_destroy(sw);
+            return NULL;
+        }
+    }
     return sw;
 }
 
@@ -304,23 +351,52 @@ static void evict_slot(SageStreamWorld* sw, uint32_t idx) {
         c->subpack_mounted = 0;
     }
 
+    sage_free(&sw->allocator, sw->slot_props[idx].props);
+    memset(&sw->slot_props[idx], 0, sizeof(sw->slot_props[idx]));
     memset(c, 0, sizeof(*c));
     sw->slot_used[idx] = 0;
     if (sw->stats.resident_cells > 0u) sw->stats.resident_cells--;
     sw->stats.total_evictions++;
 }
 
+static void discard_job(SageStreamWorld* sw, CellPrepJob* job) {
+    if (job->prepared.has_sdf) sage_rt_sdf_destroy(&job->prepared.sdf);
+    job->prepared.has_sdf = 0;
+    sage_free(&sw->allocator, job->mesh_verts);
+    sage_free(&sw->allocator, job->mesh_inds);
+    job->mesh_verts = NULL;
+    job->mesh_inds = NULL;
+    job->valid = 0;
+}
+
 void sage_stream_destroy(SageStreamWorld* sw) {
     if (!sw) return;
-    for (uint32_t i = 0u; i < SAGE_STREAM_MAX_RESIDENT_CELLS; ++i) {
+    /* Shutdown: cancel queued preparation and wait for running preparation
+     * before releasing anything it writes. */
+    for (uint32_t i = 0u; i < sw->async_capacity; ++i) {
+        AsyncPrep* a = &sw->async[i];
+        if (a->state == ASYNC_IN_FLIGHT) {
+            (void)sage_jobs_task_cancel(sw->cfg.job_pool, a->task);
+            (void)sage_jobs_task_wait(sw->cfg.job_pool, a->task, NULL);
+        }
+        if (a->state != ASYNC_FREE) discard_job(sw, &a->job);
+        a->state = ASYNC_FREE;
+    }
+    for (uint32_t i = 0u; sw->slot_used && i < sw->slot_capacity; ++i) {
         if (sw->slot_used[i]) evict_slot(sw, i);
     }
     SageAllocator alloc = sw->allocator;
+    sage_free(&alloc, sw->async);
+    sage_free(&alloc, sw->sync_jobs);
+    sage_free(&alloc, sw->missing);
+    sage_free(&alloc, sw->slot_props);
+    sage_free(&alloc, sw->slot_used);
+    sage_free(&alloc, sw->slots);
     sage_free(&alloc, sw);
 }
 
 static int find_slot_index(const SageStreamWorld* sw, int32_t cx, int32_t cz) {
-    for (uint32_t i = 0u; i < SAGE_STREAM_MAX_RESIDENT_CELLS; ++i) {
+    for (uint32_t i = 0u; i < sw->slot_capacity; ++i) {
         if (sw->slot_used[i] && sw->slots[i].cell_x == cx && sw->slots[i].cell_z == cz) {
             return (int)i;
         }
@@ -457,6 +533,242 @@ static void commit_prepared_cell(SageStreamWorld* sw, CellPrepJob* job, uint32_t
     }
 }
 
+static void init_job(SageStreamWorld* sw, CellPrepJob* job, int32_t cx, int32_t cz) {
+    memset(job, 0, sizeof(*job));
+    job->cell_x = cx;
+    job->cell_z = cz;
+    job->cell_size_m = sw->cfg.cell_size_m;
+    job->world_seed = sw->cfg.world_seed;
+    job->build_sdf = sw->cfg.enable_cell_sdf;
+    job->use_provider = (sw->cell_provider != NULL) ? 1 : 0;
+    job->allocator = sw->allocator;
+}
+
+static SageCellProp* slot_props(SageStreamWorld* sw, uint32_t idx, uint32_t* out_count) {
+    SlotProps* sp = &sw->slot_props[idx];
+    if (sp->props) {
+        *out_count = sp->count;
+        return sp->props;
+    }
+    *out_count = sw->slots[idx].prop_count;
+    return sw->slots[idx].props;
+}
+
+static SageResult prepare_task(const SageTaskContext* ctx, void* user) {
+    AsyncPrep* a = (AsyncPrep*)user;
+    if (sage_jobs_task_cancelled(ctx)) return SAGE_ERR_CANCELLED;
+    prepare_cell_data(&a->job);
+    return SAGE_OK;
+}
+
+static int in_flight_index(const SageStreamWorld* sw, int32_t cx, int32_t cz) {
+    for (uint32_t i = 0u; i < sw->async_capacity; ++i) {
+        const AsyncPrep* a = &sw->async[i];
+        if (a->state != ASYNC_FREE && a->job.cell_x == cx && a->job.cell_z == cz) return (int)i;
+    }
+    return -1;
+}
+
+/*
+ * M32 asynchronous streaming: cancel preparation the focus has moved away
+ * from, collect finished preparation, commit at most max_commits_per_frame
+ * cells on this (main) thread nearest first, then submit missing cells as
+ * background tasks nearest first until the in-flight budget or the
+ * scheduler's task table is full.
+ */
+static void stream_update_async(SageStreamWorld* sw, int32_t fcx, int32_t fcz,
+                                const PendingCoord* missing, uint32_t missing_count) {
+    SageJobPool* pool = sw->cfg.job_pool;
+    int32_t evict_r = sw->cfg.load_radius_cells + 1;
+    int32_t near_r = (int32_t)sw->async_cfg.near_radius_cells;
+    uint32_t committed = 0u, pending = 0u;
+
+    for (uint32_t i = 0u; i < sw->async_capacity; ++i) {
+        AsyncPrep* a = &sw->async[i];
+        int32_t dx, dz;
+        if (a->state == ASYNC_FREE) continue;
+        dx = a->job.cell_x - fcx;
+        dz = a->job.cell_z - fcz;
+        a->dist2 = dx * dx + dz * dz;
+        if (abs(dx) > evict_r || abs(dz) > evict_r) {
+            if (a->state == ASYNC_IN_FLIGHT) {
+                (void)sage_jobs_task_cancel(pool, a->task);
+                sw->async_stats.cancel_requests++;
+            } else {
+                discard_job(sw, &a->job);
+                a->state = ASYNC_FREE;
+                sw->async_stats.discarded++;
+                continue;
+            }
+        }
+        if (a->state == ASYNC_IN_FLIGHT) {
+            SageResult result = SAGE_OK;
+            if (sage_jobs_task_poll(pool, a->task, &result) == SAGE_OK) {
+                if (result == SAGE_OK && a->job.valid && abs(dx) <= evict_r && abs(dz) <= evict_r) {
+                    a->state = ASYNC_READY;
+                } else {
+                    discard_job(sw, &a->job);
+                    a->state = ASYNC_FREE;
+                    if (result == SAGE_ERR_CANCELLED) sw->async_stats.cancelled++;
+                    else sw->async_stats.discarded++;
+                }
+            }
+        }
+    }
+
+    while (committed < sw->cfg.max_commits_per_frame) {
+        int best = -1;
+        for (uint32_t i = 0u; i < sw->async_capacity; ++i) {
+            if (sw->async[i].state == ASYNC_READY &&
+                (best < 0 || sw->async[i].dist2 < sw->async[best].dist2))
+                best = (int)i;
+        }
+        if (best < 0) break;
+        {
+            AsyncPrep* a = &sw->async[best];
+            if (find_slot_index(sw, a->job.cell_x, a->job.cell_z) < 0) {
+                int slot = find_free_or_lru_slot(sw, fcx, fcz);
+                if (slot >= 0) {
+                    commit_prepared_cell(sw, &a->job, (uint32_t)slot);
+                    a->job.prepared.has_sdf = 0; /* Ownership moved to the slot */
+                    committed++;
+                    sw->async_stats.committed++;
+                } else {
+                    sw->async_stats.discarded++;
+                }
+            } else {
+                sw->async_stats.discarded++;
+            }
+            discard_job(sw, &a->job);
+            a->state = ASYNC_FREE;
+        }
+    }
+
+    for (uint32_t m = 0u; m < missing_count; ++m) {
+        const PendingCoord* c = &missing[m];
+        int free_index = -1;
+        SageTaskDesc d;
+        AsyncPrep* a;
+        if (find_slot_index(sw, c->cx, c->cz) >= 0 || in_flight_index(sw, c->cx, c->cz) >= 0) {
+            pending++;
+            continue;
+        }
+        for (uint32_t i = 0u; i < sw->async_capacity; ++i) {
+            if (sw->async[i].state == ASYNC_FREE) {
+                free_index = (int)i;
+                break;
+            }
+        }
+        if (free_index < 0) {
+            pending++;
+            continue;
+        }
+        a = &sw->async[free_index];
+        init_job(sw, &a->job, c->cx, c->cz);
+        memset(&d, 0, sizeof(d));
+        d.struct_size = (uint32_t)sizeof(d);
+        d.priority = (abs(c->cx - fcx) <= near_r && abs(c->cz - fcz) <= near_r)
+                         ? sw->async_cfg.near_priority : sw->async_cfg.far_priority;
+        d.function = prepare_task;
+        d.user_data = a;
+        d.name = "stream.prepare";
+        if (sage_jobs_submit(pool, &d, &a->task) != SAGE_OK) {
+            sw->async_stats.rejected++;
+            pending++;
+            break; /* Scheduler full: back off until next update */
+        }
+        a->state = ASYNC_IN_FLIGHT;
+        a->dist2 = c->dist2;
+        sw->async_stats.submitted++;
+        pending++;
+    }
+    sw->stats.loading_cells = pending;
+}
+
+SageResult sage_stream_enable_async(SageStreamWorld* sw, const SageStreamAsyncConfig* config) {
+    SageStreamAsyncConfig c;
+    if (!sw || !sw->cfg.job_pool) return SAGE_ERR_ARGUMENT;
+    if (sw->async) return SAGE_ERR_BUSY;
+    memset(&c, 0, sizeof(c));
+    c.struct_size = (uint32_t)sizeof(c);
+    c.near_radius_cells = 1u;
+    c.near_priority = SAGE_TASK_PRIORITY_NORMAL;
+    c.far_priority = SAGE_TASK_PRIORITY_LOW;
+    if (config) {
+        if (config->struct_size < sizeof(SageStreamAsyncConfig) ||
+            config->near_priority >= SAGE_TASK_PRIORITY_COUNT ||
+            config->far_priority >= SAGE_TASK_PRIORITY_COUNT)
+            return SAGE_ERR_ARGUMENT;
+        c = *config;
+    }
+    if (!c.max_in_flight) c.max_in_flight = 4u * sw->cfg.max_commits_per_frame;
+    if (c.max_in_flight > sw->missing_capacity) c.max_in_flight = sw->missing_capacity;
+    sw->async = (AsyncPrep*)sage_calloc(&sw->allocator, c.max_in_flight, sizeof(*sw->async));
+    if (!sw->async) return SAGE_ERR_NOMEM;
+    sw->async_capacity = c.max_in_flight;
+    sw->async_cfg = c;
+    memset(&sw->async_stats, 0, sizeof(sw->async_stats));
+    sw->async_stats.struct_size = (uint32_t)sizeof(sw->async_stats);
+    return SAGE_OK;
+}
+
+SageResult sage_stream_get_async_stats(const SageStreamWorld* sw, SageStreamAsyncStats* out) {
+    SageStreamAsyncStats st;
+    uint32_t size;
+    if (!sw || !out || out->struct_size < sizeof(uint32_t)) return SAGE_ERR_ARGUMENT;
+    st = sw->async_stats;
+    st.struct_size = (uint32_t)sizeof(st);
+    st.in_flight = 0u;
+    st.ready = 0u;
+    for (uint32_t i = 0u; i < sw->async_capacity; ++i) {
+        if (sw->async[i].state == ASYNC_IN_FLIGHT) st.in_flight++;
+        else if (sw->async[i].state == ASYNC_READY) st.ready++;
+    }
+    size = out->struct_size < sizeof(st) ? out->struct_size : (uint32_t)sizeof(st);
+    memcpy(out, &st, size);
+    out->struct_size = size;
+    return SAGE_OK;
+}
+
+SageResult sage_stream_cell_append_prop(SageStreamWorld* sw, SageWorldCell* cell,
+                                        const SageCellProp* prop) {
+    uint32_t idx;
+    SlotProps* sp;
+    if (!sw || !cell || !prop || cell < sw->slots || cell >= sw->slots + sw->slot_capacity)
+        return SAGE_ERR_ARGUMENT;
+    idx = (uint32_t)(cell - sw->slots);
+    sp = &sw->slot_props[idx];
+    if (!sp->props && cell->prop_count < SAGE_STREAM_MAX_CELL_PROPS) {
+        cell->props[cell->prop_count++] = *prop;
+        return SAGE_OK;
+    }
+    if (sp->count >= SAGE_STREAM_CELL_PROPS_LIMIT) return SAGE_ERR_LIMIT;
+    if (!sp->props || sp->count == sp->capacity) {
+        uint32_t cap = sp->capacity ? sp->capacity * 2u : 2u * SAGE_STREAM_MAX_CELL_PROPS;
+        SageCellProp* grown = (SageCellProp*)sage_realloc(&sw->allocator, sp->props,
+                                                          (size_t)cap * sizeof(*grown));
+        if (!grown) return SAGE_ERR_NOMEM;
+        if (!sp->props) {
+            memcpy(grown, cell->props, (size_t)cell->prop_count * sizeof(*grown));
+            sp->count = cell->prop_count;
+        }
+        sp->props = grown;
+        sp->capacity = cap;
+    }
+    sp->props[sp->count++] = *prop;
+    return SAGE_OK;
+}
+
+const SageCellProp* sage_stream_cell_props(const SageStreamWorld* sw, const SageWorldCell* cell,
+                                           uint32_t* out_count) {
+    uint32_t idx;
+    if (out_count) *out_count = 0u;
+    if (!sw || !cell || !out_count || cell < sw->slots || cell >= sw->slots + sw->slot_capacity)
+        return NULL;
+    idx = (uint32_t)(cell - sw->slots);
+    return slot_props((SageStreamWorld*)sw, idx, out_count);
+}
+
 void sage_stream_update(SageStreamWorld* sw,
                         const float focus_pos[3],
                         const float focus_vel[3],
@@ -476,7 +788,7 @@ void sage_stream_update(SageStreamWorld* sw,
 
     /* 1. Evict out-of-range cells (beyond load_radius + 1) to keep memory flat! */
     int32_t evict_r = sw->cfg.load_radius_cells + 1;
-    for (uint32_t i = 0u; i < SAGE_STREAM_MAX_RESIDENT_CELLS; ++i) {
+    for (uint32_t i = 0u; i < sw->slot_capacity; ++i) {
         if (!sw->slot_used[i]) continue;
         int32_t dx = abs(sw->slots[i].cell_x - fcx);
         int32_t dz = abs(sw->slots[i].cell_z - fcz);
@@ -487,8 +799,7 @@ void sage_stream_update(SageStreamWorld* sw,
 
     /* 2. Collect missing cells inside load_radius, sorted closest-first */
     int32_t r = sw->cfg.load_radius_cells;
-    typedef struct PendingCoord { int32_t cx, cz, dist2; } PendingCoord;
-    PendingCoord missing[SAGE_STREAM_MAX_RESIDENT_CELLS];
+    PendingCoord* missing = sw->missing;
     uint32_t missing_count = 0u;
 
     for (int32_t dz = -r; dz <= r; ++dz) {
@@ -498,7 +809,7 @@ void sage_stream_update(SageStreamWorld* sw,
             int slot = find_slot_index(sw, cx, cz);
             if (slot >= 0) {
                 sw->slots[slot].last_used_frame = sw->frame_counter;
-            } else if (missing_count < SAGE_STREAM_MAX_RESIDENT_CELLS) {
+            } else if (missing_count < sw->missing_capacity) {
                 missing[missing_count].cx = cx;
                 missing[missing_count].cz = cz;
                 missing[missing_count].dist2 = dx * dx + dz * dz;
@@ -507,7 +818,7 @@ void sage_stream_update(SageStreamWorld* sw,
         }
     }
 
-    /* Simple insertion sort by dist2 (at most 49 items) */
+    /* Insertion sort by dist2; stable, so ties keep scan order */
     for (uint32_t i = 1u; i < missing_count; ++i) {
         PendingCoord key = missing[i];
         int j = (int)i - 1;
@@ -518,41 +829,38 @@ void sage_stream_update(SageStreamWorld* sw,
         missing[j + 1] = key;
     }
 
-    /* 3. Prepare up to max_commits_per_frame cells asynchronously on SageJobPool */
-    uint32_t to_load = missing_count;
-    if (to_load > sw->cfg.max_commits_per_frame) to_load = sw->cfg.max_commits_per_frame;
-    sw->stats.loading_cells = (missing_count > to_load) ? (missing_count - to_load) : 0u;
+    /* 3. Prepare cells: background tasks when async is enabled, otherwise up
+     *    to max_commits_per_frame cells in parallel within this call. */
+    if (sw->async) {
+        stream_update_async(sw, fcx, fcz, missing, missing_count);
+    } else {
+        uint32_t to_load = missing_count;
+        if (to_load > sw->cfg.max_commits_per_frame) to_load = sw->cfg.max_commits_per_frame;
+        sw->stats.loading_cells = (missing_count > to_load) ? (missing_count - to_load) : 0u;
 
-    if (to_load > 0u) {
-        CellPrepJob jobs[8];
-        if (to_load > 8u) to_load = 8u;
-        for (uint32_t i = 0u; i < to_load; ++i) {
-            memset(&jobs[i], 0, sizeof(jobs[i]));
-            jobs[i].cell_x = missing[i].cx;
-            jobs[i].cell_z = missing[i].cz;
-            jobs[i].cell_size_m = sw->cfg.cell_size_m;
-            jobs[i].world_seed = sw->cfg.world_seed;
-            jobs[i].build_sdf = sw->cfg.enable_cell_sdf;
-            jobs[i].use_provider = (sw->cell_provider != NULL) ? 1 : 0;
-            jobs[i].allocator = sw->allocator;
-        }
-        if (sw->cfg.job_pool && to_load > 1u) {
-            sage_jobs_parallel_for(sw->cfg.job_pool, to_load, 1u, prepare_jobs_parallel, jobs);
-        } else {
-            prepare_jobs_parallel(0u, to_load, 0u, jobs);
-        }
-
-        for (uint32_t i = 0u; i < to_load; ++i) {
-            if (jobs[i].valid) {
-                int slot = find_free_or_lru_slot(sw, fcx, fcz);
-                if (slot >= 0) {
-                    commit_prepared_cell(sw, &jobs[i], (uint32_t)slot);
-                } else if (jobs[i].prepared.has_sdf) {
-                    sage_rt_sdf_destroy(&jobs[i].prepared.sdf);
-                }
+        if (to_load > 0u) {
+            CellPrepJob* jobs = sw->sync_jobs;
+            for (uint32_t i = 0u; i < to_load; ++i) init_job(sw, &jobs[i], missing[i].cx, missing[i].cz);
+            if (sw->cfg.job_pool && to_load > 1u) {
+                sage_jobs_parallel_for(sw->cfg.job_pool, to_load, 1u, prepare_jobs_parallel, jobs);
+            } else {
+                prepare_jobs_parallel(0u, to_load, 0u, jobs);
             }
-            sage_free(&sw->allocator, jobs[i].mesh_verts);
-            sage_free(&sw->allocator, jobs[i].mesh_inds);
+
+            for (uint32_t i = 0u; i < to_load; ++i) {
+                if (jobs[i].valid) {
+                    int slot = find_free_or_lru_slot(sw, fcx, fcz);
+                    if (slot >= 0) {
+                        commit_prepared_cell(sw, &jobs[i], (uint32_t)slot);
+                    } else if (jobs[i].prepared.has_sdf) {
+                        sage_rt_sdf_destroy(&jobs[i].prepared.sdf);
+                    }
+                }
+                sage_free(&sw->allocator, jobs[i].mesh_verts);
+                sage_free(&sw->allocator, jobs[i].mesh_inds);
+                jobs[i].mesh_verts = NULL;
+                jobs[i].mesh_inds = NULL;
+            }
         }
     }
 
@@ -595,11 +903,12 @@ void sage_stream_submit_render3d(SageStreamWorld* sw,
     }
 
     /* Pass 1: Register large nearby building props as software Hi-Z occluders */
-    for (uint32_t i = 0u; i < SAGE_STREAM_MAX_RESIDENT_CELLS; ++i) {
+    for (uint32_t i = 0u; i < sw->slot_capacity; ++i) {
         if (!sw->slot_used[i]) continue;
-        const SageWorldCell* cell = &sw->slots[i];
-        for (uint32_t p = 0u; p < cell->prop_count; ++p) {
-            const SageCellProp* pr = &cell->props[p];
+        uint32_t prop_count = 0u;
+        const SageCellProp* props = slot_props(sw, i, &prop_count);
+        for (uint32_t p = 0u; p < prop_count; ++p) {
+            const SageCellProp* pr = &props[p];
             if (!pr->is_occluder) continue;
             float mn[3] = { pr->pos[0] - pr->scale[0]*0.5f, pr->pos[1] - pr->scale[1]*0.5f, pr->pos[2] - pr->scale[2]*0.5f };
             float mx[3] = { pr->pos[0] + pr->scale[0]*0.5f, pr->pos[1] + pr->scale[1]*0.5f, pr->pos[2] + pr->scale[2]*0.5f };
@@ -608,7 +917,7 @@ void sage_stream_submit_render3d(SageStreamWorld* sw,
     }
 
     /* Pass 2: Submit visible resident terrain tiles & LOD0..LOD2 props */
-    for (uint32_t i = 0u; i < SAGE_STREAM_MAX_RESIDENT_CELLS; ++i) {
+    for (uint32_t i = 0u; i < sw->slot_capacity; ++i) {
         if (!sw->slot_used[i]) continue;
         SageWorldCell* cell = &sw->slots[i];
         float cmin[3] = { cell->terrain.origin_x, cell->terrain.min_height_m - 1.0f, cell->terrain.origin_z };
@@ -641,8 +950,10 @@ void sage_stream_submit_render3d(SageStreamWorld* sw,
             (void)sage_r3d_submit_mesh(r3d, cell->terrain.render_mesh, &tf, &mat, 0);
         }
 
-        for (uint32_t p = 0u; p < cell->prop_count; ++p) {
-            SageCellProp* pr = &cell->props[p];
+        uint32_t prop_count = 0u;
+        SageCellProp* props = slot_props(sw, i, &prop_count);
+        for (uint32_t p = 0u; p < prop_count; ++p) {
+            SageCellProp* pr = &props[p];
             float mn[3] = { pr->pos[0] - pr->scale[0]*0.5f, pr->pos[1] - pr->scale[1]*0.5f, pr->pos[2] - pr->scale[2]*0.5f };
             float mx[3] = { pr->pos[0] + pr->scale[0]*0.5f, pr->pos[1] + pr->scale[1]*0.5f, pr->pos[2] + pr->scale[2]*0.5f };
             if (!sage_culler_test_aabb(culler, mn, mx)) continue;
@@ -751,7 +1062,7 @@ const SageProbeVolume* sage_stream_find_probe_volume(const SageStreamWorld* sw,
     const SageProbeVolume* best = NULL;
     float best_d2 = 1e30f;
     if (!sw || !pos) return NULL;
-    for (uint32_t i = 0u; i < SAGE_STREAM_MAX_RESIDENT_CELLS; ++i) {
+    for (uint32_t i = 0u; i < sw->slot_capacity; ++i) {
         float d2 = 0.0f;
         if (!sw->slot_used[i] || !sw->slots[i].probe_volume) continue;
         if (probe_volume_contains_pos(sw->slots[i].probe_volume, pos, &d2)) {
@@ -826,7 +1137,7 @@ SageResult sage_stream_sync_water(SageStreamWorld *sw,SageSweWorld *water,double
         const SageWorldCell *cell=sage_stream_find_cell(sw,tile.tile_x,tile.tile_z);
         sage_swe_tile_set_active(water,tile.tile_x,tile.tile_z,cell && cell->state==SAGE_CELL_RESIDENT);
     }
-    for(i=0;i<SAGE_STREAM_MAX_RESIDENT_CELLS;++i) if(sw->slot_used[i]) {
+    for(i=0;i<sw->slot_capacity;++i) if(sw->slot_used[i]) {
         const SageWorldCell *cell=&sw->slots[i];
         if(sage_swe_tile_view(water,cell->cell_x,cell->cell_z,&tile)==SAGE_ERR_NOT_FOUND) {
             SageResult result=sage_terrain_seed_water(&cell->terrain,water,surface);

@@ -32,8 +32,15 @@
 extern "C" {
 #endif
 
-#define SAGE_STREAM_MAX_CELL_PROPS 16u
-#define SAGE_STREAM_MAX_RESIDENT_CELLS 49u
+#define SAGE_STREAM_MAX_CELL_PROPS 16u      /* Inline SageWorldCell.props capacity */
+#define SAGE_STREAM_MAX_RESIDENT_CELLS 49u  /* Pre-M32 resident ceiling (legacy) */
+/* M32: resident cells are allocated per stream world up to this limit, the
+ * load radius up to SAGE_STREAM_LOAD_RADIUS_LIMIT, and props per cell up to
+ * SAGE_STREAM_CELL_PROPS_LIMIT through sage_stream_cell_append_prop(). */
+#define SAGE_STREAM_ABI_VERSION 2u
+#define SAGE_STREAM_RESIDENT_CELLS_LIMIT 4096u
+#define SAGE_STREAM_LOAD_RADIUS_LIMIT 31
+#define SAGE_STREAM_CELL_PROPS_LIMIT 65536u
 #define SAGE_STREAM_MAX_MLO_ROOMS 16u
 #define SAGE_STREAM_MAX_MLO_PORTALS 32u
 #define SAGE_STREAM_TERRAIN_GRID 17u /* 17x17 samples per heightfield tile */
@@ -231,7 +238,7 @@ typedef struct SageStreamConfig {
     float cell_size_m;            /* Default 128.0 m (16x16 = 2.05 km, 32x32 = 4.1 km) */
     int32_t load_radius_cells;    /* Default 2 (5x5 = 25 active cells around camera) */
     int32_t hlod_radius_cells;    /* Default 5 (distant HLOD ring beyond active cells) */
-    uint32_t max_resident_cells;  /* Default 25 (<= SAGE_STREAM_MAX_RESIDENT_CELLS) */
+    uint32_t max_resident_cells;  /* Default 25; up to SAGE_STREAM_RESIDENT_CELLS_LIMIT (M32) */
     uint32_t max_commits_per_frame; /* Default 1 (eliminates frame-time hitches) */
     float lookahead_seconds;      /* Predictive velocity bias, default 1.25 s */
     uint64_t ram_budget_bytes;    /* Default 16 MiB cell data ceiling */
@@ -273,6 +280,57 @@ SageStreamConfig sage_stream_config_default(void);
 SageStreamWorld* sage_stream_create(const SageStreamConfig* config,
                                     const SageAllocator* allocator);
 void sage_stream_destroy(SageStreamWorld* sw);
+
+/* =========================================================================
+ * M32 asynchronous preparation and unbounded cell props
+ * =========================================================================*/
+typedef struct SageStreamAsyncConfig {
+    uint32_t struct_size;       /* sizeof(SageStreamAsyncConfig) */
+    uint32_t max_in_flight;     /* Cells preparing or awaiting commit; 0 = 4 x max_commits */
+    uint32_t near_radius_cells; /* Chebyshev radius that uses near_priority */
+    uint32_t near_priority;     /* SageTaskPriority, default NORMAL */
+    uint32_t far_priority;      /* Default LOW */
+    uint32_t reserved;
+} SageStreamAsyncConfig;
+
+/*
+ * Moves cell preparation onto config.job_pool as background tasks. Each
+ * sage_stream_update() then cancels preparation the focus has left, commits
+ * at most max_commits_per_frame finished cells on the calling thread (the
+ * main-thread budget), nearest first, and submits missing cells nearest first
+ * with near/far priorities until max_in_flight or the scheduler's task table
+ * is reached (backpressure: the rest wait for a later update). Without it,
+ * update prepares and commits synchronously as before. A cell provider still
+ * runs on the calling thread at commit. Destroying the stream cancels and
+ * waits for its preparation. Call once, before the first update.
+ */
+SageResult sage_stream_enable_async(SageStreamWorld* sw, const SageStreamAsyncConfig* config);
+
+typedef struct SageStreamAsyncStats {
+    uint32_t struct_size;
+    uint32_t in_flight;     /* Preparing now */
+    uint32_t ready;         /* Prepared, waiting for a commit budget */
+    uint32_t reserved;
+    uint64_t submitted;
+    uint64_t committed;
+    uint64_t cancel_requests;
+    uint64_t cancelled;     /* Finished cancelled, without being committed */
+    uint64_t discarded;     /* Prepared but out of range by commit time */
+    uint64_t rejected;      /* Submissions refused by a full scheduler */
+} SageStreamAsyncStats;
+SageResult sage_stream_get_async_stats(const SageStreamWorld* sw, SageStreamAsyncStats* out);
+
+/*
+ * Appends a prop to a resident cell (normally from a cell provider). The first
+ * SAGE_STREAM_MAX_CELL_PROPS props fill the inline array, so pre-M32 readers
+ * of SageWorldCell.props keep working; later ones go to stream-owned storage
+ * released with the cell. sage_stream_cell_props() returns every prop of the
+ * cell (the inline array until it overflows).
+ */
+SageResult sage_stream_cell_append_prop(SageStreamWorld* sw, SageWorldCell* cell,
+                                        const SageCellProp* prop);
+const SageCellProp* sage_stream_cell_props(const SageStreamWorld* sw, const SageWorldCell* cell,
+                                           uint32_t* out_count);
 
 /* M29: call after stream_update to seed new terrain water, resume retained
  * tiles and suspend evicted cells. Never reseeds a retained tile. Solver tiles
