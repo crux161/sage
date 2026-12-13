@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[module]
+name = "sage.inventory"
+header = "sage_waka_bindings.h"
+version = 1
+doc = "Transactional gameplay inventory helpers."
+
+[[fn]]
+waka = "has(who: Entity, item: string): boolean"
+c = "sage_waka_inventory_has"
+effect = "read"
+doc = "Check whether an entity holds the named item."
+stability = "preview"
+capability = "inventory.query"
+
+[[fn]]
+waka = "consume(who: Entity, item: string)"
+c = "sage_waka_inventory_consume"
+effect = "write"
+undo = "sage_waka_inventory_undo_consume"
+doc = "Consume one item transactionally; rolled back if a try block fails."
+stability = "preview"
+capability = "inventory.consume"

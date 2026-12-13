@@ -544,6 +544,14 @@ foreach(_luau_rt Luau.VM Luau.Common)
     else()
         target_compile_options(${_luau_rt} PRIVATE /GR- /EHs-c-)
     endif()
+    get_target_property(_luau_inc ${_luau_rt} INTERFACE_INCLUDE_DIRECTORIES)
+    if(_luau_inc)
+        set(_luau_wrapped "")
+        foreach(_d IN LISTS _luau_inc)
+            list(APPEND _luau_wrapped "$<BUILD_INTERFACE:${_d}>")
+        endforeach()
+        set_target_properties(${_luau_rt} PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${_luau_wrapped}")
+    endif()
 endforeach()
 
 add_library(waka_rt STATIC
@@ -639,6 +647,78 @@ target_include_directories(sage_ui PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOUR
 target_compile_features(sage_ui PUBLIC c_std_99)
 set_target_properties(sage_ui PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_ui PUBLIC sage_asset sage_gpu sage_platform sage_ecs)
+
+# ---------------------------------------------------------------------------
+# M36 / W2 + W3 + W4 + W6: First-party Waka bindings codegen & sage_waka runtime
+# ---------------------------------------------------------------------------
+set(SAGE_WAKA_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated/waka")
+set(SAGE_WAKA_GEN_THUNKS "${SAGE_WAKA_GEN_DIR}/sage_thunks.c")
+set(SAGE_WAKA_GEN_CONFORMANCE "${SAGE_WAKA_GEN_DIR}/sage_conformance.c")
+set(SAGE_WAKA_GEN_DIGEST "${SAGE_WAKA_GEN_DIR}/sage.digest.waka")
+set(SAGE_WAKA_GEN_SYMBOLS "${SAGE_WAKA_GEN_DIR}/sage.symbols.json")
+file(GLOB SAGE_WAKA_BINDING_FILES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/bindings/*.wakabind")
+list(SORT SAGE_WAKA_BINDING_FILES)
+
+set(SAGE_FUDE_EXECUTABLE "" CACHE FILEPATH "Optional host fude executable for cross-compilation")
+if(TARGET fude)
+    set(_sage_fude_cmd "$<TARGET_FILE:fude>")
+    set(_sage_fude_dep fude)
+elseif(SAGE_FUDE_EXECUTABLE)
+    set(_sage_fude_cmd "${SAGE_FUDE_EXECUTABLE}")
+    set(_sage_fude_dep "${SAGE_FUDE_EXECUTABLE}")
+else()
+    set(_sage_fude_cmd "")
+    set(_sage_fude_dep "")
+endif()
+
+if(_sage_fude_cmd)
+    add_custom_command(
+        OUTPUT
+            "${SAGE_WAKA_GEN_THUNKS}"
+            "${SAGE_WAKA_GEN_CONFORMANCE}"
+            "${SAGE_WAKA_GEN_DIGEST}"
+            "${SAGE_WAKA_GEN_SYMBOLS}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${SAGE_WAKA_GEN_DIR}"
+        COMMAND "${_sage_fude_cmd}" bind ${SAGE_WAKA_BINDING_FILES}
+            --out-thunks "${SAGE_WAKA_GEN_THUNKS}"
+            --out-conformance "${SAGE_WAKA_GEN_CONFORMANCE}"
+            --out-digest "${SAGE_WAKA_GEN_DIGEST}"
+            --out-symbols "${SAGE_WAKA_GEN_SYMBOLS}"
+        DEPENDS ${_sage_fude_dep} ${SAGE_WAKA_BINDING_FILES}
+        COMMENT "Generating SAGE first-party Waka bindings via fude bind"
+    )
+    add_custom_target(sage_waka_digests ALL
+        DEPENDS "${SAGE_WAKA_GEN_DIGEST}" "${SAGE_WAKA_GEN_SYMBOLS}")
+
+    add_library(sage_waka STATIC
+        src/sage_waka.c
+        "${SAGE_WAKA_GEN_THUNKS}"
+        "${SAGE_WAKA_GEN_CONFORMANCE}"
+    )
+    target_include_directories(sage_waka
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/bindings
+            ${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka/include
+    )
+    target_compile_features(sage_waka PUBLIC c_std_99)
+    set_target_properties(sage_waka PROPERTIES C_EXTENSIONS OFF)
+    if(NOT MSVC)
+        set_source_files_properties(
+            "${SAGE_WAKA_GEN_THUNKS}"
+            "${SAGE_WAKA_GEN_CONFORMANCE}"
+            PROPERTIES COMPILE_OPTIONS "-Wall;-Werror;-ffp-contract=off"
+        )
+        target_compile_options(sage_waka PRIVATE -ffp-contract=off)
+    endif()
+    target_link_libraries(sage_waka
+        PUBLIC sage_asset sage_audio sage_phys sage_ui sage_profile sage_platform sage_ecs
+        PRIVATE waka_rt
+    )
+endif()
 
 # ---------------------------------------------------------------------------
 # M20.5: optional Vibrant (.vbr / VBR1) tier-3 cinematic volume backend.
@@ -1872,6 +1952,19 @@ if(SAGE_BUILD_TESTS)
     target_link_libraries(sage_m11_test PRIVATE sage_seq sage_ui sage_script sage_sky sage_audio sage_asset sage_ecs)
     add_test(NAME sage_m11_test COMMAND sage_m11_test)
 
+    if(TARGET sage_waka AND TARGET sage_waka_shared)
+        add_executable(sage_waka_test tests/sage_waka_test.c)
+        target_compile_features(sage_waka_test PRIVATE c_std_99)
+        set_target_properties(sage_waka_test PROPERTIES C_EXTENSIONS OFF)
+        target_include_directories(sage_waka_test PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/bindings
+            ${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka/include
+        )
+        target_link_libraries(sage_waka_test PRIVATE sage_waka sage_waka_shared sage_phys sage_ecs sage_platform)
+        add_dependencies(sage_waka_test sage_waka_digests)
+        add_test(NAME sage_waka_test COMMAND sage_waka_test "${SAGE_WAKA_GEN_DIGEST}")
+    endif()
+
     add_executable(sage_vfx_test tests/sage_vfx_test.c)
     target_compile_features(sage_vfx_test PRIVATE c_std_99)
     target_link_libraries(sage_vfx_test PRIVATE sage_vfx sage_sky sage_phys sage_gpu sage_platform sage_ecs)
@@ -2177,6 +2270,7 @@ if(SAGE_BUILD_TESTS)
         "$<TARGET_FILE:waka_rt>"
         "$<TARGET_FILE:Luau.VM>"
         "$<TARGET_FILE:Luau.Common>"
+        "$<TARGET_FILE:sage_waka>"
         "$<TARGET_FILE:sage_ui>"
         "$<TARGET_FILE:sage_seq>"
         "$<TARGET_FILE:sage_vfx>"
@@ -2240,6 +2334,9 @@ set(SAGE_RUNTIME_CORE_TARGETS
     sage_ai sage_script sage_ui sage_seq sage_vfx sage_fluid sage_fluid_render sage_volume sage_flow sage_pressure sage_swe
     sage_replay sage_player_main sage_probe sage_field sage_distance sage_trace
 )
+if(TARGET sage_waka)
+    list(APPEND SAGE_RUNTIME_CORE_TARGETS sage_waka)
+endif()
 
 if(NOT CMAKE_CROSSCOMPILING)
     add_library(sage_sdk_shared SHARED src/sage_sdk_shared_anchor.c)
@@ -2368,6 +2465,7 @@ set(SAGE_PUBLIC_HEADERS
     include/sage/sage_rt.h
     include/sage/sage_rt_hw.h
     include/sage/sage_script.h
+    include/sage/sage_waka.h
     include/sage/sage_seq.h
     include/sage/sage_sky.h
     include/sage/sage_stream.h
@@ -2387,6 +2485,9 @@ set(SAGE_PUBLIC_HEADERS
 
 set(SAGE_EXPORT_TARGETS
     ${SAGE_RUNTIME_CORE_TARGETS}
+    waka_rt
+    Luau.VM
+    Luau.Common
     eshi_core
     miniaudio
     sage_lz4

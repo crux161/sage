@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+[module]
+name = "sage.events"
+header = "sage_waka_bindings.h"
+version = 1
+doc = "Deterministic simulation event bus."
+
+[[fn]]
+waka = "post(event_name: string, entity: Entity?)"
+c = "sage_waka_events_post"
+effect = "deferred"
+doc = "Queue a named gameplay event for dispatch on commit."
+stability = "stable"
+capability = "events.post"
+
+[[fn]]
+waka = "await_event(event_name: string): Entity?"
+c = "sage_waka_events_await"
+effect = "suspends"
+doc = "Suspend until the named gameplay event fires."
+stability = "stable"
+capability = "events.await"

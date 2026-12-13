@@ -1138,7 +1138,10 @@ int waka_pool_deserialize(WakaComponentPool* pool, const void* bytes, size_t siz
         for (uint32_t k = 0; k < inst_count; ++k) {
             const unsigned char* rec = data + data_off + (size_t)k * rec_size;
             WakaGuid g = { read_le64(rec), read_le64(rec + 8) };
-            WakaOwnerId owner = next_owner++;
+            WakaOwnerId owner = 0u;
+            if (base_owner == 0u && pool->host.entities && pool->host.entities->resolve_entity)
+                owner = (WakaOwnerId)pool->host.entities->resolve_entity(pool->host.user, g.hi, g.lo);
+            if (owner == 0u) owner = next_owner++;
             if (waka_pool_attach(pool, sp->schema.id, owner, g) != 0) return 1;
             unsigned char* dst_row = sp->data + (sp->count - 1u) * stride;
             memcpy(dst_row, rec + 16u, stride);

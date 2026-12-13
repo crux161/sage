@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+[module]
+name = "sage.rng"
+header = "sage_waka_bindings.h"
+version = 1
+doc = "Seeded, snapshotted deterministic random stream (SEED section 9)."
+
+[[fn]]
+waka = "next_u32(): u32"
+c = "sage_waka_rng_next_u32"
+effect = "write"
+undo = "sage_waka_rng_undo"
+doc = "Advance the deterministic world RNG and return a uint32."
+stability = "stable"
+capability = "rng.world"
+
+[[fn]]
+waka = "range_f64(min_val: number, max_val: number): number"
+c = "sage_waka_rng_range_f64"
+effect = "write"
+undo = "sage_waka_rng_undo"
+doc = "Advance the deterministic world RNG and return a float in [min_val, max_val]."
+stability = "stable"
+capability = "rng.world"

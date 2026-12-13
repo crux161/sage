@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+[module]
+name = "sage.anim"
+header = "sage_waka_bindings.h"
+version = 1
+doc = "Animation clip synchronization waits."
+
+[[fn]]
+waka = "await_clip(entity: Entity, clip: string)"
+c = "sage_waka_anim_await_clip"
+effect = "suspends"
+doc = "Suspend until the named animation clip finishes on the entity."
+stability = "stable"
+capability = "anim.clip"

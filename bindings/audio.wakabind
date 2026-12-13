@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+[module]
+name = "sage.audio"
+header = "sage_waka_bindings.h"
+version = 1
+doc = "Deferred spatial audio playback and adaptive audio events."
+
+[[fn]]
+waka = "play_at(sound: Audio, entity: Entity)"
+c = "sage_waka_audio_play_at"
+effect = "deferred"
+doc = "Queue spatial playback of an Audio asset at an entity's position."
+stability = "stable"
+capability = "audio.spatial"
+
+[[fn]]
+waka = "post_event(event_name: string, entity: Entity?)"
+c = "sage_waka_audio_post_event"
+effect = "deferred"
+doc = "Queue an adaptive audio event optionally attached to an entity."
+stability = "stable"
+capability = "audio.events"

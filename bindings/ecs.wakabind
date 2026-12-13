@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+[module]
+name = "sage.ecs"
+header = "sage_waka_bindings.h"
+version = 1
+doc = "ECS entity identity and transform access."
+
+[[type]]
+name = "Transform"
+kind = "struct"
+c = "SageWakaTransform"
+doc = "World-space position, orientation quaternion, and scale."
+stability = "stable"
+fields = [
+  { name = "position", type = "vec3" },
+  { name = "rotation", type = "quat" },
+  { name = "scale", type = "vec3" },
+]
+
+[[fn]]
+waka = "get_transform(entity: Entity): Transform?"
+c = "sage_waka_ecs_get_transform"
+effect = "read"
+doc = "Read an entity's transform if present."
+stability = "stable"
+capability = "ecs.transform"
+
+[[fn]]
+waka = "set_transform(entity: Entity, transform: Transform)"
+c = "sage_waka_ecs_set_transform"
+effect = "write"
+undo = "sage_waka_ecs_undo_transform"
+doc = "Write an entity's transform with transactional undo support."
+stability = "stable"
+capability = "ecs.transform"
+
+[[fn]]
+waka = "find_by_guid(guid: EntityRef): Entity?"
+c = "sage_waka_ecs_find_by_guid"
+effect = "read"
+doc = "Resolve a persistent EntityRef (SageGuid) to a live Entity handle."
+stability = "stable"
+capability = "ecs.guid"
+
+[[fn]]
+waka = "entity_alive(entity: Entity): boolean"
+c = "sage_waka_ecs_entity_alive"
+effect = "read"
+doc = "Check whether an entity handle is currently alive."
+stability = "stable"
+capability = "ecs.lifecycle"
+
+[[fn]]
+waka = "entity_guid(entity: Entity): EntityRef?"
+c = "sage_waka_ecs_entity_guid"
+effect = "read"
+doc = "Query an entity's persistent EntityRef (SageGuid)."
+stability = "stable"
+capability = "ecs.guid"

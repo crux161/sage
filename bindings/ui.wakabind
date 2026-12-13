@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+[module]
+name = "sage.ui"
+header = "sage_waka_bindings.h"
+version = 1
+doc = "Demo HUD notifications."
+
+[[fn]]
+waka = "toast(who: Entity, message: string)"
+c = "sage_waka_ui_toast"
+effect = "deferred"
+doc = "Queue a HUD toast notification for the target entity."
+stability = "preview"
+capability = "ui.toast"

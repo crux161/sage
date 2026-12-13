@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+[module]
+name = "sage.log"
+header = "sage_waka_bindings.h"
+version = 1
+doc = "Deterministic diagnostic logging."
+
+[[fn]]
+waka = "info(message: string)"
+c = "sage_waka_log_info"
+effect = "deferred"
+doc = "Emit an informational log message on commit."
+stability = "stable"
+capability = "log.info"
+
+[[fn]]
+waka = "warn(message: string)"
+c = "sage_waka_log_warn"
+effect = "deferred"
+doc = "Emit a warning log message on commit."
+stability = "stable"
+capability = "log.warn"

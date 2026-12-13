@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+[module]
+name = "sage"
+header = "sage_waka_bindings.h"
+version = 1
+doc = "Core simulation wait primitives."
+
+[[fn]]
+waka = "wait(seconds: number)"
+c = "sage_waka_wait"
+effect = "suspends"
+doc = "Suspend the current fiber for ceil(seconds / fixed_step) simulation ticks."
+stability = "stable"
+capability = "core.wait"

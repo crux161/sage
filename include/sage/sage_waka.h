@@ -1,0 +1,311 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * SAGE M36 / Waka Gameplay Scripting Runtime Adapter (sage_waka).
+ *
+ * Pure C99 public API with zero vendored headers exposed. Owns one Waka/Luau
+ * VM per SageWorld, allocates exclusively through SageAllocator with an
+ * enforced memory cap, steps deterministically in SAGE_PHASE_FIXED_UPDATE,
+ * binds first-party SAGE C99 adapters (W2), exposes S4-aligned component pools
+ * and SAGEBIN1/PIE snapshots (W4), and drives LIFO transactional undo/deferred
+ * effects (W6).
+ */
+#ifndef SAGE_WAKA_H
+#define SAGE_WAKA_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "sage_asset.h"
+#include "sage_audio.h"
+#include "sage_ecs.h"
+#include "sage_guid.h"
+#include "sage_phys.h"
+#include "sage_platform.h"
+#include "sage_profile.h"
+#include "sage_ui.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SAGE_WAKA_ABI_VERSION 1u
+#define SAGE_WAK1_MAGIC "SAGEWAK1"
+
+typedef struct SageWakaWorld SageWakaWorld;
+
+/* Mirrors WakaFiberState (vendor/waka/include/waka/waka.h) without exposing vendor headers. */
+typedef enum SageWakaFiberState {
+    SAGE_WAKA_FIBER_READY = 0,
+    SAGE_WAKA_FIBER_WAITING_TICK = 1,
+    SAGE_WAKA_FIBER_WAITING_HANDLE = 2,
+    SAGE_WAKA_FIBER_WAITING_EVENT = 3,
+    SAGE_WAKA_FIBER_WAITING_GROUP = 4,
+    SAGE_WAKA_FIBER_DONE = 5,
+    SAGE_WAKA_FIBER_CANCELLED = 6,
+    SAGE_WAKA_FIBER_ERROR = 7
+} SageWakaFiberState;
+
+typedef struct SageWakaFiberInfo {
+    uint64_t id;
+    SageEntity owner;
+    uint64_t parent_id;
+    SageWakaFiberState state;
+    uint64_t wake_tick;
+    uint64_t created_seq;
+    uint32_t instructions_used;
+    char wait_detail[64];
+    char error[128];
+} SageWakaFiberInfo;
+
+typedef void (*SageWakaLogFn)(int32_t is_warn, const char* message, void* user_data);
+typedef void (*SageWakaEventFn)(const char* event_name, SageEntity entity, void* user_data);
+typedef void (*SageWakaToastFn)(SageEntity who, const char* message, void* user_data);
+typedef void (*SageWakaAudioFn)(SageGuid sound, SageEntity entity, const char* event_name, void* user_data);
+
+typedef struct SageWakaCallbacks {
+    SageWakaLogFn on_log;
+    SageWakaEventFn on_event;
+    SageWakaToastFn on_toast;
+    SageWakaAudioFn on_audio;
+    void* user_data;
+} SageWakaCallbacks;
+
+typedef struct SageWakaConfig {
+    double fixed_step_seconds;          /* Default: 1.0 / 60.0 */
+    size_t memory_cap_bytes;            /* Default: 16 MiB */
+    uint32_t max_instructions_per_step; /* Default: 200000 */
+    uint32_t max_fibers;                /* Default: 256 */
+    uint64_t rng_seed;                  /* Deterministic world RNG seed */
+    int32_t register_fixed_system;      /* Nonzero registers step in SAGE_PHASE_FIXED_UPDATE (default: 1) */
+    SagePhysicsWorld* physics;          /* Optional physics world for raycast / apply_impulse */
+    SageAudioMixer* audio;              /* Optional audio mixer */
+    SageUiContext* ui;                  /* Optional UI context */
+    SageProfiler* profiler;             /* Optional CPU profiler */
+    SageAllocator allocator;            /* Optional allocator (all-NULL -> default allocator) */
+} SageWakaConfig;
+
+/* =========================================================================
+ * Lifecycle & scheduler (W3 / Ω2, Ω3, Ω15)
+ * =========================================================================*/
+SageWakaConfig sage_waka_config_default(void);
+SageWakaWorld* sage_waka_create(SageWorld* world, const SageWakaConfig* config);
+void sage_waka_destroy(SageWakaWorld* waka);
+
+void sage_waka_set_callbacks(SageWakaWorld* waka, const SageWakaCallbacks* callbacks);
+void sage_waka_set_physics(SageWakaWorld* waka, SagePhysicsWorld* physics);
+void sage_waka_set_audio(SageWakaWorld* waka, SageAudioMixer* audio);
+void sage_waka_set_ui(SageWakaWorld* waka, SageUiContext* ui);
+
+SageWorld* sage_waka_world(const SageWakaWorld* waka);
+size_t sage_waka_memory_bytes(const SageWakaWorld* waka);
+uint64_t sage_waka_ticks(const SageWakaWorld* waka);
+double sage_waka_fixed_step(const SageWakaWorld* waka);
+SageResult sage_waka_last_error(const SageWakaWorld* waka, char* out_buf, size_t cap);
+
+/* Loads a validated SAGEWAK1 container (also registers any SCHM+META component schemas). */
+SageResult sage_waka_load_container(SageWakaWorld* waka,
+                                    const char* module_name,
+                                    const void* container_bytes,
+                                    size_t byte_size,
+                                    char* err_buf,
+                                    size_t err_cap);
+
+/* Loads a SAGE_ASSET_SCRIPT asset directly from a mounted SageAssetManager. */
+SageResult sage_waka_load_asset(SageWakaWorld* waka,
+                                const SageAssetManager* assets,
+                                SageAssetHandle handle,
+                                const char* module_name,
+                                char* err_buf,
+                                size_t err_cap);
+
+/* Spawns a fiber running module_name (or module_name.fn_name). Returns 0 on failure. */
+uint64_t sage_waka_spawn(SageWakaWorld* waka,
+                         SageEntity owner,
+                         const char* module_name,
+                         const char* fn_name,
+                         char* err_buf,
+                         size_t err_cap);
+
+SageResult sage_waka_despawn(SageWakaWorld* waka,
+                             SageEntity owner,
+                             const char* module_name,
+                             const char* on_despawn_fn,
+                             char* err_buf,
+                             size_t err_cap);
+
+SageResult sage_waka_cancel_fiber(SageWakaWorld* waka, uint64_t fiber_id);
+SageResult sage_waka_register_fixed(SageWakaWorld* waka,
+                                    SageEntity owner,
+                                    const char* module_name,
+                                    const char* on_fixed_fn);
+
+/* Executes one deterministic fixed-step tick (called automatically if register_fixed_system != 0). */
+SageResult sage_waka_step(SageWakaWorld* waka, char* err_buf, size_t err_cap);
+
+/* Event & wait signaling hooks. */
+SageResult sage_waka_post_event(SageWakaWorld* waka, const char* event_name, SageEntity target);
+SageResult sage_waka_signal_overlap(SageWakaWorld* waka, SageGuid trigger_guid, SageEntity entrant);
+SageResult sage_waka_signal_anim_clip(SageWakaWorld* waka, SageEntity entity, const char* clip_name);
+
+/* =========================================================================
+ * Transactional inventory & deterministic RNG helpers (W6)
+ * =========================================================================*/
+SageResult sage_waka_inventory_grant(SageWakaWorld* waka,
+                                     SageEntity who,
+                                     const char* item,
+                                     uint32_t count);
+uint32_t sage_waka_inventory_count(const SageWakaWorld* waka,
+                                   SageEntity who,
+                                   const char* item);
+
+size_t sage_waka_tx_depth(const SageWakaWorld* waka);
+size_t sage_waka_tx_undo_count(const SageWakaWorld* waka);
+size_t sage_waka_tx_deferred_count(const SageWakaWorld* waka);
+size_t sage_waka_tx_despawn_count(const SageWakaWorld* waka);
+
+/* =========================================================================
+ * Fiber & module introspection (E4 / parity checkpoints)
+ * =========================================================================*/
+size_t sage_waka_fiber_count(const SageWakaWorld* waka);
+size_t sage_waka_fiber_inspect(const SageWakaWorld* waka,
+                               SageWakaFiberInfo* out_infos,
+                               size_t capacity);
+SageResult sage_waka_module_get_number(SageWakaWorld* waka,
+                                       const char* module_name,
+                                       const char* field,
+                                       double* out_val);
+SageResult sage_waka_module_get_string(SageWakaWorld* waka,
+                                       const char* module_name,
+                                       const char* field,
+                                       char* out_buf,
+                                       size_t buf_size);
+
+/* =========================================================================
+ * W4 engine-owned component pools, S4 reflective editing, SAGEBIN1 & PIE snapshots (Ω4)
+ * =========================================================================*/
+typedef struct SageWakaFieldMeta {
+    char name[64];
+    SageSchemaFieldType type;
+    uint32_t hint_flags;
+    uint8_t is_var;
+    uint8_t nullable;
+    uint8_t editable;
+    uint8_t readonly;
+    uint8_t has_range;
+    uint8_t has_step;
+    double min_value;
+    double max_value;
+    double step;
+    char units[32];
+    char tooltip[128];
+    char category[64];
+    char asset_filter[32];
+    uint32_t enum_count;
+} SageWakaFieldMeta;
+
+size_t sage_waka_schema_count(const SageWakaWorld* waka);
+SageResult sage_waka_schema_name(const SageWakaWorld* waka,
+                                 uint32_t schema_index,
+                                 char* out_name,
+                                 size_t cap);
+size_t sage_waka_schema_field_count(const SageWakaWorld* waka, const char* schema_name);
+SageResult sage_waka_schema_field_meta(const SageWakaWorld* waka,
+                                       const char* schema_name,
+                                       uint32_t field_index,
+                                       SageWakaFieldMeta* out_meta);
+
+SageResult sage_waka_component_attach(SageWakaWorld* waka,
+                                      const char* schema_name,
+                                      SageEntity owner);
+SageResult sage_waka_component_detach(SageWakaWorld* waka,
+                                      const char* schema_name,
+                                      SageEntity owner);
+int32_t sage_waka_component_has(const SageWakaWorld* waka,
+                                const char* schema_name,
+                                SageEntity owner);
+size_t sage_waka_component_count(const SageWakaWorld* waka, const char* schema_name);
+
+uint64_t sage_waka_component_spawn(SageWakaWorld* waka,
+                                   SageEntity owner,
+                                   const char* module_name,
+                                   const char* schema_name,
+                                   const char* fn_name,
+                                   char* err_buf,
+                                   size_t err_cap);
+SageResult sage_waka_component_call(SageWakaWorld* waka,
+                                    SageEntity owner,
+                                    const char* module_name,
+                                    const char* schema_name,
+                                    const char* fn_name,
+                                    char* err_buf,
+                                    size_t err_cap);
+SageResult sage_waka_component_register_fixed(SageWakaWorld* waka,
+                                              SageEntity owner,
+                                              const char* module_name,
+                                              const char* schema_name,
+                                              const char* on_fixed_fn);
+
+SageResult sage_waka_field_get_f64(const SageWakaWorld* waka, const char* schema_name,
+                                   SageEntity owner, const char* field_name,
+                                   double* out_val, int32_t* out_present);
+SageResult sage_waka_field_set_f64(SageWakaWorld* waka, const char* schema_name,
+                                   SageEntity owner, const char* field_name,
+                                   double val, int32_t present, int32_t validate_meta);
+SageResult sage_waka_field_get_bool(const SageWakaWorld* waka, const char* schema_name,
+                                    SageEntity owner, const char* field_name,
+                                    int32_t* out_val, int32_t* out_present);
+SageResult sage_waka_field_set_bool(SageWakaWorld* waka, const char* schema_name,
+                                    SageEntity owner, const char* field_name,
+                                    int32_t val, int32_t present, int32_t validate_meta);
+SageResult sage_waka_field_get_u32(const SageWakaWorld* waka, const char* schema_name,
+                                   SageEntity owner, const char* field_name,
+                                   uint32_t* out_val, int32_t* out_present);
+SageResult sage_waka_field_set_u32(SageWakaWorld* waka, const char* schema_name,
+                                   SageEntity owner, const char* field_name,
+                                   uint32_t val, int32_t present, int32_t validate_meta);
+SageResult sage_waka_field_get_str(const SageWakaWorld* waka, const char* schema_name,
+                                   SageEntity owner, const char* field_name,
+                                   const char** out_val, int32_t* out_present);
+SageResult sage_waka_field_set_str(SageWakaWorld* waka, const char* schema_name,
+                                   SageEntity owner, const char* field_name,
+                                   const char* val, int32_t present, int32_t validate_meta);
+SageResult sage_waka_field_get_guid(const SageWakaWorld* waka, const char* schema_name,
+                                    SageEntity owner, const char* field_name,
+                                    SageGuid* out_val, int32_t* out_present);
+SageResult sage_waka_field_set_guid(SageWakaWorld* waka, const char* schema_name,
+                                    SageEntity owner, const char* field_name,
+                                    SageGuid val, int32_t present, int32_t validate_meta);
+SageResult sage_waka_field_get_f32n(const SageWakaWorld* waka, const char* schema_name,
+                                    SageEntity owner, const char* field_name,
+                                    float* out_vals, uint32_t count, int32_t* out_present);
+SageResult sage_waka_field_set_f32n(SageWakaWorld* waka, const char* schema_name,
+                                    SageEntity owner, const char* field_name,
+                                    const float* vals, uint32_t count,
+                                    int32_t present, int32_t validate_meta);
+SageEntity sage_waka_field_resolve_entity(const SageWakaWorld* waka, const char* schema_name,
+                                          SageEntity owner, const char* field_name);
+
+/* Canonical SAGEBIN1 component pool serialization (instances sorted by 128-bit SageGuid,
+ * runtime entity handles stripped; deserialize resolves each SageGuid in SageWorld). */
+SageResult sage_waka_serialize_components(const SageWakaWorld* waka,
+                                          int32_t strip_meta,
+                                          uint8_t** out_bytes,
+                                          size_t* out_size);
+SageResult sage_waka_deserialize_components(SageWakaWorld* waka,
+                                            const void* bytes,
+                                            size_t size);
+
+/* S5 PIE snapshot/restore (enforces W6.6 empty undo-log tick-boundary invariant). */
+SageResult sage_waka_snapshot(const SageWakaWorld* waka,
+                              uint8_t** out_bytes,
+                              size_t* out_size);
+SageResult sage_waka_restore(SageWakaWorld* waka,
+                             const void* bytes,
+                             size_t size);
+void sage_waka_free_buffer(const SageWakaWorld* waka, void* buf, size_t size);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* SAGE_WAKA_H */

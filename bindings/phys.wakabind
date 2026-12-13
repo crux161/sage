@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+[module]
+name = "sage.phys"
+header = "sage_waka_bindings.h"
+version = 1
+doc = "Physics raycasts, overlap waits, and deferred impulses."
+
+[[type]]
+name = "RayHit"
+kind = "struct"
+c = "SageWakaRayHit"
+doc = "Closest hit returned by sage.phys.raycast."
+stability = "stable"
+fields = [
+  { name = "entity", type = "Entity" },
+  { name = "point", type = "vec3" },
+  { name = "normal", type = "vec3" },
+  { name = "fraction", type = "f32" },
+  { name = "material_tag", type = "u32" },
+]
+
+[[fn]]
+waka = "raycast(origin: vec3, dir: vec3, max_dist: number): RayHit?"
+c = "sage_waka_phys_raycast"
+effect = "read"
+doc = "Cast a ray through the physics world."
+stability = "stable"
+capability = "phys.raycast"
+
+[[fn]]
+waka = "await_overlap(trigger: EntityRef?): Entity"
+c = "sage_waka_phys_await_overlap"
+effect = "suspends"
+doc = "Suspend until an entity overlaps the trigger volume."
+stability = "stable"
+capability = "phys.overlap"
+
+[[fn]]
+waka = "apply_impulse(entity: Entity, impulse: vec3)"
+c = "sage_waka_phys_apply_impulse"
+effect = "deferred"
+doc = "Queue an impulse applied at outermost transaction commit."
+stability = "stable"
+capability = "phys.impulse"

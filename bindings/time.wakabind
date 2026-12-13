@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+[module]
+name = "sage.time"
+header = "sage_waka_bindings.h"
+version = 1
+doc = "Deterministic simulation tick clock."
+
+[[fn]]
+waka = "ticks(): u64"
+c = "sage_waka_time_ticks"
+effect = "read"
+doc = "Return the current fixed-step simulation tick counter."
+stability = "stable"
+capability = "time.ticks"
+
+[[fn]]
+waka = "fixed_step(): number"
+c = "sage_waka_time_fixed_step"
+effect = "read"
+doc = "Return the world's fixed timestep in seconds."
+stability = "stable"
+capability = "time.fixed_step"
