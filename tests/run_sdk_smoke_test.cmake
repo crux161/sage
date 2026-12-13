@@ -32,6 +32,9 @@ foreach(REQ_FILE
     "include/sage/sage_ecs.h"
     "include/sage/sage_gpu.h"
     "include/sage/sage_pack.h"
+    "include/sage/sage_trace.h"
+    "share/sage/qualification/capabilities.json"
+    "share/sage/qualification/ledger.schema.json"
     "lib/cmake/SAGE/SAGEConfig.cmake"
     "bin/sage_pack"
 )
@@ -52,6 +55,10 @@ endforeach()
 
 # 2b. Parse sage-sdk.json strictly via CMake string(JSON ...) & verify every file SHA-256
 file(READ "${SDK_DIR}/sage-sdk.json" MANIFEST_JSON)
+string(JSON TRACE_ABI GET "${MANIFEST_JSON}" "capabilities" "diagnostics" "trace_abi_version")
+if(NOT TRACE_ABI EQUAL 1)
+    message(FATAL_ERROR "SDK diagnostics contract missing or unsupported")
+endif()
 string(JSON M_ENGINE ERROR_VARIABLE JSON_ERR GET "${MANIFEST_JSON}" "engine")
 if(JSON_ERR OR NOT M_ENGINE STREQUAL "sage")
     message(FATAL_ERROR "Invalid sage-sdk.json (engine='${M_ENGINE}', err='${JSON_ERR}')")

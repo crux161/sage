@@ -7,7 +7,7 @@ Demos built on the shared, Raylib-inspired demo harness (see the
 |---|---|
 | `common/` | The harness (`sage_demo_harness` library): `sage_demo.h` umbrella, damped camera rig over `rcamera.h`, easing over `reasings.h`, raygui drawn through `sage_ui`, HUD strip, demo-kit loader |
 | `material_demo.cpp` | `sage_material_demo`: M17 material & BSSRDF lab (demo-kit Suzanne, raygui live-material sliders) |
-| `fluid_demo.cpp` | `sage_fluid_demo`: M20 three-tier fluids |
+| `fluid_demo.cpp` | `sage_fluid_demo`: M20 three-tier fluids; L switches tier 1's liquid between M20 Vulkan PBF and M28 FLIP / PIC (`--liquid=pbf\|flip\|pic`) |
 | `explosion_demo.cpp` | `sage_explosion_demo`: Vibrant ground explosion |
 | `mesh_phys_demo.cpp` | `sage_mesh_phys_demo`: M19 render-mesh collision |
 | `sky_demo.cpp` | `sage_sky_demo`: M5 volumetric sky & weather |

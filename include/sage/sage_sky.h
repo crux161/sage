@@ -9,12 +9,13 @@
  *   - Deterministic storm lightning generator with speed-of-sound thunder delay
  *   - Shared SageWeatherState consumed by sky shaders, PBR lighting, audio
  *     stems (sage_audio), and wet-surface physics friction (sage_phys)
- *   - Fast startup bakers for tileable 3D Perlin-Worley cloud noise atlas
+ *   - Fast startup bakers for tileable 3D value/Worley cloud noise (legacy v1) atlas
  *     (256x256 RGBA8 = 32^3 packed 8x4 slices) and CloudMapA/CloudMapB coverage
  */
 #ifndef SAGE_SKY_H
 #define SAGE_SKY_H
 
+#include "sage_field.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -203,12 +204,17 @@ void sage_sky_apply_audio(const SageSky* sky,
 
 /*
  * Startup procedural texture bakers (deterministic, relibc-safe, zero OS deps):
- *   - Noise atlas: 256x256 RGBA8 packing tileable 32^3 Perlin-Worley base (R)
+ *   - Noise atlas: 256x256 RGBA8 packing tileable 32^3 value/Worley base (v1) (R)
  *     and 3 Worley detail octaves (G, B, A) in an 8x4 slice grid (256 KiB).
  *   - Cloud map: 128x128 RGBA8 encoding CloudMapA cumulus coverage (R),
  *     CloudMapB high cirrus/anvil coverage (G), storm cell mask (B), height (A).
  */
 void sage_sky_bake_noise_atlas(uint8_t* out_rgba_256x256, uint32_t seed);
+/* Explicit opt-in v2 gradient Perlin/Worley; legacy function remains v1.
+ * No authored atlas changes unless the recipe is changed and recooked. */
+SageResult sage_sky_bake_noise_atlas_recipe(uint8_t *out_rgba_256x256, uint32_t seed,
+                                            SageFieldRecipe recipe);
+
 void sage_sky_bake_cloud_map(uint8_t* out_rgba_128x128, uint32_t seed);
 
 /* =========================================================================

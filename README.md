@@ -78,7 +78,7 @@ hooks, and automatic `SAGETEX1` `mip_bias` VRAM budget management.
 `sage_sky` ([sage_sky.h](include/sage/sage_sky.h)) adds SAGE's M5 volumetric
 sky, 24-hour timecycle, and dynamic weather engine (`SAGEBIN1` `config/timecycle`,
 `GLOBAL`/`URBAN`/`COASTAL` regional modifiers, quarter-res raymarched volumetric
-clouds over a baked 32³ Perlin-Worley atlas + `SAGETEX1` `CloudMapA`/`CloudMapB`,
+clouds over a baked 32³ value/Worley atlas (legacy v1) + `SAGETEX1` `CloudMapA`/`CloudMapB`,
 bilateral upsample, PBR cloud ground shadows, branching lightning, wet-surface
 physics friction, and multi-stem `SAGEAUD1` QOA wind/rain/thunder audio).
 
@@ -211,13 +211,73 @@ cmake -S . -B build-kumo-sdk -G Ninja \
 cmake --build build-kumo-sdk --target sage_platform miniaudio
 ```
 
+## Conservative terrain water (M29)
+
+`sage_swe` ([sage_swe.h](include/sage/sage_swe.h)) evolves shallow-water depth
+and horizontal momentum over tiled terrain. It provides balanced hydrostatic
+HLL fluxes, limited reconstruction, CFL substeps, wet/dry fronts, rain/drainage,
+friction, reservoir/outflow boundaries, and explicit water budgets. Suspended
+tiles retain their state; `SAGESWE1` checkpoints include outstanding particle
+transfer tickets. `sage_stream_sync_water` connects M9 residency and bathymetry;
+`sage_vfx_bind_shallow_water` connects M12 queries, buoyancy, flowing-water drag,
+and PBR water materials. The CPU solver is single-owner C99 with no GPU or OS
+requirement. It models one water surface per horizontal position.
+
+Run the deterministic four-tile river-to-floodplain reference, numerical exits,
+and timing tiers without assets or a window:
+
+```sh
+cmake --build build --target sage_m29_test sage_swe_demo
+./build/sage_m29_test
+./build/demos/sage_swe_demo --seconds=60 --output=build/river.ppm
+./build/demos/sage_swe_demo --bench
+```
+
+For particle handoff, export a volume quantized to the particle solver's
+`spacing_m^dimensions` volume unit, emit particles with the receipt's mass-weighted
+velocity, and keep the receipt while particles own that water. Remove those
+particles before returning the receipt. Duplicate returns fail. Source/sink,
+boundary and transfer totals are available in `SageSweStats`; retained CPU water
+uses a separate explicit tile budget from M9 render/physics residency.
+
+## Fields and distance updates (M30)
+
+[`sage_field.h`](include/sage/sage_field.h) provides shared trilinear and limited
+tricubic sampling, derivatives, sparse brick halos, seeded gradient Perlin and
+curl from a vector potential. M19 SDFs, M20 gas, M26 flow and open streamed
+volumes share these kernels. Trilinear and the legacy value/Worley cloud atlas
+remain the defaults; gradient Perlin/Worley v2 is an explicit recook choice.
+M21 cinematic/authoring profiles map to cubic through `sage_r3d_field_quality`.
+Use the gas/flow/volume field-quality setters to apply that choice, and store
+its versioned `SAGEFLD1` bytes with the host's simulation clock for replay.
+
+[`sage_distance.h`](include/sage/sage_distance.h) builds CPU/Vulkan jump-flood
+fields from captured surface seeds, independent signs and a reference grid.
+Advance with pass/cell budgets, wait for completion, then publish explicitly.
+Leases keep older geometry versions immutable. Collision error and thin-wall
+checks retain the reference fallback; the host keeps each exact reference
+context alive while its leases are pinned. `sage_distance_fluid_distance`
+connects a lease and solid velocity to the existing M20/M28 collider API.
+
+```sh
+cmake --build build --target sage_m30_test
+./build/sage_m30_test
+./build/sage_m30_test --bench
+python3 tools/embed_distance_shader.py  # only when editing the compute shader
+```
+
 ## Roadmap
 
 The foundation, scoped physics, audio, sky, and subsequent engine milestones
-through **M26** are complete. **M27, Pressure Solver Portfolio & Scalable
-Projection, is in progress:** a versioned CPU pressure interface now selects
-Jacobi, red–black Gauss–Seidel, SOR, PCG, or restricted periodic FFT. The M26
-flow reference remains available. Qualification across larger sparse scenes and
-target devices is still open. M28–M30 cover hybrid liquids, terrain water, and
-fluid integration. See [the detailed roadmap](docs/ROADMAP.md) for milestones,
-exit criteria, measurements, and backend plans.
+through **M30** are complete:
+- **M27:** a versioned pressure-solver portfolio (`sage_pressure`) with a Vulkan
+  multigrid CG backend.
+- **M28:** a hybrid PIC/FLIP liquid with a cut-cell collider boundary.
+- **M29:** conservative tiled shallow water over terrain.
+- **M30:** shared field sampling, noise and distance updates.
+
+**M31, Capability Ledger, Observability & Continuous Qualification,** has its
+diagnostic foundation in place: correlated tracing, a capability ledger and
+regression tooling. Its physical-device, external-comparison and remote-CI gates
+remain open. M32 onward is planned. See [the detailed roadmap](docs/ROADMAP.md)
+for milestones, exit criteria, measurements, and backend plans.

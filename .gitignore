@@ -12,3 +12,6 @@ SEED.pdf
 *.sagebistro
 docs/
 resources/SAGE Graphics & SAGE·Lab Authoring Proposal.pdf
+
+# Python qualification tooling
+__pycache__/

@@ -532,3 +532,35 @@ SageResult sage_terrain_build_mesh_data(const SageTerrainTile* tile,
     *out_index_count = icount;
     return SAGE_OK;
 }
+
+/* M29 adapter: bilinear M9 vertex bathymetry -> finite-volume cell centers. */
+SageResult sage_terrain_seed_water(const SageTerrainTile *t, SageSweWorld *w, double surface) {
+    SageSweConfig c;
+    SageAllocator a=sage_allocator_default();
+    double *bed,*depth,extent_x,extent_z,ox,oz;
+    size_t i,n;
+    uint32_t x,z;
+    SageResult r;
+    if(!t || !w || !isfinite(surface) || t->grid_size<2 || t->grid_size>SAGE_STREAM_TERRAIN_GRID ||
+        !isfinite(t->cell_size_m) || t->cell_size_m<=0 || !isfinite(t->origin_x) || !isfinite(t->origin_z)) return SAGE_ERR_ARGUMENT;
+    sage_swe_get_config(w,&c);
+    extent_x=c.dims[0]*c.cell_size_m; extent_z=c.dims[1]*c.cell_size_m;
+    ox=c.origin_xz[0]+t->cell_x*extent_x; oz=c.origin_xz[1]+t->cell_z*extent_z;
+    if(fabs(extent_x-t->cell_size_m)>1e-5 || fabs(extent_z-t->cell_size_m)>1e-5 ||
+        fabs(ox-t->origin_x)>1e-4 || fabs(oz-t->origin_z)>1e-4) return SAGE_ERR_ARGUMENT;
+    for(i=0;i<(size_t)t->grid_size*t->grid_size;++i) if(!isfinite(t->heights[i])) return SAGE_ERR_ARGUMENT;
+    n=(size_t)c.dims[0]*c.dims[1]; bed=(double *)sage_alloc(&a,n*2*sizeof(double));
+    if(!bed) return SAGE_ERR_NOMEM;
+    depth=bed+n;
+    for(z=0;z<c.dims[1];++z) for(x=0;x<c.dims[0];++x) {
+        double gx=((double)x+0.5)*(t->grid_size-1)/c.dims[0],gz=((double)z+0.5)*(t->grid_size-1)/c.dims[1];
+        uint32_t ix=(uint32_t)gx,iz=(uint32_t)gz;
+        double fx=gx-ix,fz=gz-iz;
+        size_t v=ix+(size_t)t->grid_size*iz;
+        double b=(1-fz)*((1-fx)*t->heights[v]+fx*t->heights[v+1])+
+            fz*((1-fx)*t->heights[v+t->grid_size]+fx*t->heights[v+t->grid_size+1]);
+        i=x+(size_t)c.dims[0]*z; bed[i]=b; depth[i]=fmax(0,surface-b);
+    }
+    r=sage_swe_tile_add(w,t->cell_x,t->cell_z,bed,depth,NULL);
+    sage_free(&a,bed); return r;
+}

@@ -1,0 +1,2071 @@
+{
+  "schema_version": 1,
+  "states": [
+    "planned",
+    "implemented",
+    "integrated",
+    "validated",
+    "production_qualified"
+  ],
+  "policy": {
+    "default_qualification": "unverified",
+    "fallback_is_native_validation": false,
+    "production_promotion": "explicit per-feature/platform evidence and approval; never automatic",
+    "performance_scope": "named fixture/device/profile only"
+  },
+  "sdk_headers": [
+    "include/sage/sage_ai.h",
+    "include/sage/sage_anim.h",
+    "include/sage/sage_asset.h",
+    "include/sage/sage_author.h",
+    "include/sage/sage_audio.h",
+    "include/sage/sage_audio_sdl3.h",
+    "include/sage/sage_build_info.h",
+    "include/sage/sage_denoise.h",
+    "include/sage/sage_ecs.h",
+    "include/sage/sage_gpu.h",
+    "include/sage/sage_guid.h",
+    "include/sage/sage_jobs.h",
+    "include/sage/sage_material.h",
+    "include/sage/sage_npu_contract.h",
+    "include/sage/sage_pack.h",
+    "include/sage/sage_phys.h",
+    "include/sage/sage_platform.h",
+    "include/sage/sage_platform_console.h",
+    "include/sage/sage_player.h",
+    "include/sage/sage_platform_kumo.h",
+    "include/sage/sage_platform_sdl3.h",
+    "include/sage/sage_trace.h",
+    "include/sage/sage_profile.h",
+    "include/sage/sage_probe.h",
+    "include/sage/sage_radio.h",
+    "include/sage/sage_render3d.h",
+    "include/sage/sage_renderer.h",
+    "include/sage/sage_replay.h",
+    "include/sage/sage_rt.h",
+    "include/sage/sage_rt_hw.h",
+    "include/sage/sage_script.h",
+    "include/sage/sage_seq.h",
+    "include/sage/sage_sky.h",
+    "include/sage/sage_stream.h",
+    "include/sage/sage_ui.h",
+    "include/sage/sage_vehicle.h",
+    "include/sage/sage_volume.h",
+    "include/sage/sage_volume_pack.h",
+    "include/sage/sage_fluid.h",
+    "include/sage/sage_field.h",
+    "include/sage/sage_distance.h",
+    "include/sage/sage_swe.h",
+    "include/sage/sage_flow.h",
+    "include/sage/sage_pressure.h",
+    "include/sage/sage_fluid_render.h",
+    "include/sage/sage_vfx.h"
+  ],
+  "features": [
+    {
+      "id": "sage_ecs.cpu",
+      "owner": "sage_ecs",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_ecs.c"
+      ],
+      "tests": [
+        "sage_ecs_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_jobs.cpu",
+      "owner": "sage_jobs",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_jobs.c"
+      ],
+      "tests": [
+        "sage_platform_test",
+        "sage_m31_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_profile.cpu",
+      "owner": "sage_profile",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_profile.c"
+      ],
+      "tests": [
+        "sage_platform_test",
+        "sage_m31_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_renderer.cpu",
+      "owner": "sage_renderer",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_renderer.cpp"
+      ],
+      "tests": [
+        "sage_ecs_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_gpu.ink",
+      "owner": "sage_gpu",
+      "implementation_state": "integrated",
+      "backend": "ink",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_gpu.c",
+        "src/sage_gpu_gl.c",
+        "src/sage_gpu_ink.c",
+        "src/sage_gpu_vk.c"
+      ],
+      "tests": [
+        "sage_gpu_test"
+      ],
+      "native_case": "session.ink",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_gpu.vulkan",
+      "owner": "sage_gpu",
+      "implementation_state": "integrated",
+      "backend": "vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_gpu.c",
+        "src/sage_gpu_gl.c",
+        "src/sage_gpu_ink.c",
+        "src/sage_gpu_vk.c"
+      ],
+      "tests": [
+        "sage_gpu_test"
+      ],
+      "native_case": "session.vulkan",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": [
+        "native feature execution not independently identified by the runner"
+      ]
+    },
+    {
+      "id": "sage_gpu.gl",
+      "owner": "sage_gpu",
+      "implementation_state": "integrated",
+      "backend": "gl",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_gpu.c",
+        "src/sage_gpu_gl.c",
+        "src/sage_gpu_ink.c",
+        "src/sage_gpu_vk.c"
+      ],
+      "tests": [
+        "sage_gpu_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": [
+        "native feature execution not independently identified by the runner"
+      ]
+    },
+    {
+      "id": "sage_gpu.gles",
+      "owner": "sage_gpu",
+      "implementation_state": "integrated",
+      "backend": "gles",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_gpu.c",
+        "src/sage_gpu_gl.c",
+        "src/sage_gpu_ink.c",
+        "src/sage_gpu_vk.c"
+      ],
+      "tests": [
+        "sage_gpu_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": [
+        "native feature execution not independently identified by the runner"
+      ]
+    },
+    {
+      "id": "sage_phys.jolt",
+      "owner": "sage_phys",
+      "implementation_state": "integrated",
+      "backend": "jolt",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_phys_bullet.cpp",
+        "src/sage_phys_jolt.cpp",
+        "src/sage_phys_mesh.c"
+      ],
+      "tests": [
+        "sage_phys_audio_test",
+        "sage_m19_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_phys.bullet",
+      "owner": "sage_phys",
+      "implementation_state": "integrated",
+      "backend": "bullet",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_phys_bullet.cpp",
+        "src/sage_phys_jolt.cpp",
+        "src/sage_phys_mesh.c"
+      ],
+      "tests": [
+        "sage_phys_audio_test",
+        "sage_m19_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_audio.cpu",
+      "owner": "sage_audio",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_audio.c",
+        "src/sage_audio_sdl3.c"
+      ],
+      "tests": [
+        "sage_audio_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_platform.cpu",
+      "owner": "sage_platform",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_platform.c",
+        "src/sage_platform_console.c",
+        "src/sage_platform_kumo.c",
+        "src/sage_platform_sdl3.c"
+      ],
+      "tests": [
+        "sage_platform_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_material.cpu",
+      "owner": "sage_material",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_material.c"
+      ],
+      "tests": [
+        "sage_material_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_asset.cpu",
+      "owner": "sage_asset",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_asset.c"
+      ],
+      "tests": [
+        "sage_asset_test",
+        "sage_schema_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_sky.cpu",
+      "owner": "sage_sky",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_sky.c"
+      ],
+      "tests": [
+        "sage_sky_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_render3d.cpu",
+      "owner": "sage_render3d",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_render3d.c"
+      ],
+      "tests": [
+        "sage_render3d_test",
+        "sage_m21_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_vehicle.cpu",
+      "owner": "sage_vehicle",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_vehicle.c"
+      ],
+      "tests": [
+        "sage_vehicle_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_anim.cpu",
+      "owner": "sage_anim",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_anim.c"
+      ],
+      "tests": [
+        "sage_anim_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_radio.cpu",
+      "owner": "sage_radio",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_radio.c"
+      ],
+      "tests": [
+        "sage_audio_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_rt.cpu",
+      "owner": "sage_rt",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_rt.c",
+        "src/sage_rt_cuda.c",
+        "src/sage_rt_metal.mm",
+        "src/sage_rt_metal_stub.c",
+        "src/sage_rt_vk_hw.c"
+      ],
+      "tests": [
+        "sage_rt_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_rt_metal.metal_hw",
+      "owner": "sage_rt_metal",
+      "implementation_state": "integrated",
+      "backend": "metal_hw",
+      "platforms": [
+        "macos"
+      ],
+      "source": [
+        "src/sage_rt_metal.mm",
+        "src/sage_rt_metal_stub.c"
+      ],
+      "tests": [
+        "sage_rt_hw_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": [
+        "native feature execution not independently identified by the runner"
+      ]
+    },
+    {
+      "id": "sage_stream.cpu",
+      "owner": "sage_stream",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_stream.c"
+      ],
+      "tests": [
+        "sage_stream_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_ai.cpu",
+      "owner": "sage_ai",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_ai.c"
+      ],
+      "tests": [
+        "sage_ai_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_script.cpu",
+      "owner": "sage_script",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_script.c"
+      ],
+      "tests": [
+        "sage_m11_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_ui.cpu",
+      "owner": "sage_ui",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_ui.c"
+      ],
+      "tests": [
+        "sage_m11_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_seq.cpu",
+      "owner": "sage_seq",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_seq.c"
+      ],
+      "tests": [
+        "sage_replay_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_vfx.cpu",
+      "owner": "sage_vfx",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_vfx.c"
+      ],
+      "tests": [
+        "sage_vfx_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_fluid.cpu",
+      "owner": "sage_fluid",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_fluid.c",
+        "src/sage_fluid_gas.c",
+        "src/sage_fluid_render.c",
+        "src/sage_fluid_vk.c"
+      ],
+      "tests": [
+        "sage_fluid_test",
+        "sage_fluid_gas_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_fluid_render.cpu",
+      "owner": "sage_fluid_render",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_fluid_render.c"
+      ],
+      "tests": [
+        "sage_fluid_render_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_volume.cpu",
+      "owner": "sage_volume",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_volume.c",
+        "src/sage_volume_pack.c",
+        "src/sage_volume_vibrant.cpp",
+        "src/sage_volume_vibrant_stub.c"
+      ],
+      "tests": [
+        "sage_volume_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_flow.cpu",
+      "owner": "sage_flow",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_flow.c"
+      ],
+      "tests": [
+        "sage_m26_test",
+        "sage_m27_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_pressure.cpu",
+      "owner": "sage_pressure",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_pressure.c"
+      ],
+      "tests": [
+        "sage_m27_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_swe.cpu",
+      "owner": "sage_swe",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_swe.c"
+      ],
+      "tests": [
+        "sage_m29_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_replay.cpu",
+      "owner": "sage_replay",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_replay.c"
+      ],
+      "tests": [
+        "sage_replay_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_player_main.cpu",
+      "owner": "sage_player_main",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_player_main.c"
+      ],
+      "tests": [
+        "sage_player_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_probe.cpu",
+      "owner": "sage_probe",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_probe.c"
+      ],
+      "tests": [
+        "sage_m24_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_field.cpu",
+      "owner": "sage_field",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_field.c"
+      ],
+      "tests": [
+        "sage_m30_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_distance.cpu",
+      "owner": "sage_distance",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_distance.c"
+      ],
+      "tests": [
+        "sage_m30_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "sage_distance.vulkan",
+      "owner": "sage_distance",
+      "implementation_state": "integrated",
+      "backend": "vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_distance.c"
+      ],
+      "tests": [
+        "sage_m30_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": [
+        "native feature execution not independently identified by the runner"
+      ]
+    },
+    {
+      "id": "sage_trace.cpu",
+      "owner": "sage_trace",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_trace.c"
+      ],
+      "tests": [
+        "sage_m31_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": []
+    },
+    {
+      "id": "fluid.pic_flip.cpu",
+      "owner": "M28",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_fluid_flip.c"
+      ],
+      "tests": [
+        "sage_m28_test",
+        "sage_m28_bench_smoke"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "registered tests and declared fixtures only"
+      },
+      "gaps": [
+        "Only grid-to-particle transfer and advection run on sage_jobs; classification, particle-to-grid, projection, push-out and reseeding are single-threaded; no GPU FLIP backend.",
+        "First-order free surface and cut-cell boundary: a one-cell film slides at 28% of frictionless speed on a 30-degree incline; buoyancy reads 5-12% high.",
+        "Optional desktop reference solver comparison not run (no plugin registered)."
+      ]
+    },
+    {
+      "id": "network.capture_ingress",
+      "owner": "M38",
+      "implementation_state": "implemented",
+      "backend": "host_supplied",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_trace.c"
+      ],
+      "tests": [
+        "sage_m31_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "engine_network_transport": false
+      },
+      "gaps": [
+        "Network-category trace ingress is implemented; engine networking/replication is not implemented."
+      ]
+    },
+    {
+      "id": "external_engine.comparison",
+      "owner": "M31d",
+      "implementation_state": "planned",
+      "backend": "external",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows"
+      ],
+      "source": [
+        "qualification/comparison.json"
+      ],
+      "tests": [],
+      "native_case": null,
+      "limits": {},
+      "gaps": [
+        "Protocol and reusable fixture only; external-engine runs, creator trials and paired optimization measurements are unverified."
+      ]
+    },
+    {
+      "id": "device_loss.recovery",
+      "owner": "M54",
+      "implementation_state": "planned",
+      "backend": "vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_gpu.c"
+      ],
+      "tests": [
+        "sage_m31_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "fault_injection": "post-submit software error; not native device loss"
+      },
+      "gaps": [
+        "Native device-loss recovery requires a physical-device run and backend lifecycle work."
+      ]
+    },
+    {
+      "id": "sage_render3d.vulkan",
+      "owner": "sage_render3d",
+      "implementation_state": "integrated",
+      "backend": "vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_render3d.c"
+      ],
+      "tests": [
+        "sage_render3d_test",
+        "sage_m21_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_render3d.gl",
+      "owner": "sage_render3d",
+      "implementation_state": "integrated",
+      "backend": "gl",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_render3d.c"
+      ],
+      "tests": [
+        "sage_render3d_test",
+        "sage_m21_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_render3d.gles",
+      "owner": "sage_render3d",
+      "implementation_state": "integrated",
+      "backend": "gles",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_render3d.c"
+      ],
+      "tests": [
+        "sage_render3d_test",
+        "sage_m21_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_render3d.ink",
+      "owner": "sage_render3d",
+      "implementation_state": "integrated",
+      "backend": "ink",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_render3d.c"
+      ],
+      "tests": [
+        "sage_render3d_test",
+        "sage_m21_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_fluid.vulkan_pbf",
+      "owner": "sage_fluid",
+      "implementation_state": "integrated",
+      "backend": "vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_fluid_vk.c"
+      ],
+      "tests": [
+        "sage_fluid_gpu_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_fluid.splishsplash_adapter",
+      "owner": "sage_fluid",
+      "implementation_state": "planned",
+      "backend": "plugin",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "include/sage/sage_fluid.h"
+      ],
+      "tests": [],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "External adapter is a registration seam; no native adapter execution evidence."
+      ]
+    },
+    {
+      "id": "sage_fluid.nvflow_adapter",
+      "owner": "sage_fluid",
+      "implementation_state": "planned",
+      "backend": "plugin",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "include/sage/sage_fluid.h"
+      ],
+      "tests": [],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Reserved external adapter; no implementation or native execution claimed."
+      ]
+    },
+    {
+      "id": "sage_fluid.vulkan_gas",
+      "owner": "sage_fluid",
+      "implementation_state": "planned",
+      "backend": "vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "include/sage/sage_fluid.h"
+      ],
+      "tests": [],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Reserved backend; CPU gas does not establish Vulkan gas execution."
+      ]
+    },
+    {
+      "id": "sage_pressure.vulkan_pcg_mg",
+      "owner": "sage_pressure",
+      "implementation_state": "integrated",
+      "backend": "vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_pressure.c",
+        "src/sage_pressure_vk.inl"
+      ],
+      "tests": [
+        "sage_m27_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_volume.vibrant_vulkan",
+      "owner": "sage_volume",
+      "implementation_state": "integrated",
+      "backend": "vibrant_vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_volume_vibrant.cpp"
+      ],
+      "tests": [
+        "sage_vibrant_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Optional compiled backend/fixture; skipped or CPU fallback runs do not qualify native volume playback."
+      ]
+    },
+    {
+      "id": "sage_rt.vulkan_compute",
+      "owner": "sage_rt",
+      "implementation_state": "integrated",
+      "backend": "vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_rt.c"
+      ],
+      "tests": [
+        "sage_rt_test",
+        "sage_rt_hw_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_rt.vulkan_ray_query",
+      "owner": "sage_rt",
+      "implementation_state": "integrated",
+      "backend": "vulkan_hw",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_rt_vk_hw.c"
+      ],
+      "tests": [
+        "sage_rt_hw_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_rt.cuda",
+      "owner": "sage_rt",
+      "implementation_state": "integrated",
+      "backend": "cuda",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_rt_cuda.c"
+      ],
+      "tests": [
+        "sage_rt_hw_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Requires compiled CUDA kernels and an NVIDIA device; CPU reference fallback cannot qualify CUDA."
+      ]
+    },
+    {
+      "id": "sage_denoise.cpu",
+      "owner": "sage_rt",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_denoise.c"
+      ],
+      "tests": [
+        "sage_rt_test",
+        "sage_rt_hw_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Unit-test scope only; no production denoising/temporal quality claim."
+      ]
+    },
+    {
+      "id": "sage_denoise.npu_ingress",
+      "owner": "sage_rt",
+      "implementation_state": "implemented",
+      "backend": "npu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_denoise_npu.c"
+      ],
+      "tests": [
+        "sage_rt_hw_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Optional host/device contract and fallback paths; real NPU offload requires device evidence."
+      ]
+    },
+    {
+      "id": "sage_platform.sdl3",
+      "owner": "sage_platform_sdl3",
+      "implementation_state": "integrated",
+      "backend": "sdl3",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows"
+      ],
+      "source": [
+        "src/sage_platform_sdl3.c"
+      ],
+      "tests": [],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Interactive input/window/audio sessions are not independently captured by the headless runner."
+      ]
+    },
+    {
+      "id": "sage_platform.console_hooks",
+      "owner": "sage_platform",
+      "implementation_state": "implemented",
+      "backend": "host_vtable",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_platform_console.c"
+      ],
+      "tests": [
+        "sage_console_ops_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Host vtable dispatch tests do not qualify a native console SDK or device."
+      ]
+    },
+    {
+      "id": "sage_platform.kumo_hooks",
+      "owner": "sage_platform",
+      "implementation_state": "implemented",
+      "backend": "kumo_host",
+      "platforms": [
+        "kumo"
+      ],
+      "source": [
+        "src/sage_platform_kumo.c"
+      ],
+      "tests": [
+        "sage_sandbox_kumo_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Cross-compile/host sandbox evidence only; physical KUMO execution is unverified."
+      ]
+    },
+    {
+      "id": "sage_pack.host",
+      "owner": "sage_pack_lib",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows"
+      ],
+      "source": [
+        "src/sage_pack_lib.cpp"
+      ],
+      "tests": [
+        "sage_pack_lib_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Unit/cook fixture scope only; not arbitrary source-art importer qualification."
+      ]
+    },
+    {
+      "id": "sage_author.host",
+      "owner": "sage_author",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows"
+      ],
+      "source": [
+        "src/sage_author_mesh.c",
+        "src/sage_author_sculpt.c",
+        "src/sage_author_paint.c",
+        "src/sage_author_vector.c",
+        "src/sage_author_bake.c"
+      ],
+      "tests": [
+        "sage_author_test",
+        "sage_author_roundtrip_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Kernel/roundtrip fixture scope; creator workflows and external comparison trials remain unverified."
+      ]
+    }
+  ],
+  "historical_claims": [
+    {
+      "milestone": "M0",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M1",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M2",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M3",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M4",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M5",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M6",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M7",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M8",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M9",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M10",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M11",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M12",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M13",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M14",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M15",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M16",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M17",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M18",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M19",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M20",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M21",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M22",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M23",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M24",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M25",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M26",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M27",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M28",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M29",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M30",
+      "claim": "scoped implementation complete",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M31",
+      "claim": "qualification infrastructure",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M32",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M33",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M34",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M35",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M36",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M37",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M38",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M39",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M40",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M41",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M42",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M43",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M44",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M45",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M46",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M47",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M48",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M49",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M50",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M51",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M52",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M53",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M54",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M55",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M56",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M57",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M58",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M59",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    },
+    {
+      "milestone": "M60",
+      "claim": "planned",
+      "evidence": "docs/ROADMAP.md",
+      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+    }
+  ],
+  "coverage_gaps": [
+    "Physical KUMO/RK3588 execution",
+    "Windows native execution",
+    "Linux compiler/backend execution until CI runs",
+    "Console/XR/browser qualification",
+    "Native device loss and recovery",
+    "External-engine matched captures and creator trials",
+    "Uninstrumented vendor allocations and OS-wide GPU memory",
+    "GPU clock calibration (durations have CPU anchors and uncertainty)"
+  ],
+  "audit_notes": [
+    "M28 was committed after the M31 clean-checkout run; it is registered as integrated, and its revision qualification awaits the next clean-checkout capture.",
+    "M30 historical MoltenVK driver label was inferred, not measured. M31 records raw properties from the actual Vulkan device; historical performance evidence is retained without retroactively assigning a driver."
+  ]
+}

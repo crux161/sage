@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
- * SAGE M26 flow reference and M27 pressure solver portfolio.
+ * SAGE M26 Incompressible Flow Reference & Numerical Contracts.
  *
  * A pure-C99 CPU reference for single-phase, constant-density, incompressible
  * Navier-Stokes flow, and the numerical contract every production fluid
@@ -17,10 +17,16 @@
  *   - Semi-Lagrangian advection with trilinear interpolation and, optionally,
  *     an RK2 midpoint backtrace or a MacCormack correction limited to the
  *     local source-neighborhood min/max (positivity/overshoot-limited).
- *   - Grid pressure-Poisson operator application plus an iterative Jacobi
- *     reference (omega = 2/3 damped: undamped Jacobi has the checkerboard mode
- *     as an eigenvalue -1 fixed point on any bipartite grid) with a normalized
- *     residual, iteration count and an explicit nonconvergence flag.
+ *   - Grid pressure-Poisson operator application and solve through the M27
+ *     pressure portfolio (sage_pressure.h): the grid hands its solid mask and
+ *     boundary mode to the shared problem description, so the operator here
+ *     and in sage_pressure_apply are the same. `pressure_solver` selects the
+ *     backend (default AUTO: FFT on unobstructed periodic grids, else
+ *     multigrid-preconditioned CG); SAGE_PRESSURE_SOLVER_JACOBI is the M26
+ *     damped-Jacobi (omega = 2/3) reference; SAGE_PRESSURE_SOLVER_VK_PCG_MG
+ *     runs the multigrid CG on `gpu` (the step submits and waits for its own
+ *     GPU work, so call sage_flow_step outside a GPU frame). Every solve reports a normalized
+ *     residual, iteration count, status and an explicit nonconvergence flag.
  *
  * Units are SI: metres, seconds, kelvin, kg/m^3. `cell_size_m` is cubic.
  * Velocity is in m/s on faces, pressure is p/rho in m^2/s^2 (the solver divides
@@ -58,9 +64,11 @@
  *     six of their faces. Backtraces and interpolants that reach a closed face
  *     or a solid cell read the zero velocity stored there; scalar ghost values
  *     clamp to the nearest fluid cell (zero-gradient extrapolation).
- *   - Disconnected fluid regions are supported. The M27 portfolio removes the
- *     compatible RHS mean and fixes the pressure gauge per fluid island.
- *     The M26 Jacobi reference retains its global mean-gauge behavior.
+ *   - Disconnected fluid regions are supported: each island gets its own
+ *     compatibility (mean removal) and zero-mean gauge (M27; M26 used one
+ *     global mean). Periodic grids honor solid cells too: faces next to a
+ *     solid are closed on every boundary mode (M27 fix; M26 left periodic
+ *     faces open regardless of solids).
  *
  * Determinism: the reference is single-threaded and has no global state; equal
  * configs and inputs produce bit-identical steps on the same platform.
@@ -72,13 +80,13 @@
 #include <stdint.h>
 
 #include "sage_platform.h"
+#include "sage_pressure.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define SAGE_FLOW_ABI_VERSION 1u
-#define SAGE_FLOW_PRESSURE_SOLVER_ABI_VERSION 1u
+#define SAGE_FLOW_ABI_VERSION 2u /* 2: M27 pressure_solver + solver stats */
 #define SAGE_FLOW_MAX_DIM 256u
 
 typedef enum SageFlowBoundary {
@@ -99,8 +107,8 @@ typedef struct SageFlowConfig {
     float cell_size_m;       /* Cell edge length, default 0.1 */
     SageFlowBoundary boundary; /* Default SAGE_FLOW_BOUNDARY_WALLS */
     SageFlowAdvection advection; /* Default SAGE_FLOW_ADVECT_RK2 */
-    uint32_t pressure_iterations; /* Jacobi cap per step, default 400 (0 = default) */
-    float pressure_tolerance;     /* Normalized residual target, 0 = run to the cap */
+    uint32_t pressure_iterations; /* Pressure iteration cap per step, default 400 (0 = default) */
+    float pressure_tolerance;     /* Normalized residual target, default 1e-6; 0 = run to the cap */
     float density_kg_m3;          /* Constant density, default 1.2 */
     float kinematic_viscosity_m2_s; /* Explicit viscosity, default 0 */
     float gravity_m_s2[3];        /* Default {0, -9.81, 0} */
@@ -108,6 +116,11 @@ typedef struct SageFlowConfig {
     float ambient_temperature_k;  /* Default 293.15 K */
     float cooling_per_second;     /* Newtonian cooling toward ambient, default 0 */
     float vorticity_strength;     /* Curl-based confinement, default 0 (physical baseline) */
+    /* ABI 2 (M27) */
+    SagePressureSolverKind pressure_solver; /* Default AUTO; FFT requires PERIODIC (and
+                                               then refuses solid cells); VK_PCG_MG
+                                               requires `gpu` */
+    SageGpuDevice *gpu;           /* Vulkan device for VK pressure solvers (not owned), or NULL */
 } SageFlowConfig;
 
 typedef struct SageFlowStats {
@@ -123,6 +136,14 @@ typedef struct SageFlowStats {
     float max_curl_per_s;
     float max_temperature_k;
     float min_temperature_k;
+    /* ABI 2 (M27) */
+    uint32_t pressure_solver;         /* SagePressureSolverKind used by the last step */
+    uint32_t pressure_status;         /* SagePressureStatus of the last step */
+    uint32_t pressure_failed_solves;  /* Cumulative steps whose solve missed a set tolerance
+                                         (or stagnated/diverged/broke down); a requested
+                                         run-to-the-cap (tolerance 0) is not a failure */
+    uint32_t pressure_warm_start_invalidations; /* Cumulative topology changes that
+                                                   discarded the previous pressure */
 } SageFlowStats;
 
 /* Writable field view. Writes are only valid between steps; the solver reads
@@ -152,8 +173,9 @@ void sage_flow_destroy(SageFlowGrid *grid);
 SageResult sage_flow_view(SageFlowGrid *grid, SageFlowView *out_view);
 SageResult sage_flow_get_stats(const SageFlowGrid *grid, SageFlowStats *out_stats);
 
-/* Marks a cell solid (blocking all its faces) or fluid. Invalidates the next
- * pressure warm start; boundary enforcement clears closed-face velocities. */
+/* Marks a cell solid (blocking all its faces) or fluid. Clears the cell velocity.
+ * Returns SAGE_ERR_UNSUPPORTED when the grid is configured for the FFT solver,
+ * which only accepts unobstructed periodic domains. */
 SageResult sage_flow_set_solid_cell(SageFlowGrid *grid, uint32_t x, uint32_t y, uint32_t z,
                                     int32_t solid);
 
@@ -174,80 +196,20 @@ SageResult sage_flow_curl(const SageFlowGrid *grid, float *out_curl_xyz);
  *   (A p)_c = sum over open faces of (p_neighbor - p_c) / dx^2
  * Open faces are derived from the solid mask and boundary mode; the operator
  * is symmetric negative semi-definite and singular on closed domains (the
- * constant gauge), matching the Jacobi reference used by the projection. */
+ * constant gauge). This is sage_pressure_apply on the grid's problem. */
 SageResult sage_flow_poisson_apply(const SageFlowGrid *grid, const float *pressure_in,
                                    float *out_ap);
 
 typedef struct SageFlowPressureReport {
-    uint32_t iterations; /* Jacobi sweeps performed */
+    uint32_t iterations; /* solver iterations performed */
     float residual;      /* final ||b - A p|| / ||b|| (0 when ||b|| == 0) */
     int32_t converged;   /* 1 when the residual reached the configured tolerance */
 } SageFlowPressureReport;
 
-/* M27 pressure portfolio. All methods solve the same M26 MAC-grid Laplacian.
- * FFT is restricted to power-of-two periodic boxes without solid cells or
- * coefficient arrays. The iterative methods accept wall, periodic, weighted
- * and disconnected fluid regions.
- * A tolerance is required for the portfolio; cap/stagnation are failures.
- * Sweep order is row-major (x fastest), red then black for RBGS/SOR. */
-typedef enum SageFlowPressureMethod {
-    SAGE_FLOW_PRESSURE_JACOBI = 0,
-    SAGE_FLOW_PRESSURE_RBGS = 1,
-    SAGE_FLOW_PRESSURE_SOR = 2,
-    SAGE_FLOW_PRESSURE_PCG = 3,
-    SAGE_FLOW_PRESSURE_FFT = 4
-} SageFlowPressureMethod;
-
-typedef struct SageFlowPressureSolverConfig {
-    uint32_t abi_version; /* SAGE_FLOW_PRESSURE_SOLVER_ABI_VERSION */
-    SageFlowPressureMethod method;
-    uint32_t max_iterations; /* 0 selects 400; FFT uses one transform pair */
-    float tolerance; /* relative L2 residual, in (0, 1] */
-    float sor_omega; /* SOR only: (1, 2); 0 uses a grid-size heuristic */
-    uint32_t stagnation_window; /* 0 disables; otherwise successive residual checks */
-    /* Optional face weights for variable-coefficient projection. All three
-     * must be supplied together, in SageFlowView u/v/w order and lengths.
-     * Nonnegative finite values; 0 closes a face. Periodic alias layers must
-     * equal their first layers. Arrays are borrowed until the next set call
-     * or the grid is destroyed. Call set again after changing their contents
-     * to invalidate the warm start. FFT rejects any coefficient arrays. */
-    const float *face_coeff_u;
-    const float *face_coeff_v;
-    const float *face_coeff_w;
-} SageFlowPressureSolverConfig;
-
-typedef struct SageFlowPressureSolveReport {
-    uint32_t abi_version;
-    SageFlowPressureMethod method;
-    uint32_t iterations;
-    float residual; /* ||compatible_rhs - A p|| / ||compatible_rhs|| */
-    int32_t converged;
-    int32_t stagnated;
-    uint64_t topology_epoch;
-    size_t scratch_bytes; /* peak solver scratch allocation */
-    float rhs_removed_l2; /* RMS incompatible island-mean RHS, in RHS units */
-} SageFlowPressureSolveReport;
-
-SageFlowPressureSolverConfig sage_flow_pressure_solver_default(void);
-SageResult sage_flow_pressure_solver_set(SageFlowGrid *grid,
-                                         const SageFlowPressureSolverConfig *config);
-/* Returns SAGE_ERR_NOT_FOUND until set() opts the grid into the portfolio. */
-SageResult sage_flow_pressure_solver_get(const SageFlowGrid *grid,
-                                         SageFlowPressureSolverConfig *out_config);
-SageResult sage_flow_pressure_solve_ex(SageFlowGrid *grid, const float *rhs,
-                                       const float *guess, float *out_pressure,
-                                       const SageFlowPressureSolverConfig *config,
-                                       SageFlowPressureSolveReport *out_report);
-SageResult sage_flow_pressure_apply_ex(SageFlowGrid *grid, const float *pressure_in,
-                                       float *out_ap,
-                                       const SageFlowPressureSolverConfig *config);
-/* Last portfolio solve, including a failed solve inside sage_flow_step(). */
-SageResult sage_flow_pressure_last_report(const SageFlowGrid *grid,
-                                          SageFlowPressureSolveReport *out_report);
-
-/* Iterative damped-Jacobi (omega = 2/3) reference solve of A p = rhs, warm-started from
- * `guess` (may be NULL for zero), writing the solution to out_pressure and a
- * report. The closed-domain gauge removes the mean of rhs before solving.
+/* Solve of A p = rhs with the configured pressure_solver, warm-started from
+ * `guess` (may be NULL for zero; discarded if the solid mask changed since the
+ * grid's previous solve), writing the solution to out_pressure and a report.
+ * Each singular island's rhs mean is removed before solving (compatibility).
  * Converges to the configured pressure_tolerance (<= 0 = run to the iteration
  * cap); a cap hit is reported as converged = 0, never hidden. */
 SageResult sage_flow_pressure_solve(SageFlowGrid *grid, const float *rhs, const float *guess,

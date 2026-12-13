@@ -9,21 +9,23 @@
  *      and cell scalars (density, temperature)
  *   3. external forces: gravity, Boussinesq buoyancy, vorticity confinement
  *   4. explicit viscosity diffusion
- *   5. pressure Poisson (Jacobi) on div(u)/dt, zero-mean gauge, then the
- *      face-velocity correction with the same discrete gradient
+ *   5. pressure Poisson on div(u)/dt through the M27 sage_pressure portfolio
+ *      (per-island gauges), then the face-velocity correction with the same
+ *      discrete gradient
  *   6. cooling and diagnostics (divergence before/after, residual, curl, KE)
  */
 #include "sage/sage_flow.h"
+#include "sage/sage_field.h"
 
 #include <math.h>
 #include <string.h>
 
 #define FLOW_EPS 1e-12f
-#define FLOW_RESIDUAL_CHECK 8u /* residual evaluated every N Jacobi sweeps and at the cap */
 
 struct SageFlowGrid {
     SageAllocator alloc;
     SageFlowConfig cfg;
+    SageFieldQuality field_quality;
     uint32_t nx, ny, nz;
     float dx;
     float *u, *v, *w;        /* Face velocities (current) */
@@ -34,8 +36,7 @@ struct SageFlowGrid {
     float *temperature, *temperature2;
     float *divergence;       /* per-cell scratch */
     float *rhs;              /* Poisson right-hand side (div/dt with the mean removed) */
-    double *p64;             /* pressure solve in double (float storage stays at the API) */
-    double *p64b;
+    SagePressureSolver *ps;  /* M27 pressure backend (configured pressure_solver) */
     float *curl;             /* 3 floats per cell */
     float *confine;          /* 3 floats per cell (confinement force) */
     uint8_t *solid;
@@ -43,12 +44,6 @@ struct SageFlowGrid {
     uint8_t *u_open, *v_open, *w_open;
     uint8_t *open_count;     /* per-cell number of open faces */
     int masks_dirty;
-    uint64_t topology_epoch;
-    SageFlowPressureSolverConfig pressure_solver;
-    SageFlowPressureSolveReport last_pressure_report;
-    int has_pressure_report;
-    int pressure_portfolio_enabled;
-    int pressure_warm_invalid;
     uint64_t steps;
     SageFlowStats last;
 };
@@ -96,8 +91,8 @@ static void flow_rebuild_masks(SageFlowGrid *g) {
             for (i = 0; i <= nx; ++i) {
                 int open;
                 if (per) {
-                    open = !g->solid[c_index(g, (i + nx - 1) % nx, j, k)] &&
-                           !g->solid[c_index(g, i % nx, j, k)];
+                    open = !g->solid[c_index(g, flow_wrap(i - 1, nx), j, k)] &&
+                           !g->solid[c_index(g, flow_wrap(i, nx), j, k)];
                 } else if (i == 0 || i == nx) {
                     open = 0;
                 } else {
@@ -112,8 +107,8 @@ static void flow_rebuild_masks(SageFlowGrid *g) {
             for (i = 0; i < nx; ++i) {
                 int open;
                 if (per) {
-                    open = !g->solid[c_index(g, i, (j + ny - 1) % ny, k)] &&
-                           !g->solid[c_index(g, i, j % ny, k)];
+                    open = !g->solid[c_index(g, i, flow_wrap(j - 1, ny), k)] &&
+                           !g->solid[c_index(g, i, flow_wrap(j, ny), k)];
                 } else if (j == 0 || j == ny) {
                     open = 0;
                 } else {
@@ -128,8 +123,8 @@ static void flow_rebuild_masks(SageFlowGrid *g) {
             for (i = 0; i < nx; ++i) {
                 int open;
                 if (per) {
-                    open = !g->solid[c_index(g, i, j, (k + nz - 1) % nz)] &&
-                           !g->solid[c_index(g, i, j, k % nz)];
+                    open = !g->solid[c_index(g, i, j, flow_wrap(k - 1, nz))] &&
+                           !g->solid[c_index(g, i, j, flow_wrap(k, nz))];
                 } else if (k == 0 || k == nz) {
                     open = 0;
                 } else {
@@ -196,25 +191,19 @@ static void flow_enforce_boundaries(SageFlowGrid *g) {
         for (j = 0; j < ny; ++j)
             for (i = 0; i <= nx; ++i) {
                 size_t id = u_index(g, i, j, k);
-                if (!g->u_open[id] || (g->pressure_portfolio_enabled &&
-                    g->pressure_solver.face_coeff_u &&
-                    g->pressure_solver.face_coeff_u[id] == 0.0f)) g->u[id] = 0.0f;
+                if (!g->u_open[id]) g->u[id] = 0.0f;
             }
     for (k = 0; k < nz; ++k)
         for (j = 0; j <= ny; ++j)
             for (i = 0; i < nx; ++i) {
                 size_t id = v_index(g, i, j, k);
-                if (!g->v_open[id] || (g->pressure_portfolio_enabled &&
-                    g->pressure_solver.face_coeff_v &&
-                    g->pressure_solver.face_coeff_v[id] == 0.0f)) g->v[id] = 0.0f;
+                if (!g->v_open[id]) g->v[id] = 0.0f;
             }
     for (k = 0; k <= nz; ++k)
         for (j = 0; j < ny; ++j)
             for (i = 0; i < nx; ++i) {
                 size_t id = w_index(g, i, j, k);
-                if (!g->w_open[id] || (g->pressure_portfolio_enabled &&
-                    g->pressure_solver.face_coeff_w &&
-                    g->pressure_solver.face_coeff_w[id] == 0.0f)) g->w[id] = 0.0f;
+                if (!g->w_open[id]) g->w[id] = 0.0f;
             }
     if (per) {
         for (k = 0; k < nz; ++k) {
@@ -382,17 +371,51 @@ static float flow_tap_value(const FlowTaps *taps, const float *field) {
     return s;
 }
 
+typedef struct FlowFieldFetch {
+    const SageFlowGrid *grid;
+    const float *field;
+    FlowTapKind kind;
+} FlowFieldFetch;
+static float flow_field_fetch(void *context,int32_t x,int32_t y,int32_t z,uint32_t component) {
+    const FlowFieldFetch *f=(const FlowFieldFetch*)context;
+    const SageFlowGrid *g=f->grid;
+    size_t i;
+    (void)component;
+    if(f->kind==FLOW_TAP_U)i=u_index(g,x,y,z);
+    else if(f->kind==FLOW_TAP_V)i=v_index(g,x,y,z);
+    else if(f->kind==FLOW_TAP_W)i=w_index(g,x,y,z);
+    else { i=c_index(g,x,y,z); if(g->solid[i])i=g->ghost[i]; }
+    return f->field[i];
+}
+static float flow_sample_cubic(const SageFlowGrid *g,FlowTapKind kind,const float *data,const float pos[3]) {
+    SageFieldView v;
+    FlowFieldFetch fetch={g,data,kind};
+    float out=0;
+    memset(&v,0,sizeof(v)); v.dims[0]=g->nx; v.dims[1]=g->ny; v.dims[2]=g->nz;
+    v.components=1; v.fetch=flow_field_fetch; v.context=&fetch;
+    v.boundary=flow_periodic(g)?SAGE_FIELD_PERIODIC:SAGE_FIELD_CLAMP;
+    for(int a=0;a<3;++a) {
+        v.origin[a]=kind==(FlowTapKind)a?0:.5f*g->dx;
+        v.spacing[a]=g->dx;
+        if(!flow_periodic(g) && kind==(FlowTapKind)a)++v.dims[a];
+    }
+    (void)sage_field_sample(&v,pos,SAGE_FIELD_TRICUBIC_LIMITED,kind==FLOW_TAP_CELL,&out,NULL);
+    return out;
+}
 static float flow_sample_u(const SageFlowGrid *g, const float pos[3]) {
+    if(g->field_quality.interpolation==SAGE_FIELD_TRICUBIC_LIMITED)return flow_sample_cubic(g,FLOW_TAP_U,g->u,pos);
     FlowTaps t;
     flow_tap_gather(g, FLOW_TAP_U, g->u, pos, &t);
     return flow_tap_value(&t, g->u);
 }
 static float flow_sample_v(const SageFlowGrid *g, const float pos[3]) {
+    if(g->field_quality.interpolation==SAGE_FIELD_TRICUBIC_LIMITED)return flow_sample_cubic(g,FLOW_TAP_V,g->v,pos);
     FlowTaps t;
     flow_tap_gather(g, FLOW_TAP_V, g->v, pos, &t);
     return flow_tap_value(&t, g->v);
 }
 static float flow_sample_w(const SageFlowGrid *g, const float pos[3]) {
+    if(g->field_quality.interpolation==SAGE_FIELD_TRICUBIC_LIMITED)return flow_sample_cubic(g,FLOW_TAP_W,g->w,pos);
     FlowTaps t;
     flow_tap_gather(g, FLOW_TAP_W, g->w, pos, &t);
     return flow_tap_value(&t, g->w);
@@ -483,7 +506,8 @@ static void flow_advect_field(SageFlowGrid *g, FlowField which, float *src, floa
                 {
                     FlowTaps taps;
                     flow_tap_gather(g, kind, src, back, &taps);
-                    dst[id] = flow_tap_value(&taps, src);
+                    dst[id] = g->field_quality.interpolation==SAGE_FIELD_TRICUBIC_LIMITED ?
+                        flow_sample_cubic(g,kind,src,back) : flow_tap_value(&taps, src);
                 }
             }
         }
@@ -550,33 +574,18 @@ static void flow_advect_correct(SageFlowGrid *g, FlowField which, const float *s
 /* ------------------------------------------------------------------ */
 /* Diagnostics                                                         */
 /* ------------------------------------------------------------------ */
-static float flow_open_velocity(uint8_t open, const float *coeff, size_t face,
-                                float velocity) {
-    return open && (!coeff || coeff[face] > 0.0f) ? velocity : 0.0f;
-}
-
 static float flow_div_cell(const SageFlowGrid *g, int32_t i, int32_t j, int32_t k) {
     const int32_t nx = (int32_t)g->nx, ny = (int32_t)g->ny, nz = (int32_t)g->nz;
     const int32_t per = flow_periodic(g);
     int32_t ip = i + 1, jp = j + 1, kp = k + 1;
-    size_t ul, ur, vl, vr, wl, wr;
-    const float *cu = g->pressure_portfolio_enabled ? g->pressure_solver.face_coeff_u : NULL;
-    const float *cv = g->pressure_portfolio_enabled ? g->pressure_solver.face_coeff_v : NULL;
-    const float *cw = g->pressure_portfolio_enabled ? g->pressure_solver.face_coeff_w : NULL;
     if (per) {
         ip = flow_wrap(ip, nx);
         jp = flow_wrap(jp, ny);
         kp = flow_wrap(kp, nz);
     }
-    ul = u_index(g, i, j, k); ur = u_index(g, ip, j, k);
-    vl = v_index(g, i, j, k); vr = v_index(g, i, jp, k);
-    wl = w_index(g, i, j, k); wr = w_index(g, i, j, kp);
-    return (flow_open_velocity(g->u_open[ur], cu, ur, g->u[ur]) -
-            flow_open_velocity(g->u_open[ul], cu, ul, g->u[ul]) +
-            flow_open_velocity(g->v_open[vr], cv, vr, g->v[vr]) -
-            flow_open_velocity(g->v_open[vl], cv, vl, g->v[vl]) +
-            flow_open_velocity(g->w_open[wr], cw, wr, g->w[wr]) -
-            flow_open_velocity(g->w_open[wl], cw, wl, g->w[wl])) /
+    return (g->u[u_index(g, ip, j, k)] - g->u[u_index(g, i, j, k)] +
+            g->v[v_index(g, i, jp, k)] - g->v[v_index(g, i, j, k)] +
+            g->w[w_index(g, i, j, kp)] - g->w[w_index(g, i, j, k)]) /
            g->dx;
 }
 
@@ -635,184 +644,46 @@ static void flow_curl_all(const SageFlowGrid *g, float *out3) {
 /* ------------------------------------------------------------------ */
 /* Pressure                                                            */
 /* ------------------------------------------------------------------ */
-static void flow_poisson_apply_internal(const SageFlowGrid *g, const float *p, float *out) {
-    const int32_t nx = (int32_t)g->nx, ny = (int32_t)g->ny, nz = (int32_t)g->nz;
-    const int32_t per = flow_periodic(g);
-    const float inv_dx2 = 1.0f / (g->dx * g->dx);
-    int32_t i, j, k;
-    for (k = 0; k < nz; ++k) {
-        for (j = 0; j < ny; ++j) {
-            for (i = 0; i < nx; ++i) {
-                size_t c = c_index(g, i, j, k);
-                float sum = 0.0f;
-                int32_t im = per ? flow_wrap(i - 1, nx) : i - 1;
-                int32_t ip = per ? flow_wrap(i + 1, nx) : i + 1;
-                int32_t jm = per ? flow_wrap(j - 1, ny) : j - 1;
-                int32_t jp = per ? flow_wrap(j + 1, ny) : j + 1;
-                int32_t km = per ? flow_wrap(k - 1, nz) : k - 1;
-                int32_t kp = per ? flow_wrap(k + 1, nz) : k + 1;
-                if (g->u_open[u_index(g, i, j, k)])
-                    sum += (p[c_index(g, im, j, k)] - p[c]) * inv_dx2;
-                if (g->u_open[u_index(g, i + 1, j, k)])
-                    sum += (p[c_index(g, ip, j, k)] - p[c]) * inv_dx2;
-                if (g->v_open[v_index(g, i, j, k)])
-                    sum += (p[c_index(g, i, jm, k)] - p[c]) * inv_dx2;
-                if (g->v_open[v_index(g, i, j + 1, k)])
-                    sum += (p[c_index(g, i, jp, k)] - p[c]) * inv_dx2;
-                if (g->w_open[w_index(g, i, j, k)])
-                    sum += (p[c_index(g, i, j, km)] - p[c]) * inv_dx2;
-                if (g->w_open[w_index(g, i, j, k + 1)])
-                    sum += (p[c_index(g, i, j, kp)] - p[c]) * inv_dx2;
-                out[c] = sum;
-            }
-        }
-    }
+static void flow_pressure_problem(const SageFlowGrid *g, SagePressureProblem *pb) {
+    SagePressureBoundary b = flow_periodic(g) ? SAGE_PRESSURE_BOUNDARY_PERIODIC
+                                              : SAGE_PRESSURE_BOUNDARY_WALL;
+    memset(pb, 0, sizeof(*pb));
+    pb->dims[0] = g->nx;
+    pb->dims[1] = g->ny;
+    pb->dims[2] = g->nz;
+    pb->cell_size_m = g->dx;
+    pb->boundary[0] = pb->boundary[1] = pb->boundary[2] = b;
+    pb->cell_type = g->solid; /* 0 = FLUID, 1 = SOLID */
 }
 
-static double flow_poisson_residual64(const SageFlowGrid *g, const double *p, const float *b) {
-    const int32_t nx = (int32_t)g->nx, ny = (int32_t)g->ny, nz = (int32_t)g->nz;
-    const int32_t per = flow_periodic(g);
-    const double inv_dx2 = 1.0 / ((double)g->dx * (double)g->dx);
-    size_t cells = (size_t)nx * ny * nz;
-    double r2 = 0.0, b2 = 0.0, rsum = 0.0;
-    int32_t i, j, k;
-    for (k = 0; k < nz; ++k) {
-        for (j = 0; j < ny; ++j) {
-            for (i = 0; i < nx; ++i) {
-                size_t cc = c_index(g, i, j, k);
-                double sum = 0.0;
-                double pc = p[cc];
-                int32_t im = per ? flow_wrap(i - 1, nx) : i - 1;
-                int32_t ip = per ? flow_wrap(i + 1, nx) : i + 1;
-                int32_t jm = per ? flow_wrap(j - 1, ny) : j - 1;
-                int32_t jp = per ? flow_wrap(j + 1, ny) : j + 1;
-                int32_t km = per ? flow_wrap(k - 1, nz) : k - 1;
-                int32_t kp = per ? flow_wrap(k + 1, nz) : k + 1;
-                if (g->u_open[u_index(g, i, j, k)]) sum += p[c_index(g, im, j, k)] - pc;
-                if (g->u_open[u_index(g, i + 1, j, k)]) sum += p[c_index(g, ip, j, k)] - pc;
-                if (g->v_open[v_index(g, i, j, k)]) sum += p[c_index(g, i, jm, k)] - pc;
-                if (g->v_open[v_index(g, i, j + 1, k)]) sum += p[c_index(g, i, jp, k)] - pc;
-                if (g->w_open[w_index(g, i, j, k)]) sum += p[c_index(g, i, j, km)] - pc;
-                if (g->w_open[w_index(g, i, j, k + 1)]) sum += p[c_index(g, i, j, kp)] - pc;
-                {
-                    double r = (double)b[cc] - sum * inv_dx2;
-                    r2 += r * r;
-                    rsum += r;
-                }
-                b2 += (double)b[cc] * (double)b[cc];
-            }
-        }
-    }
-    /* Closed Neumann systems are singular along the constant gauge: the
-     * constant residual component is not reducible by any pressure. Report the
-     * residual of the solvable subspace. */
-    r2 -= rsum * rsum / (double)cells;
-    if (r2 < 0.0) r2 = 0.0;
-    return b2 > 1e-30 ? sqrt(r2 / b2) : 0.0;
+static void flow_record_pressure(SageFlowGrid *g, SageResult rc, const SagePressureReport *rep) {
+    int32_t requested_cap = !(g->cfg.pressure_tolerance > 0.0f) &&
+                            rep->status == SAGE_PRESSURE_MAX_ITERATIONS;
+    g->last.pressure_iterations = rep->iterations;
+    g->last.pressure_residual = rep->residual;
+    g->last.pressure_converged = rep->converged;
+    g->last.pressure_solver = (uint32_t)rep->solver;
+    g->last.pressure_status = (uint32_t)rep->status;
+    if (rc != SAGE_OK || (!rep->converged && !requested_cap)) g->last.pressure_failed_solves++;
+    if (rep->warm_start_invalidated) g->last.pressure_warm_start_invalidations++;
 }
-
-/* Damped Jacobi (omega = 2/3) in double precision: float storage would floor
- * the relative residual near 1e-6 at the float fixed point of p. Undamped
- * Jacobi additionally leaves the checkerboard mode (eigenvalue -1 on any
- * bipartite grid) undamped. Warm-started from p's current float contents. */
-static void flow_jacobi_solve(SageFlowGrid *g, const float *rhs_in, float scale, float *p,
-                              uint32_t *out_iterations, float *out_residual,
-                              int32_t *out_converged) {
-    const int32_t nx = (int32_t)g->nx, ny = (int32_t)g->ny, nz = (int32_t)g->nz;
-    const int32_t per = flow_periodic(g);
-    const double dx2 = (double)g->dx * (double)g->dx;
-    size_t cells = (size_t)nx * ny * nz, c;
-    float *b = g->rhs;
-    double *pa = g->p64, *pb = g->p64b;
-    uint32_t it, cap = g->cfg.pressure_iterations;
-    double mean = 0.0, bnorm = 0.0;
-    int32_t i, j, k;
-    double residual = 0.0;
-
-    for (c = 0; c < cells; ++c) mean += (double)rhs_in[c];
-    mean /= (double)cells;
-    for (c = 0; c < cells; ++c) {
-        b[c] = (float)(((double)rhs_in[c] - mean) * (double)scale);
-        bnorm += (double)b[c] * (double)b[c];
-    }
-    if (bnorm <= 1e-30) {
-        for (c = 0; c < cells; ++c) p[c] = 0.0f;
-        *out_iterations = 0u;
-        *out_residual = 0.0f;
-        *out_converged = 1;
-        return;
-    }
-    for (c = 0; c < cells; ++c) pa[c] = (double)p[c];
-    *out_converged = 0;
-    for (it = 1u; it <= cap; ++it) {
-        for (k = 0; k < nz; ++k) {
-            for (j = 0; j < ny; ++j) {
-                for (i = 0; i < nx; ++i) {
-                    size_t cc = c_index(g, i, j, k);
-                    double sum = 0.0;
-                    uint32_t n = g->open_count[cc];
-                    int32_t im = per ? flow_wrap(i - 1, nx) : i - 1;
-                    int32_t ip = per ? flow_wrap(i + 1, nx) : i + 1;
-                    int32_t jm = per ? flow_wrap(j - 1, ny) : j - 1;
-                    int32_t jp = per ? flow_wrap(j + 1, ny) : j + 1;
-                    int32_t km = per ? flow_wrap(k - 1, nz) : k - 1;
-                    int32_t kp = per ? flow_wrap(k + 1, nz) : k + 1;
-                    if (n == 0u) {
-                        pb[cc] = pa[cc];
-                        continue;
-                    }
-                    if (g->u_open[u_index(g, i, j, k)]) sum += pa[c_index(g, im, j, k)];
-                    if (g->u_open[u_index(g, i + 1, j, k)]) sum += pa[c_index(g, ip, j, k)];
-                    if (g->v_open[v_index(g, i, j, k)]) sum += pa[c_index(g, i, jm, k)];
-                    if (g->v_open[v_index(g, i, j + 1, k)]) sum += pa[c_index(g, i, jp, k)];
-                    if (g->w_open[w_index(g, i, j, k)]) sum += pa[c_index(g, i, j, km)];
-                    if (g->w_open[w_index(g, i, j, k + 1)]) sum += pa[c_index(g, i, j, kp)];
-                    {
-                        double pj = (sum - (double)b[cc] * dx2) / (double)n;
-                        pb[cc] = pa[cc] + (2.0 / 3.0) * (pj - pa[cc]);
-                    }
-                }
-            }
-        }
-        {
-            double *t = pa;
-            pa = pb;
-            pb = t;
-        }
-        if (g->cfg.pressure_tolerance > 0.0f && (it % FLOW_RESIDUAL_CHECK) == 0u) {
-            residual = flow_poisson_residual64(g, pa, b);
-            if (residual <= (double)g->cfg.pressure_tolerance) {
-                *out_iterations = it;
-                *out_residual = (float)residual;
-                *out_converged = 1;
-                break;
-            }
-        }
-    }
-    if (!*out_converged) {
-        residual = flow_poisson_residual64(g, pa, b);
-        *out_iterations = cap;
-        *out_residual = (float)residual;
-        *out_converged =
-            (g->cfg.pressure_tolerance > 0.0f && residual <= (double)g->cfg.pressure_tolerance) ? 1
-                                                                                                 : 0;
-    }
-    /* Zero-mean gauge so the warm start cannot accumulate a constant. */
-    mean = 0.0;
-    for (c = 0; c < cells; ++c) mean += pa[c];
-    mean /= (double)cells;
-    for (c = 0; c < cells; ++c) p[c] = (float)(pa[c] - mean);
-}
-
-#include "sage_flow_pressure_m27.inl"
 
 static void flow_pressure_solve(SageFlowGrid *g, float dt) {
-    if (g->pressure_warm_invalid) {
-        memset(g->pressure, 0, (size_t)g->nx * g->ny * g->nz * sizeof(float));
-        g->pressure_warm_invalid = 0;
+    SagePressureProblem pb;
+    SagePressureReport rep;
+    SageResult rc;
+    size_t c, cells = (size_t)g->nx * g->ny * g->nz;
+    const float inv_dt = 1.0f / dt;
+    flow_pressure_problem(g, &pb);
+    for (c = 0; c < cells; ++c) g->rhs[c] = g->divergence[c] * inv_dt;
+    memset(&rep, 0, sizeof(rep));
+    rc = sage_pressure_solve(g->ps, &pb, g->rhs, g->pressure, &rep);
+    if (rc != SAGE_OK) {
+        /* Nothing was solved: skip the correction rather than apply a stale field. */
+        memset(g->pressure, 0, cells * sizeof(float));
+        rep.converged = 0;
     }
-    flow_jacobi_solve(g, g->divergence, 1.0f / dt, g->pressure, &g->last.pressure_iterations,
-                      &g->last.pressure_residual, &g->last.pressure_converged);
+    flow_record_pressure(g, rc, &rep);
 }
 
 static void flow_project_velocity(SageFlowGrid *g, float dt) {
@@ -830,9 +701,7 @@ static void flow_project_velocity(SageFlowGrid *g, float dt) {
                     int32_t ip = per ? flow_wrap(i, nx) : i; /* face i between cells i-1 and i */
                     float qr = g->pressure[c_index(g, ip, j, k)];
                     float ql = g->pressure[c_index(g, im, j, k)];
-                    const float coeff = g->pressure_portfolio_enabled &&
-                        g->pressure_solver.face_coeff_u ? g->pressure_solver.face_coeff_u[id] : 1.0f;
-                    g->u[id] -= dt * coeff * (qr - ql) * inv_dx;
+                    g->u[id] -= dt * (qr - ql) * inv_dx;
                 }
             }
         }
@@ -847,9 +716,7 @@ static void flow_project_velocity(SageFlowGrid *g, float dt) {
                     int32_t jp = per ? flow_wrap(j, ny) : j;
                     float qr = g->pressure[c_index(g, i, jp, k)];
                     float ql = g->pressure[c_index(g, i, jm, k)];
-                    const float coeff = g->pressure_portfolio_enabled &&
-                        g->pressure_solver.face_coeff_v ? g->pressure_solver.face_coeff_v[id] : 1.0f;
-                    g->v[id] -= dt * coeff * (qr - ql) * inv_dx;
+                    g->v[id] -= dt * (qr - ql) * inv_dx;
                 }
             }
         }
@@ -864,9 +731,7 @@ static void flow_project_velocity(SageFlowGrid *g, float dt) {
                     int32_t kp = per ? flow_wrap(k, nz) : k;
                     float qr = g->pressure[c_index(g, i, j, kp)];
                     float ql = g->pressure[c_index(g, i, j, km)];
-                    const float coeff = g->pressure_portfolio_enabled &&
-                        g->pressure_solver.face_coeff_w ? g->pressure_solver.face_coeff_w[id] : 1.0f;
-                    g->w[id] -= dt * coeff * (qr - ql) * inv_dx;
+                    g->w[id] -= dt * (qr - ql) * inv_dx;
                 }
             }
         }
@@ -1114,7 +979,7 @@ SageFlowConfig sage_flow_config_default(void) {
     c.boundary = SAGE_FLOW_BOUNDARY_WALLS;
     c.advection = SAGE_FLOW_ADVECT_RK2;
     c.pressure_iterations = 400u;
-    c.pressure_tolerance = 0.0f;
+    c.pressure_tolerance = 1e-6f;
     c.density_kg_m3 = 1.2f;
     c.kinematic_viscosity_m2_s = 0.0f;
     c.gravity_m_s2[0] = 0.0f;
@@ -1124,6 +989,7 @@ SageFlowConfig sage_flow_config_default(void) {
     c.ambient_temperature_k = 293.15f;
     c.cooling_per_second = 0.0f;
     c.vorticity_strength = 0.0f;
+    c.pressure_solver = SAGE_PRESSURE_SOLVER_AUTO;
     return c;
 }
 
@@ -1151,6 +1017,10 @@ SageResult sage_flow_config_validate(const SageFlowConfig *config, SageFlowConfi
         return SAGE_ERR_ARGUMENT;
     if (c.boundary != SAGE_FLOW_BOUNDARY_PERIODIC && c.boundary != SAGE_FLOW_BOUNDARY_WALLS)
         return SAGE_ERR_ARGUMENT;
+    if ((uint32_t)c.pressure_solver >= (uint32_t)SAGE_PRESSURE_SOLVER_COUNT) return SAGE_ERR_ARGUMENT;
+    if (c.pressure_solver == SAGE_PRESSURE_SOLVER_VK_PCG_MG && !c.gpu) return SAGE_ERR_ARGUMENT;
+    if (c.pressure_solver == SAGE_PRESSURE_SOLVER_FFT && c.boundary != SAGE_FLOW_BOUNDARY_PERIODIC)
+        return SAGE_ERR_UNSUPPORTED;
     if (out) *out = c;
     return SAGE_OK;
 }
@@ -1169,12 +1039,11 @@ SageFlowGrid *sage_flow_create(const SageFlowConfig *config, const SageAllocator
     if (!g) return NULL;
     g->alloc = alloc;
     g->cfg = c;
+    g->field_quality = sage_field_quality_default();
     g->nx = c.dims[0];
     g->ny = c.dims[1];
     g->nz = c.dims[2];
     g->dx = c.cell_size_m;
-    g->topology_epoch = 1u;
-    g->pressure_solver = sage_flow_pressure_solver_default();
     uc = (size_t)(g->nx + 1u) * g->ny * g->nz;
     vc = (size_t)g->nx * (g->ny + 1u) * g->nz;
     wc = (size_t)g->nx * g->ny * (g->nz + 1u);
@@ -1194,8 +1063,16 @@ SageFlowGrid *sage_flow_create(const SageFlowConfig *config, const SageAllocator
     g->temperature2 = (float *)sage_calloc(&alloc, cc, sizeof(float));
     g->divergence = (float *)sage_calloc(&alloc, cc, sizeof(float));
     g->rhs = (float *)sage_calloc(&alloc, cc, sizeof(float));
-    g->p64 = (double *)sage_calloc(&alloc, cc, sizeof(double));
-    g->p64b = (double *)sage_calloc(&alloc, cc, sizeof(double));
+    {
+        SagePressureConfig pc = sage_pressure_config_default();
+        pc.solver = c.pressure_solver;
+        pc.max_iterations = c.pressure_iterations;
+        pc.tolerance = c.pressure_tolerance;
+        pc.warm_start = 1;
+        pc.failure_policy = SAGE_PRESSURE_FAILURE_KEEP_BEST;
+        pc.gpu = c.gpu;
+        g->ps = sage_pressure_create(&pc, &alloc);
+    }
     g->curl = (float *)sage_calloc(&alloc, cc * 3u, sizeof(float));
     g->confine = (float *)sage_calloc(&alloc, cc * 3u, sizeof(float));
     g->solid = (uint8_t *)sage_calloc(&alloc, cc, 1u);
@@ -1205,8 +1082,8 @@ SageFlowGrid *sage_flow_create(const SageFlowConfig *config, const SageAllocator
     g->w_open = (uint8_t *)sage_calloc(&alloc, wc, 1u);
     g->open_count = (uint8_t *)sage_calloc(&alloc, cc, 1u);
     if (!g->u || !g->u2 || !g->pressure || !g->pressure2 || !g->density || !g->density2 ||
-        !g->temperature || !g->temperature2 || !g->divergence || !g->rhs || !g->p64 ||
-        !g->p64b || !g->curl || !g->confine || !g->solid || !g->ghost || !g->u_open ||
+        !g->temperature || !g->temperature2 || !g->divergence || !g->rhs || !g->ps ||
+        !g->curl || !g->confine || !g->solid || !g->ghost || !g->u_open ||
         !g->v_open || !g->w_open || !g->open_count) {
         sage_flow_destroy(g);
         return NULL;
@@ -1232,8 +1109,7 @@ void sage_flow_destroy(SageFlowGrid *grid) {
     sage_free(&grid->alloc, grid->temperature2);
     sage_free(&grid->alloc, grid->divergence);
     sage_free(&grid->alloc, grid->rhs);
-    sage_free(&grid->alloc, grid->p64);
-    sage_free(&grid->alloc, grid->p64b);
+    sage_pressure_destroy(grid->ps);
     sage_free(&grid->alloc, grid->curl);
     sage_free(&grid->alloc, grid->confine);
     sage_free(&grid->alloc, grid->solid);
@@ -1271,13 +1147,12 @@ SageResult sage_flow_set_solid_cell(SageFlowGrid *grid, uint32_t x, uint32_t y, 
                                     int32_t solid) {
     size_t c;
     if (!grid || x >= grid->nx || y >= grid->ny || z >= grid->nz) return SAGE_ERR_ARGUMENT;
+    if (solid && grid->cfg.pressure_solver == SAGE_PRESSURE_SOLVER_FFT) return SAGE_ERR_UNSUPPORTED;
     c = c_index(grid, (int32_t)x, (int32_t)y, (int32_t)z);
-    if (grid->solid[c] == (solid ? 1u : 0u)) return SAGE_OK;
     grid->solid[c] = solid ? 1u : 0u;
     grid->temperature[c] = grid->cfg.ambient_temperature_k;
     grid->density[c] = 0.0f;
-    grid->pressure_warm_invalid = 1;
-    grid->topology_epoch++;
+    grid->pressure[c] = 0.0f;
     grid->masks_dirty = 1;
     return SAGE_OK;
 }
@@ -1327,20 +1202,7 @@ SageResult sage_flow_step(SageFlowGrid *grid, float dt_seconds) {
         for (c = 0; c < cells; ++c) s += (double)g->divergence[c] * (double)g->divergence[c];
         g->last.pre_projection_divergence_l2 = (float)sqrt(s / (double)cells);
     }
-    if (g->pressure_portfolio_enabled) {
-        SageFlowPressureSolveReport report;
-        SageResult pressure_result;
-        for (c = 0; c < cells; ++c) g->divergence[c] /= dt_seconds;
-        pressure_result = sage_flow_pressure_solve_ex(g, g->divergence, g->pressure,
-                                                      g->pressure, &g->pressure_solver,
-                                                      &report);
-        g->last.pressure_iterations = report.iterations;
-        g->last.pressure_residual = report.residual;
-        g->last.pressure_converged = report.converged;
-        if (pressure_result != SAGE_OK) return pressure_result;
-    } else {
-        flow_pressure_solve(g, dt_seconds);
-    }
+    flow_pressure_solve(g, dt_seconds);
     flow_project_velocity(g, dt_seconds);
     flow_enforce_boundaries(g);
 
@@ -1400,47 +1262,63 @@ SageResult sage_flow_step(SageFlowGrid *grid, float dt_seconds) {
     return SAGE_OK;
 }
 
+/* The face masks are a cache of the solid mask; read-only queries refresh it
+ * so they always see the cells set since the last step (M27: M26 read stale
+ * masks between sage_flow_set_solid_cell and the next step). */
+static void flow_refresh_masks(const SageFlowGrid *grid) {
+    if (grid->masks_dirty) flow_rebuild_masks((SageFlowGrid *)grid);
+}
+
 SageResult sage_flow_sample_velocity(const SageFlowGrid *grid, const float position[3],
                                      float out_velocity[3]) {
     if (!grid || !position || !out_velocity) return SAGE_ERR_ARGUMENT;
+    flow_refresh_masks(grid);
     flow_sample_velocity_field(grid, position, out_velocity);
     return SAGE_OK;
 }
 
 SageResult sage_flow_divergence(const SageFlowGrid *grid, float *out_divergence) {
     if (!grid || !out_divergence) return SAGE_ERR_ARGUMENT;
-    if (grid->masks_dirty) flow_rebuild_masks((SageFlowGrid *)grid);
+    flow_refresh_masks(grid);
     flow_divergence_all(grid, out_divergence);
     return SAGE_OK;
 }
 
 SageResult sage_flow_curl(const SageFlowGrid *grid, float *out_curl_xyz) {
     if (!grid || !out_curl_xyz) return SAGE_ERR_ARGUMENT;
+    flow_refresh_masks(grid);
     flow_curl_all(grid, out_curl_xyz);
     return SAGE_OK;
 }
 
 SageResult sage_flow_poisson_apply(const SageFlowGrid *grid, const float *pressure_in,
                                    float *out_ap) {
+    SagePressureProblem pb;
     if (!grid || !pressure_in || !out_ap) return SAGE_ERR_ARGUMENT;
-    if (grid->masks_dirty) flow_rebuild_masks((SageFlowGrid *)grid);
-    flow_poisson_apply_internal(grid, pressure_in, out_ap);
-    return SAGE_OK;
+    flow_pressure_problem(grid, &pb);
+    return sage_pressure_apply(&pb, pressure_in, out_ap);
 }
 
 SageResult sage_flow_pressure_solve(SageFlowGrid *grid, const float *rhs, const float *guess,
                                     float *out_pressure, SageFlowPressureReport *out_report) {
-    SageFlowPressureReport report;
+    SagePressureProblem pb;
+    SagePressureReport rep;
+    SageResult rc;
     size_t cells;
     if (!grid || !rhs || !out_pressure) return SAGE_ERR_ARGUMENT;
     cells = (size_t)grid->nx * grid->ny * grid->nz;
     if (guess && guess != out_pressure) memcpy(out_pressure, guess, cells * sizeof(float));
     else if (!guess) memset(out_pressure, 0, cells * sizeof(float));
     if (grid->masks_dirty) flow_rebuild_masks(grid);
-    flow_jacobi_solve(grid, rhs, 1.0f, out_pressure, &report.iterations, &report.residual,
-                      &report.converged);
-    if (out_report) *out_report = report;
-    return SAGE_OK;
+    flow_pressure_problem(grid, &pb);
+    memset(&rep, 0, sizeof(rep));
+    rc = sage_pressure_solve(grid->ps, &pb, rhs, out_pressure, &rep);
+    if (out_report) {
+        out_report->iterations = rep.iterations;
+        out_report->residual = rep.residual;
+        out_report->converged = rep.converged;
+    }
+    return rc;
 }
 
 SageResult sage_flow_trace_trajectory(SageFlowVelocityFn velocity_fn, void *context,
@@ -1474,4 +1352,37 @@ SageResult sage_flow_trace_trajectory(SageFlowVelocityFn velocity_fn, void *cont
     out_position[1] = p[1];
     out_position[2] = p[2];
     return SAGE_OK;
+}
+
+SageResult sage_flow_inject_curl_noise(SageFlowGrid *g,const SageFieldQuality *q,float seconds,
+                                       float gain,int32_t project,SageFieldProjectionReport *out) {
+    uint32_t dims[3]; size_t i,cells,faces; double sum=0; SageResult result;
+    if(!g || !out || !isfinite(gain) || sage_field_quality_validate(q)!=SAGE_OK)return SAGE_ERR_ARGUMENT;
+    memset(out,0,sizeof(*out)); dims[0]=g->nx; dims[1]=g->ny; dims[2]=g->nz;
+    if(g->masks_dirty)flow_rebuild_masks(g);
+    flow_enforce_boundaries(g);
+    result=sage_field_curl_mac(dims,g->dx,q,seconds,g->u2,g->v2,g->w2);
+    if(result!=SAGE_OK)return result;
+    faces=(size_t)(g->nx+1)*g->ny*g->nz+(size_t)g->nx*(g->ny+1)*g->nz+(size_t)g->nx*g->ny*(g->nz+1);
+    cells=(size_t)g->nx*g->ny*g->nz;
+    for(i=0;i<faces;++i) { float old=g->u[i]; g->u[i]+=gain*g->u2[i]; g->u2[i]=old; }
+    flow_enforce_boundaries(g); flow_divergence_all(g,g->divergence);
+    for(i=0;i<cells;++i)sum+=(double)g->divergence[i]*g->divergence[i];
+    out->divergence_before=(float)sqrt(sum/cells);
+    if(project) {
+        flow_pressure_solve(g,1); flow_project_velocity(g,1); flow_enforce_boundaries(g);
+        if(!g->last.pressure_converged) { memcpy(g->u,g->u2,faces*sizeof(float)); return SAGE_ERR_LIMIT; }
+    }
+    sum=0; flow_divergence_all(g,g->divergence);
+    for(i=0;i<cells;++i)sum+=(double)g->divergence[i]*g->divergence[i];
+    out->divergence_after=(float)sqrt(sum/cells); out->converged=1; return SAGE_OK;
+}
+
+SageResult sage_flow_set_field_quality(SageFlowGrid *g,const SageFieldQuality *q) {
+    if(!g || sage_field_quality_validate(q)!=SAGE_OK)return SAGE_ERR_ARGUMENT;
+    g->field_quality=*q; return SAGE_OK;
+}
+SageResult sage_flow_get_field_quality(const SageFlowGrid *g,SageFieldQuality *out) {
+    if(!g || !out)return SAGE_ERR_ARGUMENT;
+    *out=g->field_quality; return SAGE_OK;
 }

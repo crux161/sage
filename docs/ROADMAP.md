@@ -144,8 +144,8 @@ pins down concrete requirements that shape M1–M4:
 | AI, Navigation & Population (`sage_ai`) | **M10 scoped implementation complete** — navigation, utility behavior and ambient population; production-scale upgrades in M49 |
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path + M20.5 Vibrant `.vbr` complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` and Vibrant HDDA cinematic rendering with the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
-| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done; M27 in progress; M28–M30 planned** |
-| Production capability & shipping qualification | **M31–M60 planned** — assessed below; no engine-wide parity claim |
+| Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done** — `sage_flow` staggered-MAC incompressible reference with Chorin splitting, limited RK2/MacCormack transport, a damped-Jacobi pressure reference and PBF diagnostics. **M27 Done** (KUMO device timing open) — versioned `sage_pressure` interface shared with M26: Jacobi, red–black Gauss–Seidel, SOR with an operator-derived ω, an in-house periodic FFT solver, CG with diagonal, MIC(0) or multigrid preconditioning, and a Vulkan-compute multigrid CG (fp32 on the GPU inside double-precision refinement, 7× faster than the CPU at 128³–256³); per-island gauges, monitored budgets and explicit failure policies. AUTO uses FFT where eligible, else the GPU path for large grids when given a device, else CPU multigrid CG, by measured time to tolerance. **M28 Done** — `SAGE_FLUID_CPU_FLIP` hybrid PIC/FLIP liquid behind the existing `sage_fluid` API: tent-weight transfers on a staggered grid, `sage_pressure` projection with a free surface, documented blend (pure PIC as baseline), gravity and collision impulses applied once on the grid, RK2 advection, extrapolation, a volume-drift divergence target, mass-neutral reseeding, moving M19 SDF colliders as a cut-cell boundary with reaction impulses, shown in the M20 demo (L switches PBF/FLIP/PIC); exact mass, ≤ 0.4% volume drift over 10 s, 54% vs 0.9% vortex energy kept against PIC, 0.9 to 209 ms per frame from 4k to 262k particles. **M29 Done** — conservative tiled shallow water, M9/M12 integration and SAGESWE1 checkpoints. **M30 Done** — shared limited field sampling, versioned Perlin/curl noise and bounded Vulkan distance updates. |
+| Production capability & shipping qualification | **M31 diagnostic foundation implemented; qualification gaps open. M32–M60 planned** — no engine-wide parity claim |
 
 ## RAGE feature map
 
@@ -1381,7 +1381,7 @@ synthetic per-profile cost table.
 
 ### M26–M30 — Fluid Numerics, Hybrid Liquids & Surface-Water Upgrades
 
-**Status: M26 done; M27 in progress (2026-12-10); M28–M30 planned.** These milestones upgrade M20's fluid systems and
+**Status: M26 done (2026-12-10); M27 done (2026-12-12; KUMO device run open); M28 done (2026-12-12); M29 done (2026-12-12); M30 done (2026-12-12).** These milestones upgrade M20's fluid systems and
 cover the numerical methods that its original scope did not specify. They do
 **not** defer M20's existing exits: the portable CPU/Vulkan liquid solver,
 material-aware liquid rendering, sparse Eulerian fire/smoke with thermal
@@ -1520,7 +1520,7 @@ precision parity: CPU/GPU comparison tolerances and units are part of each test.
 **Gaps found and recorded:**
 1. The damped-Jacobi reference is O(N²) iterations; it meets the fixtures but is
    not a production pressure solver. Scalability (red-black Gauss–Seidel, SOR,
-   FFT backends) is M27's portfolio.
+   FFT backends) is M27's portfolio. **Resolved by M27** (`sage_pressure`).
 2. The collocated M20 gas backend keeps its own Jacobi projection; checkerboard
    pressure is a property of collocated central differences, documented here and
    bounded by the same buoyancy/confinement measurements — future backends must
@@ -1529,55 +1529,96 @@ precision parity: CPU/GPU comparison tolerances and units are part of each test.
    inflow/outflow and free surfaces are specified in the contract but not yet
    implemented as reference conditions.
 4. Disconnected fluid regions share the global mean pressure gauge (per-island
-   gauges belong to the M27 solver portfolio).
+   gauges belong to the M27 solver portfolio). **Resolved by M27:** each island
+   gets its own compatibility and gauge.
 5. Combustion/expansion is a documented divergence target only; the reference is
    single-phase incompressible.
 6. Adaptive substepping is bounded by `max_substeps`; beyond that bound the
    per-particle speed clamp still applies and every clamp is counted and timed.
 
-#### M27 — Pressure Solver Portfolio & Scalable Projection
+#### M27 — Pressure Solver Portfolio & Scalable Projection ✅ (2026-12-12; KUMO device run open)
 
-**CPU reference slice in progress (2026-12-10):** `sage_flow` now exposes a
-versioned pressure solver configuration and report, with selectable damped
-Jacobi, red–black Gauss–Seidel, SOR, diagonal-preconditioned CG, and a native
-radix-2 FFT. `sage_flow_pressure_solver_set` opts a grid into the portfolio;
-existing M26 grids retain the legacy Jacobi path. The portfolio shares the MAC
-open-face operator, supports nonnegative per-face coefficients, projects each
-disconnected fluid island independently, and reports residual, convergence,
-stagnation, iteration count, topology epoch, and solver scratch bytes. A failed
-step returns `SAGE_ERR_LIMIT` before velocity correction. FFT accepts only
-power-of-two, periodic, uniform-coefficient grids without solids; unsupported
-cases return `SAGE_ERR_UNSUPPORTED`. The SDK manifest lists the new CPU
-capability and leaves GPU methods empty.
-
-The two-color sweeps process parity 0 then parity 1; each color sees all writes
-from the preceding color. Odd-length periodic cycles are rejected because they
-are not two-colorable. Jacobi uses separate read/write arrays and damping 2/3.
-SOR accepts `1 < omega < 2` for the symmetric nonnegative face-weight operator;
-`omega = 0` selects a grid-size estimate capped at 1.9. The estimate is a
-starting point, and the residual gate determines whether a particular scene
-actually converged. PCG uses a diagonal preconditioner and is the portfolio's
-provisional CPU default; the grid's legacy default remains M26 Jacobi until
-explicitly changed.
-
-- [ ] Add a versioned pressure-solver interface sharing M26's operator and
-      boundary description. Implement **Jacobi, Red–Black Gauss–Seidel and SOR**
-      as selectable, tested paths; document sweep ordering and synchronization.
-      Validate relaxation parameters against the operator class rather than
-      applying one global SOR constant to all scenes.
-- [x] Implement an **FFT pressure solver** for uniform, constant-coefficient,
-      periodic rectangular domains. Match its Fourier eigenvalues to the chosen
-      discrete Laplacian, remove the compatible RHS mean, and fix the zero mode.
-      Reject unsupported solid masks, coefficients or boundary conditions
-      explicitly. Broader separable boundary support is a separately tested
-      extension, not an implied FFT capability.
-- [ ] Benchmark a preconditioned conjugate-gradient and/or multigrid production
-      path against these baselines for large sparse domains. Select defaults by
-      measured time to a common residual and divergence target, not by iterations
-      per second. A supported backend need not be the default on every GPU.
-- [x] Add residual/stagnation monitoring, bounded iteration budgets, warm-start
-      invalidation when topology changes, and explicit failed-solve behavior.
-      No high-quality mode may disguise an unconverged pressure field as success.
+- [x] **Versioned pressure-solver interface sharing M26's operator** (`sage_pressure`,
+      [sage_pressure.h](../include/sage/sage_pressure.h),
+      [sage_pressure.c](../src/sage_pressure.c); `SAGE_PRESSURE_ABI_VERSION 1`, pure C99, its own core archive):
+      - **Shared description.** One `SagePressureProblem` covers dims, per-axis wall/periodic boundaries,
+        FLUID/SOLID/AIR cells and optional per-face coefficients (β = 1/ρ for variable density). `sage_flow`
+        builds its problem from its solid mask and boundary mode, so `sage_flow_poisson_apply` *is*
+        `sage_pressure_apply` (bitwise-equal in the test).
+      - **Per-island gauges.** Islands touching no AIR cell are singular; each gets its own compatibility (RHS
+        mean removal) and zero-mean gauge. This replaces M26's single global mean.
+      - **Selectable backends.** **Jacobi** (the damped M26 reference), **red–black Gauss–Seidel** and
+        **SOR** are selectable and tested.
+      - **Sweep ordering and synchronization.** Even (i+j+k) cells are updated, then odd ones. A color reads
+        only the other color, so each color is one parallel pass with one barrier or halo exchange between
+        colors. Reverse sweeps are exact adjoints, which multigrid smoothing needs. On an odd periodic axis
+        the colors are no longer independent; that is reported (`colors_independent` = 0), not hidden.
+      - **ω validated against the operator.** SOR's ω comes from the problem's own Jacobi spectral radius,
+        2 / (1 + √(1 − ρ_J²)). ρ_J is estimated by a Lanczos tridiagonal built from Jacobi-preconditioned CG
+        coefficients and cached per topology. An explicit ω outside (0, 2) is rejected.
+- [x] **FFT pressure solver:**
+      - **Scope.** Uniform, constant-coefficient domains that are periodic on every axis.
+      - **Eigenvalues match this operator.** It uses Σ(2 − 2 cos 2πk/n)/dx², the 7-point operator's own
+        Fourier eigenvalues, not −|k|²; the zero mode is removed and fixed to 0.
+      - **Rejects everything else explicitly.** The reason is one of NOT_PERIODIC (including mixed axes),
+        OBSTACLES, DIRICHLET or VARIABLE_COEFFICIENT. The status is REJECTED, the call returns
+        `SAGE_ERR_UNSUPPORTED` and the output is untouched. `sage_flow` refuses FFT with walls at config time
+        and solid cells on an FFT grid at `set_solid_cell`.
+      - **Dependency audit.** The transform is in-house (iterative radix-2 plus Bluestein chirp-z for other
+        lengths). It is Apache-2.0 with no third-party code, so there are no transitive dependencies to audit
+        for the permissive core archives.
+      - **Not extended.** No separable-boundary (DCT/DST) extension is implied.
+- [x] **Production Krylov path benchmarked against the baselines:**
+      - **Backends.** CG with diagonal, **MIC(0)** (τ 0.97, safety 0.25; wrap couplings left out of the
+        factor) and **multigrid** preconditioning. The multigrid preconditioner is one symmetric V-cycle with
+        Galerkin coarse operators (Pᵀ A P, piecewise-constant P), red–black smoothing and fixed coarse
+        sweeps, so it is a fixed SPD operator.
+      - **Default chosen by measured time to tolerance.** By time to a common residual of 1e-6 and the
+        resulting divergence (tables below), AUTO = **FFT when eligible; otherwise the Vulkan multigrid CG
+        when the caller passes a device and the grid has ≥ 2¹⁷ cells; otherwise CPU multigrid CG**. AUTO
+        never takes the GPU unasked. JACOBI stays available as the reference.
+      - **`sage_flow` defaults.** `SageFlowConfig` gained `pressure_solver` (default AUTO, ABI 2), and the
+        default `pressure_tolerance` is now 1e-6. Tolerance 0 still means "run to the cap".
+- [x] **Monitoring and failure behaviour:**
+      - **Bounds.** Iteration budgets per backend; stagnation (best residual must drop by
+        `stagnation_min_reduction` per `stagnation_window`); divergence (non-finite, or 1e6× growth); Krylov
+        breakdown. CG convergence is confirmed on the *true* residual and restarts if the recurrence drifted.
+      - **Warm start.** The guess is used only while the topology hash (dims, boundaries, cell types, face
+        coefficients, cell size) matches the solver's previous solve. Otherwise it is discarded and cached
+        setup (MIC(0) factor, multigrid hierarchy, FFT plan, ω) is rebuilt; both are reported.
+      - **Explicit failure policy.** On failure the output is the best iterate (KEEP_BEST), restored
+        (RESTORE_GUESS) or zero (ZERO), always with `converged` = 0.
+      - **`sage_flow` counts failures.** It counts failed solves and warm-start invalidations in
+        `SageFlowStats`. A requested run-to-cap is not counted as a failure.
+- [x] **GPU (Vulkan compute) pressure backend** (`SAGE_PRESSURE_SOLVER_VK_PCG_MG`,
+      [sage_pressure_vk.inl](../src/sage_pressure_vk.inl),
+      [sage_pressure_mg.comp](../shaders/sage_pressure_mg.comp), SPIR-V embedded by
+      `tools/embed_pressure_shader.py`):
+      - **Same algorithm as the CPU default.** The CPU's Galerkin hierarchy is uploaded once per topology;
+        the V-cycle (forward red–black pre-smoothing, reverse post-smoothing, fixed coarse sweeps) and CG
+        run in fp32 on the GPU.
+      - **Synchronization as documented.** Each red–black color is one dispatch followed by one
+        compute→compute barrier; restriction, prolongation and the two-stage workgroup tree reductions are
+        ordered the same way. CG's α/β stay on the GPU, so one submission records several iterations with
+        no host round trip; the batch size comes from the observed convergence rate. One pipeline and one
+        descriptor set per submission; grids past 65,535 workgroups dispatch as a 2D grid.
+      - **Accuracy beyond fp32.** fp32 alone cannot certify 1e-6 at large grids (a smooth field's residual
+        cancels to ~1e-4 relative at 128³). The host therefore forms the projected residual in double,
+        the GPU solves the correction to a relative 1e-4, and the host adds it in double: two refinements
+        reach 1e-6, three reach 1e-9. The reported residual is the same double-precision quantity as every
+        CPU backend's.
+      - **Contracts.** Same monitoring, budgets, failure policies, warm start and topology invalidation.
+        No device → rejected (`REJECT_NO_DEVICE`); buffers over the device budget → `SAGE_ERR_LIMIT` with
+        the output untouched; a solve inside an open frame → `SAGE_ERR_BUSY`. `sage_flow` takes the device
+        through `SageFlowConfig.gpu`.
+      - **VRAM.** ~44 B/cell (coefficients for every level, six level-0 vectors, three per coarse level):
+        11 MiB at 64³, **88 MiB at 128³** (inside KUMO's 128 MiB GPU budget), 704 MiB at 256³.
+- [ ] **KUMO (RK3588) device execution of `sage_m27_bench`.** It needs the device; cross-compilation
+      alone cannot satisfy the gate.
+- [ ] **Threaded / sparse-block execution:**
+      - red–black and multigrid smoothing over `sage_jobs` on M20's 8³ block-masked sparse grids, with the
+        documented per-color halo exchange;
+      - migrating the M20 collocated gas backend's own Jacobi projection onto `sage_pressure`.
 
 **Exit:** every applicable solver passes the same manufactured-pressure suite;
 FFT agrees with the reference to 1e-5 relative L2 error on nonzero periodic test
@@ -1588,61 +1629,223 @@ hardware. KUMO results require actual device execution; cross-compilation alone
 cannot satisfy its performance gate. Audit the chosen FFT implementation and
 all transitive dependencies before including them in permissive core archives.
 
-**M27 CPU evidence (Apple M4 Pro, 24 GiB, macOS 27.0, `RelWithDebInfo`,
-2026-12-10):** `sage_m27_test` passes manufactured pressure in 2D/3D, wall and
-periodic domains, disconnected solid-wall islands, and variable face weights
-including zero-weight splits. FFT's 2D/3D relative pressure error is below
-`1e-5`; rejected combinations, topology invalidation, iteration cap failure,
-and step integration are exercised. `sage_m26_test` also passes after the
-closed-face divergence/operator consistency fix. The FFT is implemented in
-the core without an external FFT dependency.
+**M27 evidence (`sage_m27_test`, Apple M4 Pro CPU and GPU via Vulkan/MoltenVK; 2026-12-12):** all sections pass in ~6 s;
+`sage_m26_test` still passes on its pinned Jacobi reference; `sage_boundary_check`
+now gates `sage_flow` and `sage_pressure`; the full suite passes.
 
-`sage_m27_test --bench` used five cold pressure solves per case at a shared
-`1e-4` relative residual target. Entries are p50/p95 milliseconds; p95 is the
-highest of five samples. `—` means FFT is inapplicable to walls.
+| Check | Result |
+| --- | --- |
+| Shared operator | `sage_flow_poisson_apply` vs `sage_pressure_apply` with solids, walls and periodic: max &#124;diff&#124; **0** (bitwise); symmetric (&#124;x·Ay − y·Ax&#124; 1.7e-5 at scale 3.4e2, 5e-8 relative), x·Ax < 0 |
+| Manufactured suite (residual 1e-6) | **all 6 iterative backends converge on all 5 problems**: periodic 24×20×12, walls 24³ + sphere, 16³ variable coefficient 1:100, 20³ three islands, 48×48 free surface (AIR + submerged block). Error vs manufactured/reference ≤ **5.6e-5** (Jacobi/RBGS) and ≤ 1.4e-5 (SOR and Krylov) relative L2 |
+| Iterations, walls 24³ + sphere | Jacobi 5,360 · RBGS 1,856 · SOR 112 · CG 146 · MIC(0)-PCG 31 · **MG-PCG 12** |
+| Disconnected domain | 3 islands, all singular; largest island RHS mean removed 39.8; every backend converges to the per-island-gauged reference |
+| FFT accuracy | relative L2 vs analytic modes **1.8e-8** (32³ radix-2), **2.1e-8** (24×20×18 Bluestein), **9.6e-9** (64³), **1.9e-9** (40×32 slice); vs MG-PCG reference ≤ 1.0e-8; residual ≤ 1.6e-14 |
+| FFT rejection | walls / mixed axes → NOT_PERIODIC, obstacle → OBSTACLES, AIR → DIRICHLET, one face 0.5 → VARIABLE_COEFFICIENT; all `SAGE_ERR_UNSUPPORTED`, status REJECTED, output untouched; every iterative backend accepts the same problems |
+| SOR ω from the operator | periodic 32³: ρ_J **0.993595** = analytic 0.993595, ω 1.7969 = analytic; 64² box: derived ω 1.932 → **240** it vs best trial (1.95) 312 and GS (ω 1) 7,760; 64² with a baffle: derived ω 1.964 → **424** it vs best trial 712 and GS 22,024 |
+| Budgets and policies | 5-iteration CG budget → MAX_ITERATIONS, converged 0 under KEEP_BEST (residual 0.82 of initial), RESTORE_GUESS (bitwise-unchanged output) and ZERO (residual 1); unreachable tolerance → **STAGNATED** after 48 it at 1.6e-14; tolerance 0 → MAX_ITERATIONS, never "converged"; non-finite RHS → `SAGE_ERR_ARGUMENT` |
+| Warm start | cold 13 it (setup built) → warm 1 it (no setup) → one cell made solid: guess **invalidated**, setup rebuilt, hash changed, 13 it |
+| Determinism | two fresh solvers produce bit-identical output for every backend |
+| `sage_flow` integration | moving-lid cavity with a baffle, every backend: converged, max post-divergence ≤ 1.84e-6 1/s, 0 failures; periodic FFT step: 5.4 → **4.4e-7** 1/s; periodic grid with a solid block: solid-face flux **0**; starved Jacobi (2 it) counted 3/3 failed; mid-run solid cell → 1 invalidation |
+| Memory accounting | solver workspace matches a counting allocator, **0 bytes leaked**; peak 61 B/cell (Jacobi) to 91 B/cell (MG-PCG) at 32³ |
+| GPU suite (vk-pcg-mg) | **converges on all 5 suite problems** in 10–16 iterations (CPU MG-PCG 9–14), 2 refinements each, residual ≤ 4.3e-7, error ≤ 3.3e-6; moving-lid cavity converged, post-divergence 1.46e-6 1/s, 0 failures |
+| GPU vs CPU at 1e-9 | walls 24³ + sphere: relative L2 to CPU MG-PCG **4.7e-9**; residual 2.4e-10 after 20 GPU iterations and 3 double-precision refinements (CPU 18 iterations) |
+| GPU contracts | 3-iteration budget → MAX_ITERATIONS, converged 0; unreachable tolerance → STAGNATED after 68 it at 4.6e-15 (best iterate kept); warm start 13 → 1 iterations, a topology change invalidates and rebuilds; bit-identical output across solvers; 64 KiB device budget → `SAGE_ERR_LIMIT`, output untouched; solve inside an open frame → `SAGE_ERR_BUSY`; no device → config refused |
+| AUTO with a device | 64³ walls → vk-pcg-mg; the same grid without a device → pcg-mg; 24³ (below 2¹⁷ cells) → pcg-mg |
 
-| Grid | Jacobi | RBGS | SOR | PCG | FFT |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 32² walls | 17.89/21.24 | 10.29/10.44 | 0.68/0.78 | 0.34/0.41 | — |
-| 64² walls | 279.43/282.06 | 166.01/167.04 | 8.49/8.56 | 2.82/2.85 | — |
-| 128² walls | 4616.85/4626.04 | 2729.59/2740.62 | 175.84/176.49 | 20.48/20.70 | — |
-| 32² periodic | 2.44/2.48 | 1.45/1.49 | 0.70/0.71 | 0.11/0.14 | 0.04/0.04 |
-| 64² periodic | 37.99/38.75 | 23.58/23.69 | 6.51/6.57 | 0.46/0.49 | 0.13/0.16 |
-| 128² periodic | 614.10/614.84 | 373.54/374.77 | 26.22/26.62 | 1.83/1.88 | 0.92/0.97 |
+**Benchmark (`sage_m27_bench`, Apple M4 Pro, RelWithDebInfo; 2026-12-12).** CPU backends are
+single-threaded; vk-pcg-mg runs on the same chip's GPU through Vulkan (MoltenVK) with a 4 GiB device budget.
+Zero-start solves to residual 1e-6. Setup = first solve minus a repeated solve
+(topology, ω estimate, MIC(0) factor, hierarchy, FFT plan, or GPU pipeline and
+buffer upload). Stationary methods are capped (20,000 / 6,000 / 1,500 sweeps),
+and a capped solve shows the residual it reached. Host workspace is the solver's
+tracked RAM; GPU MiB is the device memory its buffers hold. 256³ runs only the
+two multigrid paths.
 
-Full wall-grid PCG steps used a repeated cold projection workload (pressure
-cleared before each of five samples), including transport and projection:
+| Scene | Grid | Solver | Status | Iterations | Residual | Setup ms | Solve ms | Peak host workspace MiB | GPU MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| walls + sphere | 32³ | jacobi | converged | 9472 | 1.0e-06 | 0.0 | 951.51 | 1.9 | - |
+| walls + sphere | 32³ | rbgs | converged | 3280 | 9.9e-07 | 2.0 | 326.21 | 1.7 | - |
+| walls + sphere | 32³ | sor | converged | 152 | 8.0e-07 | 39.6 | 15.74 | 2.4 | - |
+| walls + sphere | 32³ | cg | converged | 185 | 9.5e-07 | 2.7 | 38.09 | 2.4 | - |
+| walls + sphere | 32³ | pcg-mic0 | converged | 38 | 9.0e-07 | 0.5 | 13.67 | 2.7 | - |
+| walls + sphere | 32³ | pcg-mg | converged | 13 | 7.8e-07 | 0.6 | 9.80 | 2.8 | - |
+| walls + sphere | 32³ | vk-pcg-mg | converged | 15 | 2.0e-07 | 22.8 | 15.37 | 2.3 | 1.4 |
+| walls + sphere | 64³ | jacobi | max-iterations | 6000 | 1.7e-03 | 54.9 | > 9255 (res 1.7e-03) | 15.3 | - |
+| walls + sphere | 64³ | rbgs | max-iterations | 6000 | 1.4e-04 | 0.0 | > 5945 (res 1.4e-04) | 13.3 | - |
+| walls + sphere | 64³ | sor | converged | 320 | 5.8e-07 | 412.5 | 333.13 | 19.3 | - |
+| walls + sphere | 64³ | cg | converged | 375 | 9.7e-07 | 22.3 | 824.13 | 19.3 | - |
+| walls + sphere | 64³ | pcg-mic0 | converged | 70 | 9.8e-07 | 6.4 | 331.73 | 21.3 | - |
+| walls + sphere | 64³ | pcg-mg | converged | 19 | 9.7e-07 | 4.2 | 135.34 | 22.7 | - |
+| walls + sphere | 64³ | vk-pcg-mg | converged | 21 | 3.9e-07 | 23.5 | 53.18 | 18.7 | 11.0 |
+| walls + sphere | 128³ | jacobi | max-iterations | 1500 | 2.0e-01 | 0.0 | > 9650 (res 2.0e-01) | 122.0 | - |
+| walls + sphere | 128³ | rbgs | max-iterations | 1500 | 9.8e-02 | 2.0 | > 10350 (res 9.8e-02) | 106.0 | - |
+| walls + sphere | 128³ | sor | converged | 648 | 8.4e-07 | 5438.4 | 4576.77 | 154.0 | - |
+| walls + sphere | 128³ | cg | converged | 755 | 9.9e-07 | 10.1 | 10373.57 | 154.0 | - |
+| walls + sphere | 128³ | pcg-mic0 | converged | 138 | 9.3e-07 | 116.3 | 3765.78 | 170.0 | - |
+| walls + sphere | 128³ | pcg-mg | converged | 29 | 5.7e-07 | 54.3 | 1398.01 | 181.7 | - |
+| walls + sphere | 128³ | vk-pcg-mg | converged | 31 | 3.6e-07 | 79.4 | 200.27 | 149.7 | 88.0 |
+| walls + sphere | 256³ | pcg-mg | converged | 41 | 7.7e-07 | 406.4 | 15106.71 | 1453.7 | - |
+| walls + sphere | 256³ | vk-pcg-mg | converged | 44 | 4.4e-07 | 629.7 | 2036.66 | 1197.7 | 704.0 |
+| periodic | 32³ | fft | converged | 1 | 5.2e-15 | 0.4 | 1.64 | 2.2 | - |
+| periodic | 32³ | cg | converged | 9 | 9.6e-07 | 0.0 | 3.43 | 2.4 | - |
+| periodic | 32³ | pcg-mic0 | converged | 40 | 8.0e-07 | 0.4 | 17.81 | 2.7 | - |
+| periodic | 32³ | pcg-mg | converged | 6 | 4.7e-08 | 0.3 | 5.54 | 2.8 | - |
+| periodic | 32³ | vk-pcg-mg | converged | 6 | 4.1e-07 | 4.1 | 10.01 | 2.3 | 1.4 |
+| periodic | 64³ | fft | converged | 1 | 1.9e-14 | 4.3 | 16.40 | 17.3 | - |
+| periodic | 64³ | cg | converged | 21 | 8.2e-07 | 3.3 | 50.54 | 19.3 | - |
+| periodic | 64³ | pcg-mic0 | converged | 59 | 9.5e-07 | 8.1 | 260.19 | 21.3 | - |
+| periodic | 64³ | pcg-mg | converged | 8 | 3.1e-07 | 4.1 | 63.82 | 22.7 | - |
+| periodic | 64³ | vk-pcg-mg | converged | 9 | 1.8e-07 | 17.8 | 29.86 | 18.7 | 11.0 |
+| periodic | 128³ | fft | converged | 1 | 7.9e-14 | 40.7 | 135.96 | 138.0 | - |
+| periodic | 128³ | cg | converged | 45 | 8.7e-07 | 33.8 | 690.98 | 154.0 | - |
+| periodic | 128³ | pcg-mic0 | converged | 93 | 9.6e-07 | 30.7 | 2790.27 | 170.0 | - |
+| periodic | 128³ | pcg-mg | converged | 11 | 7.6e-07 | 52.1 | 605.07 | 181.7 | - |
+| periodic | 128³ | vk-pcg-mg | converged | 14 | 2.7e-07 | 77.3 | 141.86 | 149.7 | 88.0 |
 
-| Grid | Step p50/p95 ms | PCG iterations | Solver scratch |
-| --- | ---: | ---: | ---: |
-| 32² | 1.11/1.12 | 40 | 56 KiB |
-| 64² | 5.84/5.88 | 80 | 224 KiB |
-| 128² | 35.00/35.05 | 160 | 896 KiB |
-| 16³ | 4.16/4.20 | 32 | 224 KiB |
-| 32³ | 41.55/41.69 | 56 | 1.75 MiB |
-| 64³ | 462.99/508.96 | 96 | 14 MiB |
+`sage_flow` timestep cost: a heated plume rises around a sphere in a closed box
+at CFL-scaled dt. Each step does full advection, forces, projection and
+diagnostics (all on the CPU except the vk-pcg-mg pressure solve).
 
-The reported scratch excludes the grid itself and allocator overhead, so it
-is not peak process RAM. Remaining exit work: large sparse production scenes,
-total RAM/VRAM and GPU timing, target-specific default selection, and actual
-KUMO execution. Cross-compilation or this macOS CPU run does not qualify KUMO.
+| Grid | Solver | Steps | p50 ms | p95 ms | Mean iterations | Last residual | Max post-div 1/s | Failed |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 32³ | jacobi | 40 | 339.1 | 433.2 | 2890.0 | 9.9e-07 | 7.7e-06 | 0 |
+| 32³ | rbgs | 40 | 145.1 | 176.4 | 1064.0 | 9.9e-07 | 7.7e-06 | 0 |
+| 32³ | sor | 40 | 43.9 | 46.5 | 90.0 | 5.8e-07 | 7.6e-06 | 0 |
+| 32³ | cg | 40 | 54.3 | 57.2 | 86.9 | 9.2e-07 | 7.7e-06 | 0 |
+| 32³ | pcg-mic0 | 40 | 41.2 | 43.6 | 18.5 | 7.8e-07 | 7.6e-06 | 0 |
+| 32³ | pcg-mg | 40 | 39.4 | 40.9 | 7.6 | 7.4e-07 | 7.6e-06 | 0 |
+| 32³ | vk-pcg-mg | 40 | 43.2 | 52.2 | 8.1 | 7.4e-07 | 7.6e-06 | 0 |
+| 64³ | sor | 16 | 391.7 | 399.3 | 161.5 | 6.7e-07 | 1.5e-05 | 0 |
+| 64³ | cg | 16 | 496.9 | 510.7 | 138.4 | 9.6e-07 | 1.5e-05 | 0 |
+| 64³ | pcg-mic0 | 16 | 387.9 | 393.6 | 24.9 | 9.9e-07 | 1.5e-05 | 0 |
+| 64³ | pcg-mg | 16 | 315.4 | 328.5 | 8.6 | 7.9e-07 | 1.5e-05 | 0 |
+| 64³ | vk-pcg-mg | 16 | 280.4 | 291.9 | 9.8 | 3.7e-07 | 1.5e-05 | 0 |
+| 128³ | pcg-mic0 | 6 | 2761.7 | 5079.5 | 37.0 | 9.4e-07 | 3.1e-05 | 0 |
+| 128³ | pcg-mg | 6 | 2429.8 | 2712.2 | 10.5 | 6.5e-07 | 3.1e-05 | 0 |
+| 128³ | vk-pcg-mg | 6 | 2084.6 | 2112.5 | 12.0 | 3.4e-07 | 3.1e-05 | 0 |
 
-#### M28 — Hybrid PIC/FLIP Liquids
+**Default selection:**
+- **Obstacles.** On every obstacle grid MG-PCG has the lowest CPU time to tolerance: 2.7× faster than
+  MIC(0)-PCG and 7.4× faster than CG at 128³, while SOR's ω estimate alone costs 5.4 s. Its iteration count grows slowly
+  (13 → 19 → 29) while CG's doubles (185 → 375 → 755).
+- **Periodic.** FFT is 4.4× faster than MG-PCG at 128³ and has a direct residual of ~1e-13.
+- **Why CG looks fast on the periodic scene.** Its manufactured field is only three Fourier modes, so CG's
+  low iteration counts there come from the RHS, not the solver.
+- **GPU.** vk-pcg-mg is 1.6× slower than CPU MG-PCG at 32³ (fixed submission and host-refinement cost),
+  then **2.5× faster at 64³, 7.0× at 128³ (200 ms against 1.40 s) and 7.4× at 256³ (2.04 s against 15.1 s)**.
+  It takes 2–3 more iterations than the CPU (fp32 smoothing). On periodic grids FFT stays fastest at every
+  size (136 ms against 142 ms at 128³). Hence AUTO's 2¹⁷-cell GPU threshold, taken only when a device is passed.
+- **Flow steps.** At 32³ the solver is no longer the bottleneck: MG-PCG, MIC(0), SOR and the GPU path all
+  cost 39–44 ms p50. At 128³ CPU MG-PCG's p95 is 2.7 s against 5.1 s for MIC(0). At 128³ the GPU solve brings the step to 2.08 s p50 / 2.11 s p95 against 2.43 / 2.71 s for CPU
+  MG-PCG; the rest of the step (advection, forces, diagnostics) is single-threaded CPU and now dominates.
 
-- [ ] Add a **hybrid particle-in-cell (PIC)** backend with weighted particle-to-grid
+**Gaps found and recorded:**
+1. **GPU path limits:**
+   - **Host-side work.** The double-precision refinement (residual, projection, fp32 conversion) and the
+     upload/readback run on the CPU each refinement, and `sage_flow`'s other stages stay on the CPU, so the
+     GPU path is not yet a resident GPU fluid step. A fully resident step (advection and forces on the GPU,
+     refinement via compensated fp32 or a GPU-side residual) is the M28-era follow-up.
+   - **Host memory.** The host keeps the CPU hierarchy and double vectors (1.2 GiB at 256³) to build and
+     refine; uploading coefficients and freeing the coarse host levels would cut that.
+   - **Default device budget.** Out of the box the GPU budget is 128 MiB, which caps the GPU path at about
+     128³; authoring hosts raise `memory_budget_bytes` (the bench uses 4 GiB).
+   - **One device measured.** Only the Apple M4 Pro GPU through MoltenVK has been measured; the AUTO
+     threshold is that device's crossover.
+2. **KUMO not executed.** `sage_pressure`, including the Vulkan path (Vulkan 1.2 compute, which the Mali-G610
+   supports), is C99 inside the boundary-gated core and should build unchanged for KUMO's `relibc` target,
+   but no RK3588 run exists. The KUMO performance gate stays open; `sage_m27_bench` is the run to do.
+3. **Memory.** CPU workspace runs ~91 B/cell for MG-PCG (182 MiB at 128³): double-precision vectors plus float
+   coefficients. Single-precision preconditioner storage and a matrix-free level 0 are the obvious reductions.
+4. **Multigrid prolongation.** It uses piecewise-constant prolongation. Iterations still grow with resolution
+   (13 → 29); trilinear prolongation (McAdams-style) is the known next step if that growth matters at 256³.
+5. **No inflow/outflow boundaries.** Free surfaces are now expressible (AIR = Dirichlet 0, ghost-fluid
+   fractions via face coefficients), but inflow/outflow are still unimplemented reference conditions.
+6. **M26 test issues found and fixed:**
+   - **Stale face masks.** `sage_flow` queries (`divergence`, `curl`, `sample_velocity`) read stale face
+     masks between `set_solid_cell` and the next step; they now refresh them.
+   - **Periodic grids ignored solids.** Periodic grids left faces open next to solid cells; they now close
+     them.
+   - **Solid block never exercised.** M26's operator-identity check therefore compared two all-open
+     operators, so its "solid block" was never actually exercised. The fixture now closes the solid faces,
+     and the identity holds at 3.8e-6 with the block in place.
+
+#### M28 — Hybrid PIC/FLIP Liquids ✅ (2026-12-12)
+
+- [x] Add a **hybrid particle-in-cell (PIC)** backend with weighted particle-to-grid
       velocity/mass transfer, staggered-grid pressure projection and grid-to-particle
       sampling. Retain a pure PIC mode as the dissipative comparison baseline.
-- [ ] Implement **FLIP** using the change in projected grid velocity, with a
+      `SAGE_FLUID_CPU_FLIP` (`src/sage_fluid_flip.c`, C99) is a built-in
+      `SageFluidOps` backend. Particles carry the liquid. A staggered MAC grid
+      with cell size 2 × `spacing_m` (2 particles per axis per cell) projects it
+      each substep. One clamped tent stencil (weights always sum to one) serves
+      particle-to-grid, grid-to-particle, advection and the volume estimate.
+      Projection goes through `sage_pressure` with FLUID unknowns, a cut-cell
+      collider boundary (open face fractions as face coefficients, closed
+      faces and fully covered cells Neumann) and AIR (Dirichlet p = 0 at the
+      cell center, a first-order free surface). `flip_blend = 0` is pure PIC.
+- [x] Implement **FLIP** using the change in projected grid velocity, with a
       documented PIC/FLIP blend. Apply gravity and collision impulses exactly once
       across transfer stages. Add RK2 particle advection and velocity extrapolation
       near free surfaces and solids.
-- [ ] Handle particle reseeding, empty cells, moving M19 SDFs, free surfaces,
+      The grid-to-particle update is v = blend · (v_p + u_new − u_saved) +
+      (1 − blend) · u_new, with a default blend of 0.95. Gravity is added only to
+      grid faces, and collider and wall velocities are set only on grid faces;
+      both reach particles once, through the transfer. Particles advect by RK2
+      midpoint through the projected field. Velocity is extrapolated in layers
+      (4) into faces without weight, both before projection and after it.
+- [x] Handle particle reseeding, empty cells, moving M19 SDFs, free surfaces,
       fluid/solid momentum exchange and mass accounting. Keep material units,
       emitters, render interfaces, sequencer state and diagnostics compatible with
       M20; solver choice must not require a separate gameplay API.
-- [ ] Compare against M20 PBF and the optional desktop reference solver using
+      - **Reseeding** relocates particles from cells holding more than twice the
+        nominal count into interior cells holding less than a quarter of it.
+        Relocated particles take the projected grid velocity. It never creates or
+        deletes particles, so mass changes only through `sage_fluid_emit`.
+      - **Volume-drift correction** (`flip_volume_correction`, default 0.5) adds
+        a divergence target of β · (fill − 1) / dt. It expands over-full cells
+        and contracts under-full interior cells, but leaves free-surface cells
+        alone.
+      - **Colliders** use the existing `SageFluidCollider` callbacks, including
+        `sage_fluid_mesh_distance` for posed, moving and spinning M19 SDFs.
+        They form a **cut-cell boundary**:
+        - Colliders are sampled at cell corners. Each face's open area fraction
+          is integrated analytically from those distances (Batty, Bertails &
+          Bridson 2007; four triangles per face, continuous as a collider
+          moves). Faces under 1% open close.
+        - A cell is SOLID when every corner is inside a collider, or when it is
+          cut, holds no particle and its center is inside. Liquid in the open
+          part of any other cut cell is solved through partial faces.
+        - The pressure solve takes the open fractions as face coefficients.
+          The divergence counts the open part's liquid flux plus the closed
+          part's collider flux, and closed faces carry the collider velocity
+          (from the corners).
+        - Particles are pushed out along the distance gradient, by position
+          only, repeated up to 4 times for sampled fields.
+        - Once per substep, each collider's `reaction` receives the pressure
+          impulse on the closed part of its faces, exactly the opposite of what
+          the projection applied to the liquid there.
+        - The corner and face arrays are allocated, within the budget, by the
+          first advance that passes colliders.
+      - **Diagnostics:** SageFluidStats ABI 4 adds grid dimensions, particle
+        mass, reconstructed and compressed volume, kinetic energy, transfer
+        momentum error, post-projection divergence, pressure residual,
+        iterations, status and failures, reseeding counts and pressure-workspace
+        bytes.
+      - **Budget and capacity:** `memory_budget_bytes` covers particles, grid
+        and the pressure workspace (allocated through an enforcing wrapper). An
+        over-budget solve fails the advance with `SAGE_ERR_NOMEM` before any
+        particle moves. FLIP accepts capacity up to 2²¹.
+      - **Compatibility:** the material, emitter, particle, readback and render
+        interfaces are unchanged, so `sage_fluid_render` draws FLIP liquid as it
+        draws PBF liquid. `sage_seq` holds no fluid state. Choosing FLIP is one
+        `backend` value in the same config.
+- [x] Compare against M20 PBF and the optional desktop reference solver using
       identical tank, dam-break, pouring and rotating-fluid scenes. Quantify
       dissipation, particle noise, volume drift, thin-sheet loss and total cost.
+      `sage_m28_bench` runs all three solvers on the same scenes with one
+      external estimator for every metric (below). The optional reference
+      plugin slot (`SAGE_FLUID_SPLISHSPLASH`) is not registered in this build;
+      the bench reports it as not run.
 
 **Exit:** source-free tank tests retain particle mass within 1e-5 relative error
 and reconstructed liquid volume within 1% over 10 simulated seconds. Transfer
@@ -1652,61 +1855,366 @@ PIC without uncontrolled kinetic-energy growth. Publish errors and resource
 budgets at 4k/16k/32k particles and at a larger desktop tier. PBF remains available
 for low-memory gameplay; this milestone adds a distinct, verified solver family.
 
-#### M29 — Conservative Shallow Water & Terrain Fluxes
+**How volume is measured.** The *reconstructed* liquid is the region where the
+trilinear interpolation of the cell fill is ≥ ½. The fill is each particle's
+volume scattered to cell centers with the transfer weights. A seeded lattice
+block reconstructs to exactly its geometric volume. Volume *drift* is the end of
+the 10 s run against its start, which is how the 1% exit is read here. The
+*largest dip* during a run is reported next to it as the thin-sheet and impact
+loss: splash sheets and spray thinner than half a cell, plus transient clumping
+(`compressed_volume_m3` isolates the clumping part). Without the correction the
+3D dam break expands by 27%: sparse particles still mark whole cells as liquid.
+The correction is what holds the volume.
 
-- [ ] Implement the **2D shallow-water equations (SWE)** for depth and horizontal
-      momentum over M9 terrain bathymetry. Use a conservative finite-volume
-      **heightfield flux integration** scheme with equal/opposite shared-face
-      fluxes, hydrostatic reconstruction and balanced bed-slope source terms.
-- [ ] Add CFL-based substepping, nonnegative depth, wetting/drying, boundary
-      inflow/outflow, rainfall, drainage and friction with explicit mass budgets.
-      A single-valued heightfield cannot represent overturning waves; handoff to
-      M20/M28 particles must record transferred mass and momentum without counting
-      it twice.
-- [ ] Exchange halo data and water fluxes across streamed world tiles. Define
-      how unloaded neighbors retain water and how save/load restores depth,
-      momentum and pending transfers. Connect resulting water height/velocity to
-      M12 buoyancy, gameplay queries and material-aware rendering.
+**M28 evidence (`sage_m28_test`, Apple M4 Pro; 2026-12-12):** all checks pass in ~10 s;
+the full suite (60 tests) passes and PBF tests are unchanged.
 
-**Exit:** a non-flat lake at rest preserves its free surface to 1e-4 of the
-reference depth over 1,000 steps. Closed-basin water mass error stays below 1e-4
-relative, including wet/dry transitions and tile unload/reload. Dry states stay
-finite and nonnegative without concealing mass loss through unconditional depth
-clipping. Dam-break propagation agrees with a 1D reference within 5% front-position
-error at a documented resolution; sloping-channel and rainfall tests close their
-source/sink budgets. Demonstrate a river-to-floodplain scene on tiled terrain.
+| Check | Result |
+| --- | --- |
+| Configuration | backend registered and reports no gas interface; 12 invalid configurations are refused (blend outside [0, 1] or NaN, CFL 0, FFT, VK without a device, out-of-range solver, tolerance 0, iterations 0, correction > 1, capacity above 2²¹, budget below storage); 262k capacity accepted for FLIP and refused for PBF |
+| Constant velocity through the transfers | max &#124;Δv&#124; **1.2e-7 m/s** on 0.4 m/s (float rounding) for blend 0, 0.95 and 1; drift equals v·dt to 1e-5 m; divergence 1.6e-7 1/s |
+| Momentum through particle-to-grid | relative error **2.9e-8** (constant field), **6.3e-10** (3,000 particles, random velocities) |
+| Gravity applied once | free-falling blob, PIC and FLIP: mean vy −4.90500 m/s after 0.5 s = g·t |
+| Resting tank, 3D, 10 s | mass error **0**; volume drift **0.00%**, largest dip 0.00%; KE 4e-11 J; divergence RMS ≤ 8e-6 1/s; 0 failed solves |
+| Dam break, 3D (15,360 particles, 20³), 10 s | mass error **0**; volume drift **0.37%**; largest dip 5.48% (impact and splash); 0 failed solves |
+| Dam break, 2D (6,144 particles, 80²), 10 s | mass error **0**; volume drift **0.04%**; largest dip 2.61% |
+| Dam break with correction off | volume drift **27.4%** (measured, not hidden) |
+| Vortex retention (closed box in solid-body rotation, no gravity, 3 s) | KE kept: PIC **0.9%**, FLIP 0.95 **53.8%**, FLIP 1.0 67.0%; angular momentum kept 7.8% / 71.3% / 78.4%; **maximum KE 100.00% of the start for every blend** (no growth) |
+| Floor collider | liquid resting on a collider plane: reaction impulse over 1 s **−2943.00 N s against −2943.00 N s weight** (0.00%); matches the stats sum; no particle below the floor |
+| Buoyancy (sphere r = 0.12 m held in a resting tank, 1 s) | upward impulse **+5.3%** of ρ·g·V·t with the sphere grid-aligned and **+11.8%** off-grid (whole-cell solids: +24.3% / +34.7%); sideways impulse 0 |
+| Film on a 30° incline off grid lines (~1 cell thick, 0.4 s) | mean down-slope velocity **28%** of frictionless sliding (whole-cell solids: 15%, resting on voxel steps); nothing below the surface |
+| Moving sphere (0.5 m/s) | collider receives −8.9 N s, liquid gains +0.55 N s of x momentum by 0.25 s; **0** penetration against the solved pose; mass error 0 |
+| Moving, spinning M19 mesh SDF (cube, 0.5 m/s, 2 rad/s) via `sage_fluid_mesh_distance` | collider impulse −12.2 N s; **0** penetration after iterated push-out (2.3 cm with a single push); mass error 0; 0 failed solves |
+| Reseeding | emptied interior cell refilled with 4 particles from an overfull cell; particle count unchanged |
+| Pouring (1.5 s pour, 4 s) | mass equals the emitted count × particle mass to 1e-6; reconstructed volume 0.1794 vs particle volume 0.1800 m³ after settling |
+| Budget | storage fits but the pressure workspace does not: advance returns `SAGE_ERR_NOMEM`, particles bit-identical, failure counted |
+| Determinism | two runs bit-identical; 4-worker `sage_jobs` bit-identical to serial |
 
-#### M30 — Higher-Quality Fields, Turbulence & GPU Distance Updates
+**Benchmark (`sage_m28_bench`, Apple M4 Pro, RelWithDebInfo; 2026-12-12).** Every
+metric comes from the particles each backend returns, measured by the bench's own
+estimators (volume as above; noise = RMS of velocity minus the same field smoothed
+through a 2h grid, relative to RMS velocity). Both CPU solvers are single-threaded.
+PBF runs 4 constraint iterations with adaptive substeps (≤ 8 per frame). The
+times are wall time per 1/60 s frame.
 
-- [ ] Consolidate **trilinear** sampling, sparse halo construction and derivatives;
-      add selectable **tricubic interpolation** with limiting for transported
-      nonnegative fields. Preserve trilinear sampling as the portable baseline.
-      Test constant/linear reproduction, smooth-field accuracy, boundary seams,
-      density/temperature overshoot and interpolation-specific resource cost.
-- [ ] Implement actual seeded **gradient Perlin noise** with smooth derivatives.
-      Preserve existing value/Worley cloud recipes under their correct names;
-      version recipes so existing authored skies do not change unexpectedly.
-- [ ] Add **curl noise** from a vector potential with explicit amplitude, spatial
-      scale and temporal scale. Provide obstacle-aware treatment and projection
-      where required. Expose **vorticity confinement** separately; procedural
-      velocity injection is not evidence of an accurate Navier–Stokes solve.
-- [ ] Add **Jump-Flood Algorithm (JFA)** GPU distance construction for voxelized
-      seeds, followed by local refinement where needed. Determine sign separately;
-      do not infer it from unsigned JFA propagation. Compare with M19 mesh/BVH
-      distance queries, track errors near thin walls, and retain the reference
-      fallback when a requested collision-error budget cannot be met.
-- [ ] Support bounded updates for moving/deforming SDFs with explicit completion
-      fences and immutable published versions. Integrate interpolation and field
-      quality with M21 profiles, M20 emitters and streamed volume metadata.
+| Scene | Solver | Particles | Mass err | Volume drift | Largest volume dip | Noise | KE kept | L kept | Frame p50 / p95 ms | Peak MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| resting tank (10.0 s) | PBF (M20) | 16000 | 0e+00 | -13.75% | 14.47% | - | - | - | 112.29 / 116.41 | 3.0 |
+| resting tank (10.0 s) | PIC (blend 0) | 16000 | 0e+00 | +0.00% | 0.00% | - | - | - | 2.36 / 2.45 | 2.2 |
+| resting tank (10.0 s) | FLIP (blend 0.95) | 16000 | 0e+00 | +0.00% | 0.00% | - | - | - | 2.35 / 2.46 | 2.2 |
+| dam break (10.0 s) | PBF (M20) | 15360 | 0e+00 | -8.36% | 11.06% | 0.543 | - | - | 231.91 / 329.57 | 3.0 |
+| dam break (10.0 s) | PIC (blend 0) | 15360 | 0e+00 | -0.72% | 2.15% | 0.041 | - | - | 2.76 / 3.11 | 2.2 |
+| dam break (10.0 s) | FLIP (blend 0.95) | 15360 | 0e+00 | +0.37% | 5.48% | 0.165 | - | - | 3.07 / 5.55 | 2.2 |
+| pouring (4.0 s) | PBF (M20) | 11520 | 0e+00 | +37.98% | 0.00% | 0.787 | - | - | 236.52 / 364.98 | 3.0 |
+| pouring (4.0 s) | PIC (blend 0) | 11520 | 0e+00 | +2.12% | 0.63% | 0.382 | - | - | 2.57 / 4.91 | 2.2 |
+| pouring (4.0 s) | FLIP (blend 0.95) | 11520 | 0e+00 | +1.21% | 0.00% | 0.369 | - | - | 2.71 / 5.28 | 2.2 |
+| rotating box (3.0 s) | PBF (M20) | 9600 | 0e+00 | -12.86% | 14.21% | 0.284 | 26.8% | 43.0% | 63.29 / 116.05 | 3.0 |
+| rotating box (3.0 s) | PIC (blend 0) | 9600 | 0e+00 | +0.00% | 0.00% | 0.130 | 0.9% | 8.0% | 1.29 / 1.36 | 1.2 |
+| rotating box (3.0 s) | FLIP (blend 0.95) | 9600 | 0e+00 | +0.00% | 0.00% | 0.077 | 54.0% | 71.5% | 1.32 / 1.37 | 1.2 |
 
-**Exit:** seeded fields repeat deterministically within each backend and satisfy
-recorded CPU/GPU tolerances. Periodic compatible-discrete curl tests reach a
-normalized divergence norm of 1e-5; solid-boundary tests verify projection removes
-leakage after field shaping. Limited tricubic sampling improves smooth-fixture
-L2 error over trilinear without new extrema. Refined JFA stays within one voxel
-of reference distance on the declared fixtures, with separately verified sign
-and an explicit fallback for failing thin-wall cases. Publish field-update and
-sampling costs, including halos, under the selected device memory budget.
+Pouring drift is measured from the end of the pour, so it includes the falling
+jet settling. Noise is sampled on the dam break at 1 s and at the end of the
+pouring and rotating runs.
+
+| Tier (dam break, 2 s) | Solver | Particles | Grid | Frame p50 / p95 ms | Peak MiB | Volume drift | Largest dip |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| 4096 | PBF (M20) | 3900 | - | 44.82 / 46.85 | 0.4 | -11.05% | 18.46% |
+| 4096 | FLIP (blend 0.95) | 3900 | 12x12x12 | 0.88 / 0.93 | 0.4 | +7.80% | 0.00% |
+| 16384 | PBF (M20) | 16400 | - | 350.85 / 452.53 | 1.6 | -6.62% | 14.16% |
+| 16384 | FLIP (blend 0.95) | 16400 | 20x20x20 | 5.98 / 6.58 | 1.7 | +2.74% | 1.17% |
+| 32768 | PBF (M20) | 31620 | - | 1028.17 / 1330.66 | 2.9 | -6.53% | 14.99% |
+| 32768 | FLIP (blend 0.95) | 33201 | 25x25x25 | 12.81 / 17.23 | 3.3 | +1.63% | 2.17% |
+| 131072 (desktop) | FLIP (blend 0.95) | 132594 | 40x40x40 | 76.97 / 115.71 | 13.4 | +2.17% | 1.43% |
+| 262144 (desktop) | FLIP (blend 0.95) | 261826 | 51x51x51 | 209.30 / 264.02 | 27.4 | +0.88% | 2.75% |
+
+The tier runs stop at 2 s while the liquid is still sloshing, so their drift is
+mid-motion, not settled. The 4k tier's 12³ grid is coarse enough for the
+sloshing column to read +7.8%. PBF cannot run past its 32,768 capacity.
+
+**What the comparison shows.**
+- **Cost:** FLIP is 48–87× cheaper per frame than PBF at the same particle
+  count. PBF pays for 4 neighbor-search iterations per substep; FLIP pays for
+  one transfer and one multigrid pressure solve.
+- **Volume:** under the shared estimator PBF settles 7–14% denser than its seeded
+  lattice. Its constraint iterations do not reach rest density under gravity, so
+  PBF's volume deficit is compression, not drift.
+- **Rotation:** FLIP 0.95 keeps 54% of the rotating box's energy against 0.9% for
+  PIC and 27% for PBF.
+- **Noise:** FLIP is noisier than PIC (0.17 vs 0.04 on the dam break) but well
+  below PBF (0.54).
+- **Correction trade-off:** the volume correction costs rotation retention.
+  β = 0.1 keeps 62% of the vortex energy and β = 1 keeps 34%, against 3D
+  dam-break drift of 0.68% and 0.19%. 0.5 was chosen to keep the 10 s drift
+  well inside 1%.
+
+**Demo (`sage_fluid_demo`, M20 tier 1).** M28 is added to the existing M20
+sandbox rather than a new demo: the solver is one config value, so tier 1's
+pour over the glass bowl and jade Suzanne (M19 mesh-SDF colliders), its
+emitter, collider callbacks and liquid renderer stay the same. **L** cycles
+M20 Vulkan PBF → M28 FLIP 0.95 → M28 PIC, `--liquid=pbf|flip|pic` picks the
+starting solver, and the HUD shows grid size, wet cells and the pressure solve
+for FLIP/PIC. FLIP/PIC run on the CPU with `sage_jobs` in a box fitted to the
+scene (28×29×28 cells of 0.084 m, 16,384-particle capacity). Their pressure
+solve stays on the CPU: the advance runs inside the demo's GPU frame, where the
+Vulkan pressure path would return `SAGE_ERR_BUSY`. `--bench` now runs tier 1
+once per solver from a fresh pour, prints where the liquid ended up and fails
+on any failed pressure solve. `--shot-dir=DIR` writes each tier's last frame as
+a PPM.
+
+| Tier 1 after 8 s (3,968 particles) | Sim per frame | Floor | On bowl/Suzanne | In flight | Inside a collider |
+|---|---:|---:|---:|---:|---:|
+| M20 Vulkan PBF | 0.03 ms (GPU, recorded) | 3,313 | 356 | 299 | 0 |
+| M28 FLIP 0.95 | 9.0 ms | 2,812 | 785 | 371 | 0 |
+| M28 PIC | 8.9 ms | 2,436 | 1,126 | 406 | 0 |
+
+Two fixes came out of this. First, the M20 PBF box reached 0.75 m below the
+drawn floor, so the poured liquid collected out of sight at y = −2.2; its
+floor is now the drawn floor. Second, Suzanne's ears overhang the bowl rim, so
+under every solver the stream runs off her rather than into the bowl. The
+census measures that instead of a bowl fill.
+
+The demo also exposed whole-cell solids. On a 0.084 m grid, a film under one
+cell thick on Suzanne rested on voxel steps, leaving 1,879 FLIP and 2,370 PIC
+particles on her after 8 s. The cut-cell boundary above replaced them, cutting
+that to 785 and 1,126 (PBF, which collides with the smooth SDF, leaves 356).
+What remains is mostly liquid held in her concave hollows at grid scale, plus
+gap 6.
+
+**Remaining gaps (recorded, not hidden):**
+1. **Threading.** Classification, particle-to-grid, projection, collider
+   push-out and reseeding are single-threaded. Only grid-to-particle and
+   advection use `sage_jobs`. There is no GPU FLIP backend; `gpu` reaches only
+   the M27 pressure solve through AUTO.
+2. **Free-surface accuracy.** The free surface is first-order (Dirichlet at AIR
+   cell centers, no ghost-fluid fraction), and reseeding fills only interior
+   holes.
+3. **Collider coupling.** Collider coupling is free-slip, and the reaction is
+   pressure only (no viscous shear or two-way rigid-body solve). Weather drag is
+   not applied to FLIP liquid.
+4. **Splash transients.** The largest volume dip during a splash (5.5% in the
+   3D dam break) is resolution-bound thin-sheet loss. A sub-cell surface
+   reconstruction or sheet-preserving reseeding is the next step.
+5. **Reference solver.** The optional desktop reference solver was not run; no
+   plugin is registered.
+6. **Cut-cell boundary is first-order.** A film about one cell thick slides
+   down a 30° incline at 28% of frictionless speed (15% with whole-cell
+   solids). An empty cut cell centered inside a collider stays closed until a
+   particle enters it, so the film still moves partly in slide-then-drop steps.
+   - Buoyancy reads 5–12% high: pressure is held at cell centers, and the
+     liquid's grid measure includes the first-order free surface.
+   - Walls thinner than a cell, with no corner inside them, are not seen by the
+     grid; the particle push-out alone holds them.
+   - Next step: full variational weights, meaning face control-volume
+     fractions with the liquid level set extended into the solid and a
+     ghost-fluid free surface.
+   - Rejected along the way:
+     - Area weights with that extension: liquid pockets with no particles
+       added a cell of hydrostatic pressure, making the floor reaction 33%
+       high.
+     - Leaving SOLID cells' faces partially open: the solve and the divergence
+       disagreed, and buoyancy was 54% low.
+
+#### M29 — Conservative Shallow Water & Terrain Fluxes ✅ (2026-12-12)
+
+- [x] **Conservative C99 SWE** (`sage_swe.h`, `sage_swe.c`, `libsage_swe.a`):
+      cell-centered double-precision depth and X/Z discharge in SI units;
+      minmod free-surface/velocity reconstruction, hydrostatic HLL shared-face
+      fluxes, matching left/right bed-force corrections and forward-Euler time
+      integration. One face evaluation debits and credits its two neighbors.
+      No external numerical dependency, graphics dependency or ambient I/O.
+- [x] **CFL, wet/dry and explicit budgets:** wave-speed substeps, reflective
+      walls, fixed-stage reservoirs and one-way outflow; rainfall at rest,
+      drainage bounded by available water, exponential momentum friction.
+      Thin depth is retained below the velocity-division threshold. Only
+      roundoff-scale negative depths can be repaired, and that volume is
+      recorded separately; significant negativity/nonfinite state rejects the
+      substep before mutation. A substep cap returns `SAGE_ERR_LIMIT` with the
+      completed time prefix, without silently dropping time. Export receipts
+      debit grid mass and proportional momentum, persist in a bounded ledger,
+      and can return once after the external particles relinquish ownership.
+      The integration test emits real M20 particles and checks the combined
+      water budget, momentum restoration and rejection of a duplicate return.
+- [x] **Terrain, streaming and M12 integration:** bilinear M9 bathymetry at
+      finite-volume cell centers (`sage_terrain_seed_water`), one-cell neighbor
+      reads before each common tiled update, and explicit main-thread residency
+      synchronization (`sage_stream_sync_water`). Evicted tiles retain CPU
+      depth/momentum and become reflective barriers; resume opens the face on
+      the next substep, with no queued flux to count twice. Capacity exhaustion
+      is explicit; retained solver memory is separate from M9 render/physics
+      residency. Versioned little-endian `SAGESWE1` checkpoints store config,
+      sources, time, all ledgers, pending transfers and suspended tile state,
+      with an integrity checksum and validation on load. Same-backend replay is
+      byte-identical after reload. Gameplay height/velocity/normal queries and
+      `sage_vfx_bind_shallow_water` supply wet bounds, density-aware buoyancy,
+      drag relative to the current and caller-selected PBR water material.
+      Dry and suspended cells are omitted from rendering.
+
+**Exit evidence (Apple M4 Pro, 24 GiB, macOS 27.0, Apple clang 21.0.0,
+`RelWithDebInfo`, CPU double, 2026-12-12):** `sage_m29_test` covers rough wet/dry
+terrain, closed water budgets, 1,000-step/10-second non-flat lake equilibrium
+including a dry island, CFL cap reporting, source saturation, sloping-channel
+reservoir/outflow budgets, real M9 unload/reload, outstanding transfer reload,
+M12 buoyancy/relative drag and Ink rendering, malformed checkpoints and custom
+allocator cleanup. The lake's maximum depth change is `4.44e-16 m`; maximum
+discharge is `9.7e-15 m²/s`. Monolithic/tiled depth/discharge difference is
+`1.44e-15`; closed and sourced budget errors are below `1e-10` of the volume
+scale (the exit limit is `1e-4`).
+
+The 1D Ritter dry dam uses a 10 m domain, 2,000 × 1 cells (`dx=0.005 m`),
+upstream depth 1 m, gravity 9.81 m/s², zero initial velocity, and `t=0.5 s`.
+The wet front is defined by `h > 1e-4 m` in both solutions: analytic position
+`5 + (2 sqrt(g h0) - 3 sqrt(g h_cut)) t = 8.08511 m`; measured `7.96750 m`.
+Error in propagation distance is **3.812%**, below 5%; integrated depth L1 error
+is `0.0019902 m²`. This threshold is part of the fixture, not a claim about
+sub-grid spray or a zero-depth front.
+
+The asset-free `sage_swe_demo` seeds four 16 × 16 m M9 terrain tiles (4,096
+water cells at 0.5 m), then runs a narrow inflowing river into a lower, broader
+floodplain. At 60 simulated seconds it wets 954 cells, including 544 floodplain
+cells outside the river. Volume is `10.5992223 m³`, equal to net boundary input
+within `3.55e-14 m³`; cumulative shared tile transfer is `37.2589218 m³`.
+`--output=river.ppm` exports a north-up X/Z depth map with tile seams.
+
+Reproduce with `cmake --build build --target sage_m29_test sage_swe_demo`,
+`./build/sage_m29_test`, `./build/demos/sage_swe_demo --seconds=60
+--output=build/river.ppm`, and `./build/demos/sage_swe_demo --bench`.
+Timing uses five warmup steps and 21 measured `1/60 s` host ticks on two tiles;
+p50/p95 are sorted samples 11/20. Timestep substeps are recomputed from CFL.
+Memory includes the world, tile slots, fields, ledger and persistent scratch;
+it excludes the caller's fixture arrays, allocator overhead and renderer.
+GPU/VRAM usage is zero for this CPU solver.
+
+| Total cells | Step p50/p95 ms | Last substeps | Requested solver bytes | Checkpoint bytes |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 0.223 / 0.230 | 1 | 118,968 | 68,464 |
+| 8,192 | 0.790 / 0.947 | 1 | 463,032 | 265,072 |
+| 32,768 | 4.747 / 5.291 | 2 | 1,839,288 | 1,051,504 |
+| 131,072 | 52.873 / 53.963 | 4 | 7,344,312 | 4,197,232 |
+
+The SDK exports `SAGE::sage_swe`, its header and `shallow_water` capabilities;
+`SAGESWE1` is registered in the manifest. Strict C99 checks and the NIMBUS/KUMO
+`sage_swe` cross-build pass; this is build evidence, not KUMO device timing.
+The full host suite plus the SDK archive rerun pass (61 passed, one Vibrant
+fixture skipped); the new exit, streaming, VFX, boundary and SDK checks were
+rerun after final changes. An external C99 consumer links the installed
+`SAGE::sage_swe` target and successfully steps a lake. This CPU reference does not represent overturning waves, automatic particle
+surface detection, or two-way rigid-body water displacement. Particle ownership
+and transfer receipt lifecycle are explicit host responsibilities.
+
+#### M30 — Higher-Quality Fields, Turbulence & GPU Distance Updates ✅ (2026-12-12)
+
+- [x] **Shared C99 fields** (`sage_field.h`, `sage_field.c`): dense or sparse
+      integer-fetch views with explicit sample origin, spacing, component count
+      and zero/clamp/periodic boundaries. Trilinear remains the default; limited
+      tensor Catmull–Rom tricubic is selectable. Values are limited to the eight
+      central taps (and >=0 for nonnegative transport), with analytic derivatives
+      and radius-1/radius-2 brick halos built through the same boundary contract.
+      M19 mesh-SDF trilinear gradients, M20 gas transport and open `SAGEVDB1`
+      playback share the kernels. M26 retains its specialized legacy MAC taps by
+      default and exposes a shared cubic path with the same solid ghost rules.
+      Sparse volume sampling reads a logical halo across bricks without a new
+      dense per-frame allocation; gas activity grows its stencil for cubic.
+- [x] **Versioned real gradient Perlin** with seeded normalized lattice gradients,
+      quintic fade, analytic smooth derivatives and optional periodic hashes.
+      The existing sky function still selects **value/Worley v1**, byte-for-byte;
+      `sage_sky_bake_noise_atlas_recipe` explicitly opts into gradient
+      Perlin/Worley v2. The legacy cloud-map baker remains unchanged. `SAGEFLD1`
+      settings record interpolation, recipe, seed, amplitude, spatial/time scales,
+      periodicity and budgets in a checked versioned little-endian layout.
+- [x] **Curl from a vector potential:** analytic curl for M20 emitter velocities
+      and compatible edge-potential-to-MAC-face discrete curl for M26. Amplitude
+      is a velocity coefficient, spatial scale is metres and time scale seconds.
+      Obstacle shaping closes solid/wall faces; `sage_flow_inject_curl_noise`
+      optionally uses M27 projection and rolls velocities back on solve failure.
+      Vorticity confinement remains the separate, existing solver control.
+      Procedural injection is an artistic field, not evidence of a physical solve.
+- [x] **Actual Vulkan JFA + CPU reference** (`sage_distance.h`,
+      `sage_distance.c`, `sage_distance_jfa.comp`): integer nearest-seed labels,
+      deterministic distance/tie ordering, decreasing jump lengths and bounded
+      local jump-1 refinement. The checked-in SPIR-V is generated and validated
+      by `tools/embed_distance_shader.py`; no host shader compiler is required
+      at runtime. Sign is supplied independently of unsigned propagation and
+      checked against a separate signed reference grid. Requested collision error
+      includes measured node error plus a conservative `sqrt(3)/2`-voxel
+      trilinear interpolation bound. Excess error, missing seeds, inconsistent
+      signs and declared thin/unknown features select the reference fallback.
+      An immutable exact-query callback protects sub-voxel thin walls; absent
+      that callback, such inputs or too-small budgets are explicitly rejected.
+- [x] **Bounded updates and immutable publication:** input capture is fixed-size
+      O(N), with no allocations in later update steps. Each advance is limited
+      by full-grid pass count and validation-cell count. An offscreen Vulkan
+      device owns a compute
+      frame, inserts barriers and waits for the RHI completion fence before
+      reporting completed passes. A completed request is still unpublished until
+      an explicit publish call. Three preallocated version slots support pinned
+      old readers; exhaustion and destruction with outstanding leases return
+      BUSY. Cancellation/failure preserves the published version. Each geometry
+      revision supplies its own immutable reference context, retained by the host
+      for its leases. The M20/M28 collider bridge reads a pinned lease and a
+      separately supplied solid velocity. M21 profile mapping keeps gameplay on
+      trilinear and opts cinematic/authoring into cubic; gas, flow and streamed
+      volume quality have explicit getters/setters and persistable metadata.
+
+**Exit evidence (Apple M4 Pro, 24 GiB, macOS 27.0, Apple clang 21.0.0,
+RelWithDebInfo, Vulkan 1.4.363/MoltenVK, 2026-12-12):** `sage_m30_test` exercises constant
+and linear reproduction, derivatives, periodic and brick seams, smooth accuracy,
+nonnegative density/temperature bounds, Perlin derivatives/periodicity,
+recipe compatibility, settings round-trip, shared gas/flow/volume paths,
+M19 BVH reference comparisons, CPU/GPU agreement, bounded fence progress,
+publication, pinned readers, cancellation, invalid inputs, missing-seed fallback,
+independent sign failure and allocator fault cleanup.
+
+- Smooth sampler RMS error: **0.00612823 trilinear -> 0.000143631 limited cubic**.
+  Step density remains in [0,1] and Kelvin samples within their central-tap bounds.
+  Radius-2 sparse brick samples and derivatives agree with the dense field.
+- Periodic compatible-discrete curl, after enforcing MAC alias faces: normalized
+  divergence **1.49015e-7**, below 1e-5. Shaping at a wall-bounded solid block then
+  projecting reduces RMS divergence **1.80756 -> 3.59424e-7 s^-1** with zero
+  normal velocity on closed faces. Confinement is disabled in these fixtures.
+- The seed-42 legacy cloud atlas retains FNV64 **`5a01878dec609ff1`**. V2 repeats
+  exactly; its Worley G/B/A channels remain identical to v1. Perlin analytic
+  derivatives match centered finite differences within `3e-4` (float, epsilon
+  `1e-3` lattice units); periodic samples agree within `2e-6`.
+- M19 closed-box mesh and translated/deformed-box fixtures use exact BVH closest
+  point plus independent 3-axis parity sign classification. Refined JFA maximum
+  node error for resolved boxes is **0.750001 voxel** on the declared
+  16³/24³/32³/64³ fixtures.
+  Vulkan and CPU signed grids agree exactly (declared acceptance `1e-6 voxel`).
+  A 1 cm thin wall at 10.4 cm grid spacing selects the exact callback and retains
+  a negative distance at an interior point missed by the coarse voxel sign grid.
+  Failing independent signs and absent seeds also force reference use.
+
+Reproduce with `cmake --build build --target sage_m30_test`,
+`./build/sage_m30_test`, and `./build/sage_m30_test --bench`.
+The following update timings include captured input, all JFA/refinement passes,
+completion wait, readback, validation and publication. They **exclude host mesh
+voxelization/sign/reference-grid preparation** and the renderer. Two warmups and
+five measured updates use two jump-1 refinement passes; p50 is the median and
+p95 the highest of five samples. CPU field storage includes three immutable
+candidate/reference slots, labels, sign mask and builder metadata; GPU storage
+is the two requested persistent label buffers. Allocator/RHI overhead and shared
+pipeline/staging storage and borrowed input grids are excluded. CPU storage matches a recording allocator
+and remains flat across updates.
+
+| Grid | CPU p50/p95 ms | Vulkan p50/p95 ms | Host bytes | Requested GPU bytes |
+| --- | ---: | ---: | ---: | ---: |
+| 16³ | 0.823 / 0.879 | 0.516 / 0.816 | 135,744 | 32,768 |
+| 32³ | 7.792 / 7.937 | 1.761 / 1.912 | 1,081,920 | 262,144 |
+| 64³ | 65.639 / 66.117 | 3.672 / 7.078 | 8,651,328 | 2,097,152 |
+
+100,000 positive scalar samples from a 32³ dense field take **4.653 ms linear /
+17.029 ms cubic**. An 8³ scalar brick needs **4,000 / 6,912 bytes** including its
+radius-1 / radius-2 halo. Default combined owned CPU/requested GPU budget is
+128 MiB; oversized creation fails before allocation. Shader/pipeline resources
+also remain subject to the RHI device's own budget.
+
+The SDK exports `SAGE::sage_field` and `SAGE::sage_distance`, their plain C99
+headers, interpolation/noise/distance capabilities and the `SAGEFLD1` settings
+version. Strict C99 checks and NIMBUS/KUMO cross-builds of both new libraries
+pass. Host regressions pass with the existing Vibrant fixture skipped. KUMO
+runtime timings remain unmeasured; compiling the Vulkan path is not device
+qualification. GPU noise generation, automatic mesh voxelization and Vibrant's
+own sampler are not advertised by these CPU-field/Vulkan-distance capabilities.
 
 #### Evidence and integration rules for M26–M30
 
@@ -1875,9 +2383,13 @@ Every milestone below inherits these gates:
 
 ### M31 — Capability Ledger, Observability & Continuous Qualification
 
-**Dependencies:** existing test/profile infrastructure; begins now.
+**Status (2026-12-12):** diagnostic foundation implemented. Qualification remains
+per feature/backend/platform; physical-device, external-comparison and remote-CI
+exit evidence is still open. See [`qualification/README.md`](../qualification/README.md).
 
-- [ ] **M31a:** maintain a machine-readable feature/backend/platform ledger with
+**Dependencies:** existing test/profile infrastructure.
+
+- [x] **M31a:** maintain a machine-readable feature/backend/platform ledger with
   planned, implemented, integrated, validated and production-qualified states;
   record native execution versus fallback, limits, test artifact and revision.
   Audit historical completion claims without deleting their scoped evidence.
@@ -1899,6 +2411,78 @@ by appropriate checks. Publish coverage gaps, rather than one global green badge
 Epic's [Insights](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-insights-in-unreal-engine)
 and [automation framework](https://dev.epicgames.com/documentation/en-us/unreal-engine/automation-test-framework-in-unreal-engine)
 illustrate the breadth of this diagnostic and test workflow.
+
+**Delivered foundation:**
+
+- `qualification/capabilities.json` inventories 64 feature/backend records and the
+  public SDK header surface. The runner emits per-platform implementation and
+  validation states, source revision, artifact hashes, native/fallback identity,
+  limits and gaps. A dirty checkout retains measurements but cannot promote a
+  revision. Historical claims remain scoped; no production state is automatic.
+- `sage_trace` is a bounded C99 collector with causal scopes, concurrent worker
+  lanes, result codes and preallocated event storage. Optional app, profiler,
+  jobs, VFS, sync/async asset, shader/pipeline-create and RHI providers share the capture.
+  Network ingress is a host-supplied category; an engine transport remains M38.
+  Allocation wrappers expose owners, live/peak bytes and allocation-failure
+  ordinals. Capture JSON reports event overwrites, lane exhaustion, label
+  truncation, clock anomalies and internal recorder overhead.
+- Vulkan duration counters require completed native timestamp queries. They use
+  CPU observation anchors with **unknown** cross-clock uncertainty, can observe a
+  prior presented frame and exclude CPU timing fallbacks. Raw native driver,
+  vendor and device properties are recorded. The older M30 evidence's MoltenVK
+  label was inferred from the host; its exact historical driver identity is
+  **unverified**, and its numerical/timing evidence is preserved as scoped.
+- `sage_qualify_probe` and the standard-library Python runner capture deterministic
+  jobs/behavior, 32x32 offscreen image agreement, replay, first/warm frame timing,
+  p50/p95/p99/hitches, tracked allocation/RHI/process peaks, corrupt pack rejection
+  and a separately cooked, headless packaged game with a pinned CRC. This fixture
+  does not establish game-scale performance or cold filesystem loading.
+- Isolated seeds exercise tracked leaks, allocation/VFS read failures, corrupt
+  assets, synthetic post-submit errors, image/behavior mutations and a hitch.
+  Separate ASan/UBSan/TSan builds require actual diagnoses of their crash, heap or
+  race seeds. macOS probe builds retain dSYM source-line symbols. Native device
+  loss/recovery and unwrapped vendor/OS leaks remain unverified.
+- CI recipes cover Linux GCC/Clang, software Vulkan, macOS Clang, separate
+  sanitizer builds and coverage-instrumented, allocation-bounded format fuzzing.
+  Local build/test success does not assert that a remote matrix ran. Artifact
+  uploads retain failures; the physical lab catalog explicitly lists missing
+  device runs.
+- An original CC0 courtyard recipe, fixed camera and comparison protocol require
+  pinned engine/tools/source, quality/feature disclosures, raw artifact hashes,
+  frame/load/memory/visual/temporal measurements, creator task results and both
+  engines' optimization effort. The validator rejects incomplete or unmatched
+  reports. External adapters/captures and creator trials are still unverified;
+  no comparison or parity result is fabricated.
+
+**Local implementation evidence:** 64 host CTests passed, with the unavailable
+Vibrant fixture skipped separately. The runtime and detector-policy tests passed;
+Ink and native Vulkan fixtures replayed deterministically and agreed within one
+RGBA8 LSB. Eight non-sanitizer fault seeds were detected. Separate ASan/UBSan runs
+passed the concurrent provider test and diagnosed source-line crash/heap seeds;
+ThreadSanitizer also passed the concurrent provider test and detected its
+source-line race seed. The KUMO/NIMBUS cross-build passed for the collector and
+all modified provider libraries (compile evidence only).
+10,000 parser mutations completed without a finding (five original valid format
+seeds, 1,395 covered edges). These development runs used a checkout containing
+pre-existing M28 edits, so the ledger correctly leaves their revision qualification
+unverified. (M28 has since been committed and registered as integrated; its
+revision qualification awaits the next clean-checkout capture.) A separate clean checkout of `c6f64e8733e5` then built all targets and the SDK zip,
+passed **58/58 CTests** (SDL3/Vibrant optional targets disabled), validated the
+external installed-SDK consumer and pinned packaged-game CRC, and passed Ink and
+native Vulkan replay/regression gates. Its ledger has **39 validated / 207
+unverified** feature/platform rows, with no production-qualified rows. Final
+ASan/UBSan and TSan development captures also passed their separate gates. The
+fixed-seed parser smoke completed 10,000 mutations. Artifact hashes, exact revision,
+compiler/device identity and local artifact locations are recorded in
+[`qualification/local-evidence-2026-12-12.json`](../qualification/local-evidence-2026-12-12.json).
+These artifacts are local; remote CI/publication has not been performed.
+
+**Remaining exit gates:** remote compiler/backend CI artifacts, physical KUMO and
+REF_HIGH performance runs, Windows native validation, native GPU device-loss
+recovery, calibrated GPU clocks, complete allocation coverage, external-engine
+adapters/captures and creator trials. M31b–d stay open for this evidence. Publish
+these gaps with each report; neither a checked-in workflow nor a cross-build is a
+physical-device or production qualification.
 
 ### M32 — Task Scheduling, ECS Scale & Resource Lifetimes
 

@@ -26,6 +26,7 @@
 #include "sage_platform.h"
 #include "sage_render3d.h"
 #include "sage_rt.h"
+#include "sage_swe.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -174,6 +175,12 @@ void sage_terrain_build_tile(int32_t cell_x,
                              float cell_size_m,
                              uint32_t world_seed,
                              SageTerrainTile* out_tile);
+/* M29: sample this M9 heightfield at SWE cell centers and seed a still lake.
+ * SWE tile extent/origin must match the terrain tile. Caller controls residency
+ * via sage_swe_tile_set_active when world cells stream in/out. */
+SageResult sage_terrain_seed_water(const SageTerrainTile *tile, SageSweWorld *water,
+                                   double surface_m);
+
 /* Builds a renderable vertex/index mesh for `tile` (caller frees via sage_free). */
 SageResult sage_terrain_build_mesh_data(const SageTerrainTile* tile,
                                         const SageAllocator* allocator,
@@ -266,6 +273,17 @@ SageStreamConfig sage_stream_config_default(void);
 SageStreamWorld* sage_stream_create(const SageStreamConfig* config,
                                     const SageAllocator* allocator);
 void sage_stream_destroy(SageStreamWorld* sw);
+
+/* M29: call after stream_update to seed new terrain water, resume retained
+ * tiles and suspend evicted cells. Never reseeds a retained tile. Solver tiles
+ * must span one world cell with origin (0,0). Retained water is budgeted by
+ * SageSweStats, separately from streaming render/physics residency. A full
+ * retained-tile budget returns ERR_LIMIT after syncing the completed prefix;
+ * the caller must provision a larger retained budget or partition the world.
+ * No water or pending transfer is silently evicted. The host steps water. */
+SageResult sage_stream_sync_water(SageStreamWorld *sw, SageSweWorld *water,
+                                   double initial_surface_m);
+
 
 /*
  * Streams cells around `focus_pos` (with predictive `focus_vel`), commits up to

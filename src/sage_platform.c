@@ -1,4 +1,5 @@
 #include "sage/sage_platform.h"
+#include "sage/sage_trace.h"
 
 #include <limits.h>
 #include <math.h>
@@ -22,6 +23,7 @@ struct SageVfs {
     SageAllocator allocator;
     SageVfsOps ops;
     void* backend;
+    SageTrace *trace;
 };
 
 static const char* normalize_vfs_path(const char* path) {
@@ -81,7 +83,11 @@ SageResult sage_vfs_read_range(const SageVfs* vfs,
     if (out_read) *out_read = 0u;
     if (!vfs || !path || (size > 0u && !dst)) return SAGE_ERR_ARGUMENT;
     if (path_has_parent_traversal(path)) return SAGE_ERR_ARGUMENT;
-    return vfs->ops.read_range(vfs->backend, path, offset, dst, size, out_read);
+    SageTraceScope scope=sage_trace_begin(vfs->trace,SAGE_TRACE_IO,path,0);
+    SageResult result=vfs->ops.read_range(vfs->backend,path,offset,dst,size,out_read);
+    scope.event.value=out_read?*out_read:(result==SAGE_OK?size:0);
+    (void)sage_trace_end(&scope,result);
+    return result;
 }
 
 SageResult sage_vfs_read_all(const SageVfs* vfs,
@@ -1173,3 +1179,5 @@ const uint8_t* sage_platform_headless_framebuffer(const SagePlatform* headless_p
     if (out_height) *out_height = h->fb_height;
     return h->fb;
 }
+
+void sage_vfs_set_trace(SageVfs *vfs,SageTrace *trace) { if(vfs)vfs->trace=trace; }

@@ -1,3 +1,4 @@
+#include "sage/sage_trace.h"
 #include "sage/sage_profile.h"
 
 #include <stdarg.h>
@@ -69,6 +70,8 @@ void sage_logf(SageLogLevel level, const char* subsystem, const char* format, ..
  * -------------------------------------------------------------------------*/
 struct SageProfiler {
     SageProfileSample* samples;
+    SageTrace* trace;
+    uint64_t overwritten;
     uint32_t capacity;
     uint32_t head;
     uint32_t count;
@@ -104,6 +107,7 @@ void sage_profiler_destroy(SageProfiler* profiler) {
 
 void sage_profiler_clear(SageProfiler* profiler) {
     if (!profiler) return;
+    profiler->overwritten = 0;
     profiler->head = 0u;
     profiler->count = 0u;
     profiler->has_origin = 0;
@@ -146,6 +150,7 @@ SageResult sage_profiler_record(SageProfiler* profiler,
         slot = (profiler->head + profiler->count) % profiler->capacity;
         profiler->count++;
     } else {
+        ++profiler->overwritten;
         slot = profiler->head;
         profiler->head = (profiler->head + 1u) % profiler->capacity;
     }
@@ -156,6 +161,16 @@ SageResult sage_profiler_record(SageProfiler* profiler,
     sample->duration_ns = end_ns - start_ns;
     sample->frame_index = profiler->frame_index;
     sample->thread_index = thread_index;
+    if(profiler->trace) {
+        SageTraceEvent event;
+        memset(&event,0,sizeof(event));
+        event.timestamp_ns=start_ns; event.duration_ns=end_ns-start_ns;
+        event.frame=profiler->frame_index; event.thread_index=SAGE_TRACE_AUTO_THREAD;
+        event.category=SAGE_TRACE_CPU; event.kind=SAGE_TRACE_SPAN; event.native_execution=1;
+        memcpy(event.name,sample->name,sizeof(sample->name));
+        (void)sage_trace_record(profiler->trace,&event);
+    }
+
     return SAGE_OK;
 }
 
@@ -234,3 +249,6 @@ size_t sage_profiler_write_chrome_trace(const SageProfiler* profiler,
     trace_append(&writer, "]}\n");
     return writer.length;
 }
+
+void sage_profiler_set_trace(SageProfiler *p,SageTrace *trace) { if(p)p->trace=trace; }
+uint64_t sage_profiler_overwritten(const SageProfiler *p) { return p?p->overwritten:0; }

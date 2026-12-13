@@ -10,6 +10,7 @@
  * disjoint cells, so job-pool scheduling preserves output order.
  */
 #include "sage/sage_fluid.h"
+#include "sage/sage_field.h"
 #include <math.h>
 #include <string.h>
 
@@ -21,6 +22,7 @@
 typedef struct Gas {
     SageAllocator alloc;
     SageFluidConfig cfg;
+    SageFieldQuality quality;
     SageFluidStats stats;
     uint32_t dims[3], cells, blocks[3], block_count;
     float origin[3], voxel[3];
@@ -62,31 +64,11 @@ static void cell_center(const Gas *g, uint32_t i, float p[3]) {
 
 static void sample1_impl(const Gas *g, const float *field, const float pos[3], int comps,
                          float out[3]) {
-    float f[3], t[3];
-    uint32_t base[3], next[3];
-    for (int k = 0; k < 3; ++k) {
-        f[k] = clampf((pos[k] - g->origin[k]) / g->voxel[k] - .5f, 0, (float)g->dims[k] - 1);
-        base[k] = (uint32_t)floorf(f[k]);
-        t[k] = f[k] - (float)base[k];
-        next[k] = base[k] + 1 < g->dims[k] ? base[k] + 1 : base[k];
-    }
-    for (int c = 0; c < comps; ++c) {
-        float v000 = field[comps * gas_cell(g, base[0], base[1], base[2]) + c];
-        float v100 = field[comps * gas_cell(g, next[0], base[1], base[2]) + c];
-        float v010 = field[comps * gas_cell(g, base[0], next[1], base[2]) + c];
-        float v110 = field[comps * gas_cell(g, next[0], next[1], base[2]) + c];
-        float v001 = field[comps * gas_cell(g, base[0], base[1], next[2]) + c];
-        float v101 = field[comps * gas_cell(g, next[0], base[1], next[2]) + c];
-        float v011 = field[comps * gas_cell(g, base[0], next[1], next[2]) + c];
-        float v111 = field[comps * gas_cell(g, next[0], next[1], next[2]) + c];
-        float x00 = v000 + (v100 - v000) * t[0];
-        float x10 = v010 + (v110 - v010) * t[0];
-        float x01 = v001 + (v101 - v001) * t[0];
-        float x11 = v011 + (v111 - v011) * t[0];
-        float y0 = x00 + (x10 - x00) * t[1];
-        float y1 = x01 + (x11 - x01) * t[1];
-        out[c] = y0 + (y1 - y0) * t[2];
-    }
+    SageFieldView view;
+    memset(&view,0,sizeof(view));
+    view.components=(uint32_t)comps; view.data=field; view.boundary=SAGE_FIELD_CLAMP;
+    for(int k=0;k<3;++k) { view.dims[k]=g->dims[k]; view.origin[k]=g->origin[k]+.5f*g->voxel[k]; view.spacing[k]=g->voxel[k]; }
+    (void)sage_field_sample(&view,pos,g->quality.interpolation,comps==1,out,NULL);
 }
 
 static float sample1(const Gas *g, const float *field, const float pos[3]) {
@@ -159,6 +141,7 @@ static void *gas_create(const SageFluidConfig *c, const SageAllocator *a) {
         return NULL;
     g->alloc = *a;
     g->cfg = *c;
+    g->quality = sage_field_quality_default();
     g->ambient_k = (isfinite(c->gas_ambient_temperature_k) && c->gas_ambient_temperature_k > 0)
                        ? c->gas_ambient_temperature_k
                        : GAS_AMBIENT_DEFAULT;
@@ -256,10 +239,11 @@ static void gas_rebuild_activity(Gas *g) {
         for (uint32_t by = 0; by < g->blocks[1]; ++by)
             for (uint32_t bx = 0; bx < g->blocks[0]; ++bx) {
                 uint32_t x0 = bx * GAS_BLOCK, y0 = by * GAS_BLOCK, z0 = bz * GAS_BLOCK;
-                uint32_t xa = x0 ? x0 - 1 : 0, ya = y0 ? y0 - 1 : 0, za = z0 ? z0 - 1 : 0;
-                uint32_t xb = x0 + GAS_BLOCK < g->dims[0] ? x0 + GAS_BLOCK : g->dims[0] - 1;
-                uint32_t yb = y0 + GAS_BLOCK < g->dims[1] ? y0 + GAS_BLOCK : g->dims[1] - 1;
-                uint32_t zb = z0 + GAS_BLOCK < g->dims[2] ? z0 + GAS_BLOCK : g->dims[2] - 1;
+                uint32_t halo=sage_field_halo_radius(g->quality.interpolation);
+                uint32_t xa=x0>halo?x0-halo:0, ya=y0>halo?y0-halo:0, za=z0>halo?z0-halo:0;
+                uint32_t xb = x0 + GAS_BLOCK + halo - 1 < g->dims[0] ? x0 + GAS_BLOCK + halo - 1 : g->dims[0] - 1;
+                uint32_t yb = y0 + GAS_BLOCK + halo - 1 < g->dims[1] ? y0 + GAS_BLOCK + halo - 1 : g->dims[1] - 1;
+                uint32_t zb = z0 + GAS_BLOCK + halo - 1 < g->dims[2] ? z0 + GAS_BLOCK + halo - 1 : g->dims[2] - 1;
                 int on = 0;
                 for (uint32_t z = za; z <= zb && !on; ++z)
                     for (uint32_t y = ya; y <= yb && !on; ++y)
@@ -824,4 +808,14 @@ const SageFluidOps *sage_fluid_gas_ops(void) {
                                      gas_sample_op,
                                      gas_copy_op};
     return &ops;
+}
+
+SageResult sage_fluid_cpu_gas_set_quality(void *raw,const SageFieldQuality *q) {
+    Gas *g=(Gas*)raw;
+    if(!g || sage_field_quality_validate(q)!=SAGE_OK)return SAGE_ERR_ARGUMENT;
+    g->quality=*q; return SAGE_OK;
+}
+SageResult sage_fluid_cpu_gas_get_quality(const void *raw,SageFieldQuality *q) {
+    const Gas *g=(const Gas*)raw; if(!g || !q)return SAGE_ERR_ARGUMENT;
+    *q=g->quality; return SAGE_OK;
 }

@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SAGE capability ledger v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "states",
+    "policy",
+    "sdk_headers",
+    "features",
+    "historical_claims",
+    "coverage_gaps"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "features": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "owner",
+          "implementation_state",
+          "backend",
+          "platforms",
+          "source",
+          "tests",
+          "native_case",
+          "limits",
+          "gaps"
+        ],
+        "properties": {
+          "implementation_state": {
+            "enum": [
+              "planned",
+              "implemented",
+              "integrated",
+              "validated",
+              "production_qualified"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

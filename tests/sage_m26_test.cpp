@@ -58,8 +58,16 @@ struct Lcg {
 };
 
 /* ===================================================================== 1 */
+/* M26 evidence is the damped-Jacobi reference; M27 made AUTO the default. */
+static SageFlowConfig m26_config() {
+    SageFlowConfig c = sage_flow_config_default();
+    c.pressure_solver = SAGE_PRESSURE_SOLVER_JACOBI;
+    c.pressure_tolerance = 0.0f;
+    return c;
+}
+
 static void test_config() {
-    SageFlowConfig def = sage_flow_config_default();
+    SageFlowConfig def = m26_config();
     CHECK(def.dims[0] == 32u && def.cell_size_m > 0.0f);
     CHECK(def.boundary == SAGE_FLOW_BOUNDARY_WALLS);
     CHECK(def.advection == SAGE_FLOW_ADVECT_RK2);
@@ -132,7 +140,7 @@ static void fill_gradient_velocity(SageFlowGrid* grid, SageFlowView& v) {
 }
 
 static void test_operators() {
-    SageFlowConfig c = sage_flow_config_default();
+    SageFlowConfig c = m26_config();
     c.dims[0] = 16;
     c.dims[1] = 12;
     c.dims[2] = 8;
@@ -155,6 +163,10 @@ static void test_operators() {
     for (size_t i = 0; i < cells; ++i) v.pressure[i] = rng.next() * 2.0f - 1.0f;
     CHECK(sage_flow_poisson_apply(g, v.pressure, ap.data()) == SAGE_OK);
     fill_gradient_velocity(g, v);
+    /* A zero-length step closes the faces against the solid block (M27: the
+     * identity holds for closed faces carrying zero velocity; M26 compared
+     * two stale all-open operators here). */
+    CHECK(sage_flow_step(g, 0.0f) == SAGE_OK);
     CHECK(sage_flow_divergence(g, div.data()) == SAGE_OK);
     double max_err = 0.0, ap_max = 0.0;
     for (size_t i = 0; i < cells; ++i) {
@@ -234,7 +246,7 @@ static double divergence_l2(SageFlowGrid* g, SageFlowView& v) {
 static void test_projection() {
     const uint32_t sizes[3] = { 32u, 64u, 128u };
     for (int s = 0; s < 3; ++s) {
-        SageFlowConfig c = sage_flow_config_default();
+        SageFlowConfig c = m26_config();
         c.dims[0] = sizes[s];
         c.dims[1] = sizes[s];
         c.dims[2] = 1u;
@@ -314,7 +326,7 @@ static void test_taylor_green() {
         const double dt = 0.25 * dx;
         const double T = 1.0;
         uint32_t steps = (uint32_t)std::lround(T / dt);
-        SageFlowConfig c = sage_flow_config_default();
+        SageFlowConfig c = m26_config();
         c.dims[0] = sizes[s];
         c.dims[1] = sizes[s];
         c.dims[2] = 1u;
@@ -366,7 +378,7 @@ static void test_rotating_scalar() {
     for (int s = 0; s < 3; ++s) {
         const double L = 2.0 * kPi;
         const double dx = L / (double)sizes[s];
-        SageFlowConfig c = sage_flow_config_default();
+        SageFlowConfig c = m26_config();
         c.dims[0] = sizes[s];
         c.dims[1] = sizes[s];
         c.dims[2] = 1u;
@@ -410,7 +422,7 @@ static void test_rotating_scalar() {
     CHECK(peaks[2] > peaks[1]);
 
     /* Limited MacCormack mode: positivity and boundedness under sharper data. */
-    SageFlowConfig c = sage_flow_config_default();
+    SageFlowConfig c = m26_config();
     c.dims[0] = 64u;
     c.dims[1] = 64u;
     c.dims[2] = 1u;
@@ -447,7 +459,7 @@ static void test_rotating_scalar() {
 
 /* ===================================================================== 7 */
 static void test_hydrostatic() {
-    SageFlowConfig c = sage_flow_config_default();
+    SageFlowConfig c = m26_config();
     c.dims[0] = 8u;
     c.dims[1] = 16u;
     c.dims[2] = 8u;
@@ -506,7 +518,7 @@ static double total_divergence(SageFlowGrid* g, SageFlowView& v) {
 }
 
 static void test_leakage() {
-    SageFlowConfig c = sage_flow_config_default();
+    SageFlowConfig c = m26_config();
     c.dims[0] = 32u;
     c.dims[1] = 32u;
     c.dims[2] = 1u;
@@ -583,7 +595,7 @@ static double temp_com_y(SageFlowView& v) {
 
 static void run_plume(float buoyancy, float confinement, float* out_rise, float* out_maxv,
                       float* out_maxcurl) {
-    SageFlowConfig c = sage_flow_config_default();
+    SageFlowConfig c = m26_config();
     c.dims[0] = 20u;
     c.dims[1] = 24u;
     c.dims[2] = 20u;
@@ -633,7 +645,7 @@ static void test_plume() {
 
 /* ===================================================================== 10 */
 static void test_pressure_solver() {
-    SageFlowConfig c = sage_flow_config_default();
+    SageFlowConfig c = m26_config();
     c.dims[0] = 16u;
     c.dims[1] = 16u;
     c.dims[2] = 16u;
@@ -704,7 +716,7 @@ static void test_fixtures_3d() {
         const uint32_t N = sizes[s];
         const double L = 2.0 * kPi;
         const double dx = L / (double)N;
-        SageFlowConfig c = sage_flow_config_default();
+        SageFlowConfig c = m26_config();
         c.dims[0] = N;
         c.dims[1] = N;
         c.dims[2] = N;

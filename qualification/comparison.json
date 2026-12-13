@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "courtyard_comparison_v1",
+  "scene": "qualification/scenes/courtyard.json",
+  "license_file": "qualification/scenes/LICENSE",
+  "required_engine_fields": [
+    "engine",
+    "engine_version",
+    "tool_versions",
+    "source_revision",
+    "scene_sha256",
+    "camera_sha256",
+    "resolution",
+    "hardware",
+    "driver",
+    "quality",
+    "feature_differences",
+    "optimization_minutes",
+    "creator_tasks",
+    "frame_ms",
+    "cold_load_ms",
+    "warm_load_ms",
+    "peak_memory_bytes",
+    "visual_error",
+    "temporal_error",
+    "failures",
+    "artifacts"
+  ],
+  "creator_tasks": [
+    "import source recipe",
+    "adjust one material",
+    "rebuild lighting/content",
+    "package and run",
+    "diagnose an injected hitch"
+  ],
+  "policy": "Paired results require exact scene/camera/output/hardware identity and pinned tools. Disclosed feature differences are retained and prevent a parity claim. Missing external runs remain unverified."
+}

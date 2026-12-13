@@ -1,0 +1,263 @@
+{
+  "schema_version": 1,
+  "id": "diagnostic_courtyard_v1",
+  "license": "CC0-1.0",
+  "units": "metres, seconds, linear RGB",
+  "resolution": [
+    1280,
+    720
+  ],
+  "camera": {
+    "position": [
+      8,
+      5,
+      10
+    ],
+    "target": [
+      0,
+      1,
+      0
+    ],
+    "up": [
+      0,
+      1,
+      0
+    ],
+    "fov_y_degrees": 55
+  },
+  "objects": [
+    {
+      "shape": "box",
+      "position": [
+        -2,
+        0.5,
+        -2
+      ],
+      "size": [
+        1,
+        1,
+        1
+      ],
+      "material": {
+        "base_color": [
+          0.5,
+          0.3,
+          0.1
+        ],
+        "metallic": 0,
+        "roughness": 0.5
+      }
+    },
+    {
+      "shape": "box",
+      "position": [
+        0,
+        0.5,
+        -2
+      ],
+      "size": [
+        1,
+        1,
+        1
+      ],
+      "material": {
+        "base_color": [
+          0.5,
+          0.3,
+          0.1
+        ],
+        "metallic": 0,
+        "roughness": 0.5
+      }
+    },
+    {
+      "shape": "box",
+      "position": [
+        2,
+        0.5,
+        -2
+      ],
+      "size": [
+        1,
+        1,
+        1
+      ],
+      "material": {
+        "base_color": [
+          0.5,
+          0.3,
+          0.1
+        ],
+        "metallic": 0,
+        "roughness": 0.5
+      }
+    },
+    {
+      "shape": "box",
+      "position": [
+        -2,
+        0.5,
+        0
+      ],
+      "size": [
+        1,
+        1,
+        1
+      ],
+      "material": {
+        "base_color": [
+          0.5,
+          0.3,
+          0.1
+        ],
+        "metallic": 0,
+        "roughness": 0.5
+      }
+    },
+    {
+      "shape": "box",
+      "position": [
+        0,
+        0.5,
+        0
+      ],
+      "size": [
+        1,
+        1,
+        1
+      ],
+      "material": {
+        "base_color": [
+          0.5,
+          0.3,
+          0.1
+        ],
+        "metallic": 0,
+        "roughness": 0.5
+      }
+    },
+    {
+      "shape": "box",
+      "position": [
+        2,
+        0.5,
+        0
+      ],
+      "size": [
+        1,
+        1,
+        1
+      ],
+      "material": {
+        "base_color": [
+          0.5,
+          0.3,
+          0.1
+        ],
+        "metallic": 0,
+        "roughness": 0.5
+      }
+    },
+    {
+      "shape": "box",
+      "position": [
+        -2,
+        0.5,
+        2
+      ],
+      "size": [
+        1,
+        1,
+        1
+      ],
+      "material": {
+        "base_color": [
+          0.5,
+          0.3,
+          0.1
+        ],
+        "metallic": 0,
+        "roughness": 0.5
+      }
+    },
+    {
+      "shape": "box",
+      "position": [
+        0,
+        0.5,
+        2
+      ],
+      "size": [
+        1,
+        1,
+        1
+      ],
+      "material": {
+        "base_color": [
+          0.5,
+          0.3,
+          0.1
+        ],
+        "metallic": 0,
+        "roughness": 0.5
+      }
+    },
+    {
+      "shape": "box",
+      "position": [
+        2,
+        0.5,
+        2
+      ],
+      "size": [
+        1,
+        1,
+        1
+      ],
+      "material": {
+        "base_color": [
+          0.5,
+          0.3,
+          0.1
+        ],
+        "metallic": 0,
+        "roughness": 0.5
+      }
+    }
+  ],
+  "ground": {
+    "shape": "plane",
+    "extent": [
+      12,
+      12
+    ],
+    "color": [
+      0.2,
+      0.3,
+      0.2
+    ]
+  },
+  "sun": {
+    "direction": [
+      -0.4,
+      -1,
+      -0.2
+    ],
+    "intensity": 2
+  },
+  "animation": {
+    "camera": "fixed",
+    "duration_seconds": 30
+  },
+  "required_disclosures": [
+    "GI",
+    "shadows",
+    "temporal reconstruction",
+    "anti-aliasing",
+    "material models",
+    "dynamic resolution",
+    "streaming",
+    "optimization effort"
+  ],
+  "scope": "Engine-neutral source recipe. External-engine authoring adapter and matched captures remain unverified."
+}

@@ -1,3 +1,4 @@
+#include "sage/sage_trace.h"
 #include "sage/sage_platform.h"
 
 #include <math.h>
@@ -34,6 +35,7 @@ struct SageApp {
 
     SageJobPool* jobs;
     SageProfiler* profiler;
+    SageTrace *trace;
     SageWorld* world;
     SagePhysicsWorld* physics;
     SageAudioMixer* audio;
@@ -298,6 +300,7 @@ void sage_app_set_vfs(SageApp* app, SageVfs* vfs) {
     if (!app) return;
     if (app->vfs && app->vfs != vfs) sage_vfs_destroy(app->vfs);
     app->vfs = vfs;
+    sage_vfs_set_trace(vfs,app->trace);
 }
 
 void sage_app_request_quit(SageApp* app) {
@@ -352,7 +355,7 @@ void sage_app_single_step(SageApp* app) {
     if (app && app->paused) app->single_step_pending = 1;
 }
 
-SageResult sage_app_step(SageApp* app,
+static SageResult app_step_impl(SageApp* app,
                          SageAppFrameFn on_frame,
                          void* user_data,
                          int* out_running) {
@@ -599,4 +602,19 @@ SageResult sage_app_run(SageApp* app,
 
     if (on_shutdown) on_shutdown(app, user_data);
     return result;
+}
+
+SageResult sage_app_set_trace(SageApp *app,SageTrace *trace) {
+    SageResult result;
+    if(!app)return SAGE_ERR_ARGUMENT;
+    result=sage_jobs_set_trace(app->jobs,trace); if(result!=SAGE_OK)return result;
+    if(app->gpu) { result=sage_gpu_set_trace(app->gpu,trace); if(result!=SAGE_OK) { sage_jobs_set_trace(app->jobs,app->trace); return result; } }
+    app->trace=trace; sage_profiler_set_trace(app->profiler,trace); sage_vfs_set_trace(app->vfs,trace); return SAGE_OK;
+}
+SageResult sage_app_step(SageApp *app,SageAppFrameFn callback,void *data,int *running) {
+    SageTraceScope scope;
+    if(app)sage_trace_set_frame(app->trace,sage_ecs_frame_index(app->world)+1);
+    scope=sage_trace_begin(app?app->trace:NULL,SAGE_TRACE_CPU,"app.frame",0);
+    SageResult result=app_step_impl(app,callback,data,running);
+    (void)sage_trace_end(&scope,result); return result;
 }

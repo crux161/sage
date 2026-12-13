@@ -802,7 +802,7 @@ void sage_sky_apply_audio(const SageSky* sky,
 }
 
 /* =========================================================================
- * Tileable 3D Perlin-Worley Noise Atlas & CloudMapA/CloudMapB Bakers
+ * Tileable 3D Value/Worley v1 and Gradient Perlin/Worley v2 Noise Atlas & CloudMapA/CloudMapB Bakers
  * (Pure C99, inspired by sumi_noise.h stateless hashing + Schneider/Hillaire)
  * =========================================================================*/
 static uint32_t hash3u(int x, int y, int z, uint32_t seed) {
@@ -880,11 +880,11 @@ static float tileable_worley3(float x, float y, float z, int cells, uint32_t see
     return clampf(1.0f - sqrtf(min_d2), 0.0f, 1.0f);
 }
 
-void sage_sky_bake_noise_atlas(uint8_t* out_rgba_256x256, uint32_t seed) {
+SageResult sage_sky_bake_noise_atlas_recipe(uint8_t* out_rgba_256x256, uint32_t seed, SageFieldRecipe recipe) {
     /* 32x32x32 tileable 3D volume packed into 8x4 slices in a 256x256 RGBA8 atlas */
     const int N = 32;
     int x, y, z;
-    if (!out_rgba_256x256) return;
+    if (!out_rgba_256x256 || (recipe != SAGE_FIELD_VALUE_WORLEY_V1 && recipe != SAGE_FIELD_GRADIENT_PERLIN_V2)) return SAGE_ERR_ARGUMENT;
 
     for (z = 0; z < N; ++z) {
         int tile_x = (z & 7) * N;
@@ -897,10 +897,20 @@ void sage_sky_bake_noise_atlas(uint8_t* out_rgba_256x256, uint32_t seed) {
                 float p_fbm = 0.55f * tileable_value3(fx, fy, fz, 4, seed + 1u) +
                               0.30f * tileable_value3(fx, fy, fz, 8, seed + 2u) +
                               0.15f * tileable_value3(fx, fy, fz, 16, seed + 3u);
+                if (recipe == SAGE_FIELD_GRADIENT_PERLIN_V2) {
+                    const uint32_t periods[3]={4,8,16};
+                    const float weights[3]={.55f,.30f,.15f};
+                    p_fbm=0;
+                    for (int octave=0;octave<3;++octave) {
+                        float p[3]={fx*periods[octave],fy*periods[octave],fz*periods[octave]},value;
+                        (void)sage_field_perlin(seed+1u+(uint32_t)octave,periods[octave],p,&value,NULL);
+                        p_fbm+=weights[octave]*(.5f+.5f*value);
+                    }
+                }
                 float w0 = tileable_worley3(fx, fy, fz, 4, seed + 11u);
                 float w1 = tileable_worley3(fx, fy, fz, 8, seed + 23u);
                 float w2 = tileable_worley3(fx, fy, fz, 16, seed + 37u);
-                /* Perlin-Worley billowy cloud base in R; Worley detail octaves in G, B, A */
+                /* Versioned base in R; existing Worley detail in G/B/A. */
                 float pw = clampf(lerpf(p_fbm, w0, 0.42f) * 1.15f, 0.0f, 1.0f);
                 size_t idx = ((size_t)(tile_y + y) * SAGE_SKY_NOISE_ATLAS_SIZE +
                               (size_t)(tile_x + x)) * 4u;
@@ -911,6 +921,11 @@ void sage_sky_bake_noise_atlas(uint8_t* out_rgba_256x256, uint32_t seed) {
             }
         }
     }
+    return SAGE_OK;
+}
+
+void sage_sky_bake_noise_atlas(uint8_t *out, uint32_t seed) {
+    (void)sage_sky_bake_noise_atlas_recipe(out, seed, SAGE_FIELD_VALUE_WORLEY_V1);
 }
 
 void sage_sky_bake_cloud_map(uint8_t* out_rgba_128x128, uint32_t seed) {

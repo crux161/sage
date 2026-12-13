@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "sage/sage_fluid.h"
+#include "sage/sage_field.h"
 #include <limits.h>
 #include <math.h>
 #include <string.h>
 const SageFluidOps *sage_fluid_vk_ops(void);
 const SageFluidOps *sage_fluid_gas_ops(void);
+const SageFluidOps *sage_fluid_flip_ops(void);
 #define PI 3.14159265358979323846f
 #define NONE UINT32_MAX
 static float clampf(float x, float a, float b) { return fmaxf(a, fminf(b, x)); }
@@ -516,6 +518,13 @@ SageFluidConfig sage_fluid_config_default(void) {
     c.gas_emission_density = 8.0f;
     c.gas_emitter_radius_m = .25f;
     c.adaptive_substeps = 1;
+    c.flip_blend = .95f;
+    c.flip_cfl = 1.0f;
+    c.flip_pressure_solver = SAGE_PRESSURE_SOLVER_AUTO;
+    c.flip_pressure_iterations = 200;
+    c.flip_pressure_tolerance = 1e-5f;
+    c.flip_volume_correction = .5f;
+    c.flip_reseed = 1;
     return c;
 }
 static const SageFluidOps *find_ops(SageFluidBackend b) {
@@ -525,6 +534,8 @@ static const SageFluidOps *find_ops(SageFluidBackend b) {
         return sage_fluid_vk_ops();
     if (b == SAGE_FLUID_CPU_GAS)
         return sage_fluid_gas_ops();
+    if (b == SAGE_FLUID_CPU_FLIP)
+        return sage_fluid_flip_ops();
     for (uint32_t i = 0; i < plugin_count; ++i)
         if (plugins[i].backend == b)
             return plugins + i;
@@ -553,7 +564,9 @@ int32_t sage_fluid_backend_has_gas(SageFluidBackend b) {
 SageFluidWorld *sage_fluid_create(const SageFluidConfig *config, const SageAllocator *allocator) {
     SageFluidConfig c = config ? *config : sage_fluid_config_default();
     const SageFluidOps *o = find_ops(c.backend);
-    if (!o || !c.capacity || c.capacity > 32768 || (c.dimensions != 2 && c.dimensions != 3) ||
+    uint32_t max_capacity =
+        c.backend == SAGE_FLUID_CPU_FLIP ? SAGE_FLUID_FLIP_MAX_CAPACITY : SAGE_FLUID_MAX_CAPACITY;
+    if (!o || !c.capacity || c.capacity > max_capacity || (c.dimensions != 2 && c.dimensions != 3) ||
         !c.iterations || c.iterations > 16 || !c.max_substeps || c.max_substeps > 64 ||
         !isfinite(c.spacing_m) || c.spacing_m < .001f || c.spacing_m > 10 ||
         !isfinite(c.fixed_dt) || c.fixed_dt < .0001f || c.fixed_dt > .05f || !finite3(c.gravity) ||
@@ -712,4 +725,35 @@ float sage_fluid_mesh_distance(void *raw, const float p[3], float n[3], float v[
         v[k] = c->velocity[k] + c->angular_velocity[(k + 1) % 3] * offset[(k + 2) % 3] -
                c->angular_velocity[(k + 2) % 3] * offset[(k + 1) % 3];
     return d;
+}
+
+/* M30 optional CPU-gas controls and curl-shaped particle emitters. */
+SageResult sage_fluid_cpu_gas_set_quality(void *,const SageFieldQuality *);
+SageResult sage_fluid_cpu_gas_get_quality(const void *,SageFieldQuality *);
+SageResult sage_fluid_gas_set_field_quality(SageFluidWorld *world,const SageFieldQuality *q) {
+    if(!world || sage_field_quality_validate(q)!=SAGE_OK)return SAGE_ERR_ARGUMENT;
+    if(world->ops.backend!=SAGE_FLUID_CPU_GAS)return SAGE_ERR_UNSUPPORTED;
+    return sage_fluid_cpu_gas_set_quality(world->impl,q);
+}
+SageResult sage_fluid_gas_get_field_quality(const SageFluidWorld *world,SageFieldQuality *out) {
+    if(!world || !out)return SAGE_ERR_ARGUMENT;
+    if(world->ops.backend!=SAGE_FLUID_CPU_GAS)return SAGE_ERR_UNSUPPORTED;
+    return sage_fluid_cpu_gas_get_quality(world->impl,out);
+}
+SageResult sage_fluid_emit_curl(SageFluidWorld *world,const SageFluidParticle *particles,uint32_t count,
+                                const SageFieldQuality *q,float seconds) {
+    SageFluidParticle *batch; uint32_t i; SageResult result=SAGE_OK;
+    if(!world || (!particles && count) || sage_field_quality_validate(q)!=SAGE_OK || !isfinite(seconds))return SAGE_ERR_ARGUMENT;
+    if(count>4096 || (uint64_t)count*sizeof(SageFluidParticle)>q->memory_budget_bytes)return SAGE_ERR_LIMIT;
+    if(!count)return SAGE_OK;
+    batch=(SageFluidParticle*)sage_alloc(&world->alloc,(size_t)count*sizeof(*batch));
+    if(!batch)return SAGE_ERR_NOMEM;
+    memcpy(batch,particles,(size_t)count*sizeof(*batch));
+    for(i=0;i<count;++i) {
+        float velocity[3]; result=sage_field_curl_noise(q,particles[i].position,seconds,velocity);
+        if(result!=SAGE_OK)break;
+        for(int k=0;k<3;++k)batch[i].velocity[k]+=velocity[k];
+    }
+    if(result==SAGE_OK)result=sage_fluid_emit(world,batch,count);
+    sage_free(&world->alloc,batch); return result;
 }

@@ -3,6 +3,7 @@
 #endif
 
 #include "sage/sage_jobs.h"
+#include "sage/sage_trace.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +24,8 @@ typedef struct SageWorkerArg {
 
 struct SageJobPool {
     uint32_t worker_count;
+    SageTrace *trace;
+    uint64_t trace_parent;
     uint64_t generation, completed_async;
 #if defined(SAGE_ENABLE_PTHREADS)
     pthread_t* threads;
@@ -72,7 +75,9 @@ static void drain_batches(SageJobPool* pool, uint32_t thread_index) {
         uint32_t end = 0;
         uint32_t begin = claim_batch(pool, &end);
         if (begin >= pool->item_count) break;
+        SageTraceScope scope=sage_trace_begin(pool->trace,SAGE_TRACE_JOB,"job.chunk",pool->trace_parent);
         pool->fn(begin, end, thread_index, pool->user_data);
+        (void)sage_trace_end(&scope,SAGE_OK);
     }
 }
 
@@ -223,7 +228,9 @@ SageResult sage_jobs_parallel_for(SageJobPool* pool,
             uint32_t end = (item_count - begin > grain_size)
                                ? (begin + grain_size)
                                : item_count;
+            SageTraceScope scope=sage_trace_begin(pool?pool->trace:NULL,SAGE_TRACE_JOB,"job.inline",0);
             function(begin, end, 0u, user_data);
+            (void)sage_trace_end(&scope,SAGE_OK);
             begin = end;
         }
         return SAGE_OK;
@@ -236,6 +243,7 @@ SageResult sage_jobs_parallel_for(SageJobPool* pool,
         return SAGE_ERR_BUSY;
     }
     pool->busy = 1;
+    pool->trace_parent=sage_trace_parent(pool->trace);
     pool->fn = function;
     pool->user_data = user_data;
     pool->item_count = item_count;
@@ -268,11 +276,11 @@ SageResult sage_jobs_dispatch(SageJobPool* pool,SageParallelForFn fn,void* data,
     if(pool->worker_count){
         pthread_mutex_lock(&pool->mutex);
         if(pool->busy){pthread_mutex_unlock(&pool->mutex);return SAGE_ERR_BUSY;}
-        pool->busy=1;pool->async=1;pool->fn=fn;pool->user_data=data;pool->item_count=1;pool->grain_size=1;pool->next_index=0;pool->active_workers=pool->worker_count;
+        pool->busy=1;pool->async=1;pool->trace_parent=sage_trace_parent(pool->trace);pool->fn=fn;pool->user_data=data;pool->item_count=1;pool->grain_size=1;pool->next_index=0;pool->active_workers=pool->worker_count;
         *token=++pool->generation;pthread_cond_broadcast(&pool->work_cv);pthread_mutex_unlock(&pool->mutex);return SAGE_OK;
     }
 #endif
-    *token=++pool->generation;fn(0,1,0,data);pool->completed_async=*token;return SAGE_OK;
+    *token=++pool->generation;SageTraceScope scope=sage_trace_begin(pool->trace,SAGE_TRACE_JOB,"job.async.inline",0);fn(0,1,0,data);sage_trace_end(&scope,SAGE_OK);pool->completed_async=*token;return SAGE_OK;
 }
 static SageResult async_complete(SageJobPool* pool,uint64_t token,int wait){
     if(!pool||!token)return SAGE_ERR_ARGUMENT;
@@ -293,3 +301,16 @@ static SageResult async_complete(SageJobPool* pool,uint64_t token,int wait){
 }
 SageResult sage_jobs_poll(SageJobPool* pool,uint64_t token){return async_complete(pool,token,0);}
 SageResult sage_jobs_wait(SageJobPool* pool,uint64_t token){return async_complete(pool,token,1);}
+
+SageResult sage_jobs_set_trace(SageJobPool *pool,SageTrace *trace) {
+    if(!pool)return SAGE_ERR_ARGUMENT;
+    if(trace && pool->worker_count && !sage_trace_thread_safe(trace))return SAGE_ERR_UNSUPPORTED;
+#if defined(SAGE_ENABLE_PTHREADS)
+    if(pool->worker_count) {
+        pthread_mutex_lock(&pool->mutex);
+        if(pool->busy) { pthread_mutex_unlock(&pool->mutex); return SAGE_ERR_BUSY; }
+        pool->trace=trace; pthread_mutex_unlock(&pool->mutex); return SAGE_OK;
+    }
+#endif
+    pool->trace=trace; return SAGE_OK;
+}

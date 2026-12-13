@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "sage/sage_volume.h"
+#include "sage/sage_field.h"
 #include "lz4.h"
 #include "sage_volume_format.h"
 #include "sage_volume_internal.h"
@@ -23,6 +24,7 @@ typedef struct OpenVolume {
     SageAllocator alloc;
     SageVolumeSource source;
     SageVolumeInfo info;
+    SageFieldQuality quality;
     Frame *directory;
     Slot slots[4];
     uint8_t *packed;
@@ -103,6 +105,7 @@ static void *open_create(const SageVolumeConfig *cfg, const SageVolumeSource *so
     if (!v)
         return NULL;
     v->alloc = *a;
+    v->quality = sage_field_quality_default();
     v->source = *source;
     v->info = info;
     v->info.source_bytes_read = SV_HEADER;
@@ -310,39 +313,29 @@ static SageVolumeSample voxel(const OpenVolume *v, uint32_t slot, uint32_t mip, 
     }
     return result;
 }
-static SageResult open_sample(const void *raw, const float pos[3], uint32_t mip,
-                              SageVolumeSample *out) {
-    const OpenVolume *v = raw;
-    if (!v->info.ready)
-        return SAGE_ERR_BUSY;
-    if (mip >= v->info.mip_levels)
-        return SAGE_ERR_ARGUMENT;
-    float p[3], t[3];
-    int base[3];
-    *out = (SageVolumeSample){0};
-    for (int k = 0; k < 3; ++k) {
-        p[k] = (pos[k] - v->info.origin[k]) / (v->info.voxel_size_m * (float)(1u << mip)) - .5f;
-        if (p[k] < -1 || p[k] > (float)sv_dim(v->info.dimensions[k], mip))
-            return SAGE_OK;
-        base[k] = (int)floorf(p[k]);
-        t[k] = p[k] - base[k];
+typedef struct VolumeFieldFetch { const OpenVolume *volume; uint32_t mip; } VolumeFieldFetch;
+static float volume_field_fetch(void *context,int32_t x,int32_t y,int32_t z,uint32_t c) {
+    const VolumeFieldFetch *f=(const VolumeFieldFetch*)context;
+    const OpenVolume *v=f->volume;
+    SageVolumeSample a=voxel(v,v->active[0],f->mip,x,y,z),b=voxel(v,v->active[1],f->mip,x,y,z);
+    float av=c?a.temperature_k:a.density,bv=c?b.temperature_k:b.density;
+    return av+(bv-av)*v->info.frame_blend;
+}
+static SageResult open_sample(const void *raw,const float pos[3],uint32_t mip,SageVolumeSample *out) {
+    const OpenVolume *v=(const OpenVolume*)raw;
+    SageFieldView field; VolumeFieldFetch fetch; float sampled[2]; SageResult result;
+    if(!v->info.ready)return SAGE_ERR_BUSY;
+    if(mip>=v->info.mip_levels)return SAGE_ERR_ARGUMENT;
+    memset(&field,0,sizeof(field)); field.components=2; field.fetch=volume_field_fetch;
+    fetch.volume=v; fetch.mip=mip; field.context=&fetch; field.boundary=SAGE_FIELD_ZERO;
+    for(int k=0;k<3;++k) {
+        field.dims[k]=sv_dim(v->info.dimensions[k],mip);
+        field.spacing[k]=v->info.voxel_size_m*(float)(1u<<mip);
+        field.origin[k]=v->info.origin[k]+.5f*field.spacing[k];
     }
-    for (int frame = 0; frame < 2; ++frame) {
-        float temporal = frame ? v->info.frame_blend : 1 - v->info.frame_blend;
-        if (temporal == 0)
-            continue;
-        for (int z = 0; z < 2; ++z)
-            for (int y = 0; y < 2; ++y)
-                for (int x = 0; x < 2; ++x) {
-                    float w = (x ? t[0] : 1 - t[0]) * (y ? t[1] : 1 - t[1]) *
-                              (z ? t[2] : 1 - t[2]) * temporal;
-                    SageVolumeSample s =
-                        voxel(v, v->active[frame], mip, base[0] + x, base[1] + y, base[2] + z);
-                    out->density += w * s.density;
-                    out->temperature_k += w * s.temperature_k;
-                }
-    }
-    return SAGE_OK;
+    result=sage_field_sample(&field,pos,v->quality.interpolation,1,sampled,NULL);
+    if(result==SAGE_OK) { out->density=sampled[0]; out->temperature_k=sampled[1]; }
+    return result;
 }
 static void open_info(const void *raw, SageVolumeInfo *out) {
     *out = ((const OpenVolume *)raw)->info;
@@ -721,3 +714,16 @@ SageVolumeBackend sage_volume_player_backend(const SageVolumePlayer *p) {
     return p ? p->ops.backend : SAGE_VOLUME_OPEN;
 }
 void *sage_volume_player_impl(const SageVolumePlayer *p) { return p ? p->impl : NULL; }
+
+/* M30 streamed field metadata. Old plugin backends retain their own sampling. */
+SageResult sage_volume_set_field_quality(SageVolumePlayer *p,const SageFieldQuality *q) {
+    if(!p || sage_field_quality_validate(q)!=SAGE_OK)return SAGE_ERR_ARGUMENT;
+    if(p->pending)return SAGE_ERR_BUSY;
+    if(p->ops.backend!=SAGE_VOLUME_OPEN)return SAGE_ERR_UNSUPPORTED;
+    ((OpenVolume*)p->impl)->quality=*q; return SAGE_OK;
+}
+SageResult sage_volume_get_field_quality(const SageVolumePlayer *p,SageFieldQuality *out) {
+    if(!p || !out)return SAGE_ERR_ARGUMENT;
+    if(p->ops.backend!=SAGE_VOLUME_OPEN)return SAGE_ERR_UNSUPPORTED;
+    *out=((const OpenVolume*)p->impl)->quality; return SAGE_OK;
+}

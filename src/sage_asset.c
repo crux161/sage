@@ -10,6 +10,7 @@
  *
  * Zero fopen / OS file I/O: all runtime reads go exclusively through SageVfs.
  */
+#include "sage/sage_trace.h"
 #include "sage/sage_asset.h"
 
 #include <math.h>
@@ -192,6 +193,7 @@ typedef struct AsyncJob {
 
 struct SageAssetManager {
     SageAllocator allocator;
+    SageTrace *trace;
     SageJobPool* job_pool;
     const SageVfs* hot_vfs;
     uint32_t texture_mip_bias;
@@ -1356,7 +1358,7 @@ static SageResult alloc_or_find_slot(SageAssetManager* mgr,
     }
 }
 
-SageResult sage_asset_load(SageAssetManager* mgr,
+static SageResult asset_load_impl(SageAssetManager* mgr,
                            const char* path,
                            SageAssetType expected_type,
                            SageAssetHandle* out_handle) {
@@ -1393,6 +1395,12 @@ SageResult sage_asset_load(SageAssetManager* mgr,
     return SAGE_OK;
 }
 
+SageResult sage_asset_load(SageAssetManager *mgr,const char *path,SageAssetType expected,SageAssetHandle *out) {
+    SageTraceScope scope=sage_trace_begin(mgr?mgr->trace:NULL,SAGE_TRACE_ASSET,path?path:"asset.invalid",0);
+    SageResult result=asset_load_impl(mgr,path,expected,out);
+    (void)sage_trace_end(&scope,result); return result;
+}
+
 static void async_load_worker_range(uint32_t begin_index,
                                     uint32_t end_index,
                                     uint32_t thread_index,
@@ -1410,11 +1418,13 @@ static void async_load_worker_range(uint32_t begin_index,
             job->result = SAGE_ERR_INVALID_ENTITY;
             continue;
         }
+        SageTraceScope scope=sage_trace_begin(mgr->trace,SAGE_TRACE_ASSET,s->path,0);
         job->result = read_from_vfs_or_packs(mgr, s->path, job->expected_type, 1,
                                              &job->loaded_virt, &job->loaded_virt_size,
                                              &job->loaded_phys, &job->loaded_phys_size,
                                              &job->loaded_type, &job->loaded_hash,
                                              &job->from_hot_vfs);
+        (void)sage_trace_end(&scope,job->result);
     }
 }
 
@@ -2768,3 +2778,5 @@ SageResult sage_asset_get_probe(const SageAssetManager* mgr,
     out_view->physical_size = s->phys_size;
     return SAGE_OK;
 }
+
+void sage_asset_manager_set_trace(SageAssetManager *mgr,SageTrace *trace) { if(mgr)mgr->trace=trace; }
