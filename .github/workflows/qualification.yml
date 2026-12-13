@@ -78,7 +78,7 @@ jobs:
         run: |
           mkdir -p build/fuzz/artifacts
           build/sage_qualify_probe --make-fuzz-corpus=build/fuzz/corpus
-          build/sage_formats_fuzz build/fuzz/corpus -runs=20000 -max_len=65536 -timeout=5 -rss_limit_mb=1024 -artifact_prefix=build/fuzz/artifacts/ 2>build/fuzz/fuzzer.log
+          build/sage_formats_fuzz build/fuzz/corpus -seed=1337 -runs=20000 -max_len=65536 -timeout=5 -rss_limit_mb=1024 -artifact_prefix=build/fuzz/artifacts/ 2>build/fuzz/fuzzer.log
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

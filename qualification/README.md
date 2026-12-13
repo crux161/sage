@@ -73,7 +73,7 @@ For parser fuzzing, use native Clang, `SAGE_SANITIZER=address,undefined` and
 cmake -S . -B build-asan -DSAGE_BUILD_FUZZERS=ON
 cmake --build build-asan --target sage_formats_fuzz sage_qualify_probe -j 4
 build-asan/sage_qualify_probe --make-fuzz-corpus=build-asan/corpus
-build-asan/sage_formats_fuzz build-asan/corpus -runs=20000 -max_len=65536 \
+build-asan/sage_formats_fuzz build-asan/corpus -seed=1337 -runs=20000 -max_len=65536 \
   -timeout=5 -rss_limit_mb=1024 -artifact_prefix=build-asan/
 ```
 

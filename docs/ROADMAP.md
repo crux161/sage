@@ -2245,7 +2245,16 @@ all modified provider libraries (compile evidence only).
 10,000 parser mutations completed without a finding (five original valid format
 seeds, 1,395 covered edges). These development runs used a checkout containing
 pre-existing M28 edits, so the ledger correctly leaves their revision qualification
-unverified. Clean-checkout evidence is recorded separately after the local commit.
+unverified. A separate clean checkout of `c6f64e8733e5` then built all targets and the SDK zip,
+passed **58/58 CTests** (SDL3/Vibrant optional targets disabled), validated the
+external installed-SDK consumer and pinned packaged-game CRC, and passed Ink and
+native Vulkan replay/regression gates. Its ledger has **39 validated / 207
+unverified** feature/platform rows, with no production-qualified rows. Final
+ASan/UBSan and TSan development captures also passed their separate gates. The
+fixed-seed parser smoke completed 10,000 mutations. Artifact hashes, exact revision,
+compiler/device identity and local artifact locations are recorded in
+[`qualification/local-evidence-2026-12-12.json`](../qualification/local-evidence-2026-12-12.json).
+These artifacts are local; remote CI/publication has not been performed.
 
 **Remaining exit gates:** remote compiler/backend CI artifacts, physical KUMO and
 REF_HIGH performance runs, Windows native validation, native GPU device-loss

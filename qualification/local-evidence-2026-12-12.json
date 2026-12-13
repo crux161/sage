@@ -1,0 +1,145 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-12",
+  "scope": "Local implementation evidence only. Remote CI, production promotion and missing physical/external runs remain unverified.",
+  "baseline_revision": "c6f64e8733e568eacfd6a10ee5e220bd3a7c67ed",
+  "host": {
+    "os": "macOS-27.0-arm64-arm-64bit-Mach-O",
+    "machine": "arm64"
+  },
+  "cases": [
+    {
+      "id": "clean_host",
+      "revision": "c6f64e8733e568eacfd6a10ee5e220bd3a7c67ed",
+      "source_clean": true,
+      "report_sha256": "e80730fcaed0e8330ce42dcc5d990b0bd3d651a6a77617fc884c746e0dc7ec49",
+      "artifact_index_sha256": "26694d35421e845dbe81b4d3c858c96cd2d43d3e55b32248e5ea30c158302b9e",
+      "local_artifact_directory": "/Users/crux/.codex/worktrees/m31-clean/sage/build/qualification",
+      "tests_passed": 58,
+      "tests_skipped": 0,
+      "compiler": "clang 21.0.0 (clang-2100.3.34.2)",
+      "sanitizer": "none",
+      "detectors": {
+        "performance": "detected",
+        "image": "detected",
+        "behavior": "detected",
+        "device": "detected",
+        "corrupt": "detected",
+        "leak": "detected",
+        "allocation": "detected",
+        "io": "detected",
+        "crash": "unverified",
+        "heap": "unverified",
+        "race": "unverified"
+      }
+    },
+    {
+      "id": "address_undefined",
+      "revision": "c6f64e8733e568eacfd6a10ee5e220bd3a7c67ed",
+      "source_clean": false,
+      "report_sha256": "2dac09e8786392adba54285a2b824ef1b4d5a188d9edd51d93f0a08de622d44c",
+      "artifact_index_sha256": "2bda86ee0bcddf8d0da5406a458a2dedce139788b45b53eddce26faa59c0cb39",
+      "local_artifact_directory": "/Volumes/V93/sage/.claude/worktrees/git-push-rejection-main-e2b244/build-m31-asan/qualification-final",
+      "tests_passed": 2,
+      "tests_skipped": 0,
+      "compiler": "clang 23.1.7 ",
+      "sanitizer": "address,undefined",
+      "detectors": {
+        "performance": "detected",
+        "image": "detected",
+        "behavior": "detected",
+        "device": "detected",
+        "corrupt": "detected",
+        "leak": "detected",
+        "allocation": "detected",
+        "io": "detected",
+        "crash": "detected",
+        "heap": "detected",
+        "race": "unverified"
+      }
+    },
+    {
+      "id": "thread",
+      "revision": "c6f64e8733e568eacfd6a10ee5e220bd3a7c67ed",
+      "source_clean": false,
+      "report_sha256": "de77b9690472f85a311de43a6b1d583d4953568674ccbff05ec07b7b818009b8",
+      "artifact_index_sha256": "b435b6399366a2e77080ac16c8755d742214ffd3c78c4bbab638e007306889ec",
+      "local_artifact_directory": "/Volumes/V93/sage/.claude/worktrees/git-push-rejection-main-e2b244/build-m31-tsan/qualification-final",
+      "tests_passed": 2,
+      "tests_skipped": 0,
+      "compiler": "clang 21.0.0 (clang-2100.3.34.2)",
+      "sanitizer": "thread",
+      "detectors": {
+        "performance": "detected",
+        "image": "detected",
+        "behavior": "detected",
+        "device": "detected",
+        "corrupt": "detected",
+        "leak": "detected",
+        "allocation": "detected",
+        "io": "detected",
+        "crash": "unverified",
+        "heap": "unverified",
+        "race": "detected"
+      }
+    },
+    {
+      "id": "parser_fuzz",
+      "revision": "c6f64e8733e568eacfd6a10ee5e220bd3a7c67ed",
+      "source_clean": false,
+      "runs": 10000,
+      "seed": 1337,
+      "max_input_bytes": 65536,
+      "allocation_budget_bytes": 8388608,
+      "covered_edges": 1409,
+      "log_sha256": "dc1b419a36c8d982ef41580a4c8fa4040896522008c87f253463f221f3eb71fe",
+      "local_artifact": "/tmp/sage-m31-fuzz-final.log",
+      "qualification": "bounded development smoke; not exhaustive security qualification"
+    }
+  ],
+  "validated_feature_platforms": 39,
+  "unverified_feature_platforms": 207,
+  "native_sessions": {
+    "ink": {
+      "device": "SAGE Ink CPU Software",
+      "api": "Ink 1.0 (32x32 tiles)",
+      "driver_version_raw": 0,
+      "metrics": {
+        "p50_ms": 0.01075,
+        "p95_ms": 0.013375,
+        "p99_ms": 0.018,
+        "cold_frame_ms": 0.027959,
+        "max_ms": 0.018,
+        "hitches": 0
+      },
+      "max_image_error_lsb": 0,
+      "same_backend_replay": true
+    },
+    "vulkan": {
+      "device": "Apple M4 Pro",
+      "api": "Vulkan 1.4.363",
+      "driver_version_raw": 109060195,
+      "metrics": {
+        "p50_ms": 0.674875,
+        "p95_ms": 0.961875,
+        "p99_ms": 1.02042,
+        "cold_frame_ms": 5.04208,
+        "max_ms": 1.02042,
+        "hitches": 0
+      },
+      "max_image_error_lsb": 0,
+      "same_backend_replay": true
+    }
+  },
+  "publication": "Artifacts are local; remote publication is handled by the repository owner.",
+  "gaps": [
+    "Physical KUMO/RK3588 execution",
+    "Windows native execution",
+    "Linux compiler/backend execution until CI runs",
+    "Console/XR/browser qualification",
+    "Native device loss and recovery",
+    "External-engine matched captures and creator trials",
+    "Uninstrumented vendor allocations and OS-wide GPU memory",
+    "GPU clock calibration (durations have CPU anchors and uncertainty)"
+  ]
+}
