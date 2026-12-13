@@ -1491,6 +1491,378 @@ SageEntity sage_waka_field_resolve_entity(const SageWakaWorld* w, const char* sc
     return (SageEntity)waka_pool_resolve_entity_field(pool, sc->id, (WakaOwnerId)owner, (uint32_t)fi);
 }
 
+/* =========================================================================
+ * S4 reflective SAGEBIN1 bridge (zero Waka-specific UI in SAGE-Lab)
+ * =========================================================================*/
+typedef struct SwStrPool {
+    const SageAllocator* allocator;
+    char* data;
+    size_t size;
+    size_t cap;
+} SwStrPool;
+
+static uint32_t sw_str_intern(SwStrPool* p, const char* s) {
+    size_t len, need;
+    uint32_t off;
+    if (!s || !s[0]) return SAGE_SCHEMA_NO_STRING;
+    len = strlen(s) + 1u;
+    need = p->size + len;
+    if (need > p->cap) {
+        size_t ncap = p->cap ? p->cap * 2u : 256u;
+        char* nd;
+        while (ncap < need) ncap *= 2u;
+        nd = (char*)sage_realloc(p->allocator, p->data, ncap);
+        if (!nd) return SAGE_SCHEMA_NO_STRING;
+        p->data = nd;
+        p->cap = ncap;
+    }
+    off = (uint32_t)p->size;
+    memcpy(p->data + p->size, s, len);
+    p->size += len;
+    return off;
+}
+
+static void sw_put32(uint8_t* dst, uint32_t v) {
+    dst[0] = (uint8_t)(v & 0xFFu);
+    dst[1] = (uint8_t)((v >> 8) & 0xFFu);
+    dst[2] = (uint8_t)((v >> 16) & 0xFFu);
+    dst[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void sw_put64(uint8_t* dst, uint64_t v) {
+    sw_put32(dst, (uint32_t)(v & 0xFFFFFFFFu));
+    sw_put32(dst + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t sw_asset_filter_type(const char* name) {
+    if (!name || !name[0]) return 0u;
+    if (strcmp(name, "Audio") == 0 || strcmp(name, "audio") == 0) return SAGE_ASSET_AUDIO;
+    if (strcmp(name, "Texture") == 0 || strcmp(name, "texture") == 0) return SAGE_ASSET_TEXTURE;
+    if (strcmp(name, "Mesh") == 0 || strcmp(name, "mesh") == 0) return SAGE_ASSET_MESH;
+    if (strcmp(name, "Material") == 0 || strcmp(name, "material") == 0) return SAGE_ASSET_MATERIAL;
+    if (strcmp(name, "Scene") == 0 || strcmp(name, "scene") == 0) return SAGE_ASSET_SCENE;
+    return 0u;
+}
+
+SageResult sage_waka_component_to_s4(const SageWakaWorld* w,
+                                     const char* schema_name,
+                                     SageEntity owner,
+                                     const SageAllocator* allocator,
+                                     uint8_t** out_bytes,
+                                     size_t* out_size) {
+    WakaComponentPool* pool = NULL;
+    const WakaComponentSchema* sc;
+    SwStrPool strs;
+    SageSchemaStructDesc sd;
+    SageSchemaStructMeta sm;
+    SageSchemaFieldDesc* field_descs = NULL;
+    SageSchemaFieldMeta* field_metas = NULL;
+    SageSchemaEnumChoice* choices = NULL;
+    uint8_t* data_row = NULL;
+    uint8_t* schm = NULL;
+    uint8_t* meta = NULL;
+    uint8_t* out = NULL;
+    uint32_t f, choice_total = 0u, choice_base = 0u, stride = 0u;
+    uint32_t inst_count = 0u;
+    size_t schm_size, meta_size, data_size, total, off;
+    SageResult result = SAGE_ERR_NOMEM;
+
+    if (!w || !schema_name || !out_bytes || !out_size) return SAGE_ERR_ARGUMENT;
+    *out_bytes = NULL;
+    *out_size = 0u;
+
+    sc = find_schema_and_field(w, schema_name, NULL, &pool, NULL);
+    if (!sc || !pool) return SAGE_ERR_NOT_FOUND;
+
+    if (owner != SAGE_NULL_ENTITY) {
+        if (!waka_pool_has_instance(pool, sc->id, (WakaOwnerId)owner)) return SAGE_ERR_NOT_FOUND;
+        inst_count = 1u;
+    }
+
+    memset(&strs, 0, sizeof(strs));
+    strs.allocator = allocator;
+
+    for (f = 0u; f < sc->field_count; ++f) {
+        uint32_t fsz = sage_schema_field_size((SageSchemaFieldType)sc->fields[f].type);
+        uint32_t align = fsz >= 8u ? 8u : (fsz >= 4u ? 4u : 1u);
+        if (fsz == 0u) fsz = 4u;
+        stride = (stride + align - 1u) & ~(align - 1u);
+        stride += fsz;
+        choice_total += sc->fields[f].enum_count;
+    }
+    stride = (stride + 7u) & ~7u;
+    if (stride == 0u) stride = 8u;
+
+    field_descs = (SageSchemaFieldDesc*)sage_calloc(allocator,
+                      sc->field_count ? sc->field_count : 1u, sizeof(*field_descs));
+    field_metas = (SageSchemaFieldMeta*)sage_calloc(allocator,
+                      sc->field_count ? sc->field_count : 1u, sizeof(*field_metas));
+    if (choice_total > 0u) {
+        choices = (SageSchemaEnumChoice*)sage_calloc(allocator, choice_total, sizeof(*choices));
+    }
+    data_size = (size_t)inst_count * (size_t)stride;
+    if (data_size > 0u) {
+        data_row = (uint8_t*)sage_calloc(allocator, 1u, data_size);
+    }
+    if (!field_descs || !field_metas || (choice_total > 0u && !choices) || (data_size > 0u && !data_row)) {
+        goto done;
+    }
+
+    memset(&sd, 0, sizeof(sd));
+    sd.name_hash = sage_xxh64_str(sc->name);
+    sd.stride = stride;
+    sd.instance_count = inst_count;
+    sd.data_offset = 0u;
+    sd.first_field = 0u;
+    sd.field_count = sc->field_count;
+
+    memset(&sm, 0, sizeof(sm));
+    sm.name_off = sw_str_intern(&strs, sc->name);
+    sm.display_name_off = sm.name_off;
+    sm.tooltip_off = SAGE_SCHEMA_NO_STRING;
+    sm.category_off = sw_str_intern(&strs, "Waka");
+
+    {
+        uint32_t cur_off = 0u;
+        for (f = 0u; f < sc->field_count; ++f) {
+            const WakaComponentFieldDesc* wf = &sc->fields[f];
+            SageSchemaFieldDesc* fd = &field_descs[f];
+            SageSchemaFieldMeta* fm = &field_metas[f];
+            SageSchemaFieldType ft = (SageSchemaFieldType)wf->type;
+            uint32_t fsz = sage_schema_field_size(ft);
+            uint32_t align = fsz >= 8u ? 8u : (fsz >= 4u ? 4u : 1u);
+            uint32_t c;
+
+            if (fsz == 0u) fsz = 4u;
+            cur_off = (cur_off + align - 1u) & ~(align - 1u);
+
+            fd->name_hash = sage_xxh64_str(wf->name);
+            fd->offset = cur_off;
+            fd->field_type = (uint16_t)ft;
+
+            fm->name_off = sw_str_intern(&strs, wf->name);
+            fm->display_name_off = fm->name_off;
+            fm->units_off = sw_str_intern(&strs, wf->units);
+            fm->tooltip_off = sw_str_intern(&strs, wf->tooltip);
+            fm->category_off = sw_str_intern(&strs, wf->category[0] ? wf->category : "Waka");
+            fm->flags = wf->hint_flags;
+            if (wf->readonly) fm->flags |= SAGE_SCHEMA_HINT_READONLY;
+            fm->min_value = wf->has_range ? wf->min_value : -INFINITY;
+            fm->max_value = wf->has_range ? wf->max_value : INFINITY;
+            fm->step = wf->has_step ? wf->step : 0.0;
+            fm->default_value = wf->default_f64;
+            fm->asset_type_filter = sw_asset_filter_type(wf->asset_filter);
+            if (wf->enum_count > 0u) {
+                fm->first_enum_choice = choice_base;
+                fm->enum_choice_count = wf->enum_count;
+                for (c = 0u; c < wf->enum_count; ++c) {
+                    choices[choice_base + c].label_off = sw_str_intern(&strs, wf->enum_choices[c]);
+                    choices[choice_base + c].value = (uint64_t)c;
+                }
+                choice_base += wf->enum_count;
+            }
+
+            if (data_row) {
+                int pr = 0;
+                uint8_t* dst = data_row + cur_off;
+                if (ft == SAGE_SCHEMA_FIELD_F64) {
+                    double dv = 0.0;
+                    if (waka_pool_get_f64(pool, sc->id, (WakaOwnerId)owner, f, &dv, &pr) == 0 && pr) {
+                        memcpy(dst, &dv, 8u);
+                    }
+                } else if (ft == SAGE_SCHEMA_FIELD_BOOL) {
+                    int bv = 0;
+                    uint32_t u = 0u;
+                    if (waka_pool_get_bool(pool, sc->id, (WakaOwnerId)owner, f, &bv, &pr) == 0 && pr) {
+                        u = bv ? 1u : 0u;
+                    }
+                    memcpy(dst, &u, 4u);
+                } else if (ft == SAGE_SCHEMA_FIELD_U32 || ft == SAGE_SCHEMA_FIELD_ENUM_U32 ||
+                           ft == SAGE_SCHEMA_FIELD_FLAGS_U32) {
+                    uint32_t uv = 0u;
+                    if (waka_pool_get_u32(pool, sc->id, (WakaOwnerId)owner, f, &uv, &pr) == 0 && pr) {
+                        memcpy(dst, &uv, 4u);
+                    }
+                } else if (ft == SAGE_SCHEMA_FIELD_STR) {
+                    const char* sv = NULL;
+                    uint32_t soff = SAGE_SCHEMA_NO_STRING;
+                    if (waka_pool_get_str(pool, sc->id, (WakaOwnerId)owner, f, &sv, &pr) == 0 && pr && sv) {
+                        soff = sw_str_intern(&strs, sv);
+                    }
+                    memcpy(dst, &soff, 4u);
+                } else if (ft == SAGE_SCHEMA_FIELD_GUID || ft == SAGE_SCHEMA_FIELD_ASSET_REF) {
+                    WakaGuid gv = { 0u, 0u };
+                    if (waka_pool_get_guid(pool, sc->id, (WakaOwnerId)owner, f, &gv, &pr) == 0 && pr) {
+                        sw_put64(dst, gv.lo);
+                        sw_put64(dst + 8u, gv.hi);
+                    }
+                } else if (ft == SAGE_SCHEMA_FIELD_VEC2 || ft == SAGE_SCHEMA_FIELD_VEC3 ||
+                           ft == SAGE_SCHEMA_FIELD_VEC4 || ft == SAGE_SCHEMA_FIELD_QUAT ||
+                           ft == SAGE_SCHEMA_FIELD_COLOR_RGB || ft == SAGE_SCHEMA_FIELD_COLOR_RGBA) {
+                    float fv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                    uint32_t n = fsz / 4u;
+                    if (n > 4u) n = 4u;
+                    if (waka_pool_get_f32n(pool, sc->id, (WakaOwnerId)owner, f, fv, n, &pr) == 0 && pr) {
+                        memcpy(dst, fv, (size_t)n * 4u);
+                    }
+                }
+            }
+            cur_off += fsz;
+        }
+    }
+
+    sd.layout_sig = sage_xxh64(field_descs,
+                               (size_t)sc->field_count * sizeof(*field_descs), 0u);
+
+    schm_size = 8u + sizeof(sd) + (size_t)sc->field_count * sizeof(*field_descs);
+    meta_size = 16u + sizeof(sm) + (size_t)sc->field_count * sizeof(*field_metas) +
+                (size_t)choice_total * sizeof(*choices);
+    total = 8u + (8u + schm_size) + (8u + data_size) +
+            (8u + strs.size) + (8u + meta_size) + 16u;
+
+    schm = (uint8_t*)sage_alloc(allocator, schm_size);
+    meta = (uint8_t*)sage_alloc(allocator, meta_size);
+    out = (uint8_t*)sage_alloc(allocator, total);
+    if (!schm || !meta || !out) goto done;
+
+    sw_put32(schm, 1u);
+    sw_put32(schm + 4u, sc->field_count);
+    memcpy(schm + 8u, &sd, sizeof(sd));
+    if (sc->field_count > 0u) {
+        memcpy(schm + 8u + sizeof(sd), field_descs, (size_t)sc->field_count * sizeof(*field_descs));
+    }
+
+    sw_put32(meta, SAGE_SCHEMA_META_VERSION);
+    sw_put32(meta + 4u, 1u);
+    sw_put32(meta + 8u, sc->field_count);
+    sw_put32(meta + 12u, choice_total);
+    memcpy(meta + 16u, &sm, sizeof(sm));
+    if (sc->field_count > 0u) {
+        memcpy(meta + 16u + sizeof(sm), field_metas, (size_t)sc->field_count * sizeof(*field_metas));
+    }
+    if (choice_total > 0u) {
+        memcpy(meta + 16u + sizeof(sm) + (size_t)sc->field_count * sizeof(*field_metas),
+               choices, (size_t)choice_total * sizeof(*choices));
+    }
+
+    off = 0u;
+    memcpy(out + off, SAGE_BIN1_MAGIC, 8u); off += 8u;
+    {
+        SageSchemaIffChunk ch;
+        uint64_t hash;
+        memcpy(ch.tag, "SCHM", 4u); ch.byte_size = (uint32_t)schm_size;
+        memcpy(out + off, &ch, sizeof(ch)); off += sizeof(ch);
+        memcpy(out + off, schm, schm_size); off += schm_size;
+        memcpy(ch.tag, "DATA", 4u); ch.byte_size = (uint32_t)data_size;
+        memcpy(out + off, &ch, sizeof(ch)); off += sizeof(ch);
+        if (data_size > 0u) { memcpy(out + off, data_row, data_size); off += data_size; }
+        memcpy(ch.tag, "STRS", 4u); ch.byte_size = (uint32_t)strs.size;
+        memcpy(out + off, &ch, sizeof(ch)); off += sizeof(ch);
+        if (strs.size > 0u) { memcpy(out + off, strs.data, strs.size); off += strs.size; }
+        memcpy(ch.tag, "META", 4u); ch.byte_size = (uint32_t)meta_size;
+        memcpy(out + off, &ch, sizeof(ch)); off += sizeof(ch);
+        memcpy(out + off, meta, meta_size); off += meta_size;
+        hash = sage_xxh64(out, off, 0u);
+        memcpy(ch.tag, "CHKS", 4u); ch.byte_size = 8u;
+        memcpy(out + off, &ch, sizeof(ch)); off += sizeof(ch);
+        sw_put64(out + off, hash); off += 8u;
+    }
+
+    *out_bytes = out;
+    *out_size = off;
+    out = NULL;
+    result = SAGE_OK;
+
+done:
+    sage_free(allocator, field_descs);
+    sage_free(allocator, field_metas);
+    sage_free(allocator, choices);
+    sage_free(allocator, data_row);
+    sage_free(allocator, strs.data);
+    sage_free(allocator, schm);
+    sage_free(allocator, meta);
+    sage_free(allocator, out);
+    return result;
+}
+
+SageResult sage_waka_component_apply_s4(SageWakaWorld* w,
+                                        const char* schema_name,
+                                        SageEntity owner,
+                                        const uint8_t* bin1_bytes,
+                                        size_t byte_size) {
+    WakaComponentPool* pool = NULL;
+    const WakaComponentSchema* sc;
+    SageSchemaView view;
+    uint32_t f;
+    SageResult r;
+
+    if (!w || !schema_name || !bin1_bytes || byte_size == 0u) return SAGE_ERR_ARGUMENT;
+    sc = find_schema_and_field(w, schema_name, NULL, &pool, NULL);
+    if (!sc || !pool || !waka_pool_has_instance(pool, sc->id, (WakaOwnerId)owner)) {
+        return SAGE_ERR_NOT_FOUND;
+    }
+    r = sage_schema_parse(bin1_bytes, byte_size, &view);
+    if (r != SAGE_OK) return r;
+    r = sage_schema_validate(&view);
+    if (r != SAGE_OK) return r;
+    if (view.struct_count < 1u || view.structs[0].instance_count < 1u) return SAGE_ERR_ARGUMENT;
+
+    for (f = 0u; f < sc->field_count; ++f) {
+        const WakaComponentFieldDesc* wf = &sc->fields[f];
+        SageSchemaFieldType ft = (SageSchemaFieldType)wf->type;
+        if (wf->readonly) continue;
+        if (ft == SAGE_SCHEMA_FIELD_F64) {
+            double dv = 0.0;
+            if (sage_schema_read_f64(&view, 0u, 0u, wf->name, &dv) == SAGE_OK) {
+                if (waka_pool_set_f64(pool, sc->id, (WakaOwnerId)owner, f, dv, 1, 1) != 0)
+                    return SAGE_ERR_ARGUMENT;
+            }
+        } else if (ft == SAGE_SCHEMA_FIELD_BOOL) {
+            int bv = 0;
+            if (sage_schema_read_bool(&view, 0u, 0u, wf->name, &bv) == SAGE_OK) {
+                if (waka_pool_set_bool(pool, sc->id, (WakaOwnerId)owner, f, bv, 1, 1) != 0)
+                    return SAGE_ERR_ARGUMENT;
+            }
+        } else if (ft == SAGE_SCHEMA_FIELD_U32 || ft == SAGE_SCHEMA_FIELD_ENUM_U32 ||
+                   ft == SAGE_SCHEMA_FIELD_FLAGS_U32) {
+            uint32_t uv = 0u;
+            if (sage_schema_read_u32(&view, 0u, 0u, wf->name, &uv) == SAGE_OK) {
+                if (waka_pool_set_u32(pool, sc->id, (WakaOwnerId)owner, f, uv, 1, 1) != 0)
+                    return SAGE_ERR_ARGUMENT;
+            }
+        } else if (ft == SAGE_SCHEMA_FIELD_STR) {
+            const char* sv = NULL;
+            if (sage_schema_read_str(&view, 0u, 0u, wf->name, &sv) == SAGE_OK) {
+                int present = (sv != NULL) ? 1 : 0;
+                if (present || wf->nullable) {
+                    if (waka_pool_set_str(pool, sc->id, (WakaOwnerId)owner, f, sv, present, 1) != 0)
+                        return SAGE_ERR_ARGUMENT;
+                }
+            }
+        } else if (ft == SAGE_SCHEMA_FIELD_GUID || ft == SAGE_SCHEMA_FIELD_ASSET_REF) {
+            SageGuid sg = SAGE_GUID_NULL;
+            if (sage_schema_read_guid(&view, 0u, 0u, wf->name, &sg) == SAGE_OK) {
+                WakaGuid wg = { sg.lo, sg.hi };
+                int present = !sage_guid_is_null(sg) ? 1 : 0;
+                if (present || wf->nullable) {
+                    if (waka_pool_set_guid(pool, sc->id, (WakaOwnerId)owner, f, wg, present, 1) != 0)
+                        return SAGE_ERR_ARGUMENT;
+                }
+            }
+        } else if (ft == SAGE_SCHEMA_FIELD_VEC2 || ft == SAGE_SCHEMA_FIELD_VEC3 ||
+                   ft == SAGE_SCHEMA_FIELD_VEC4 || ft == SAGE_SCHEMA_FIELD_QUAT ||
+                   ft == SAGE_SCHEMA_FIELD_COLOR_RGB || ft == SAGE_SCHEMA_FIELD_COLOR_RGBA) {
+            float fv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            uint32_t n = sage_schema_field_size(ft) / 4u;
+            if (n > 0u && n <= 4u && sage_schema_read_f32n(&view, 0u, 0u, wf->name, fv, n) == SAGE_OK) {
+                if (waka_pool_set_f32n(pool, sc->id, (WakaOwnerId)owner, f, fv, n, 1, 1) != 0)
+                    return SAGE_ERR_ARGUMENT;
+            }
+        }
+    }
+    return SAGE_OK;
+}
+
 SageResult sage_waka_serialize_components(const SageWakaWorld* w, int32_t strip_meta,
                                           uint8_t** out_bytes, size_t* out_size) {
     unsigned char* buf = NULL;

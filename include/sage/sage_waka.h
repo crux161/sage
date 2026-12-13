@@ -285,6 +285,25 @@ SageResult sage_waka_field_set_f32n(SageWakaWorld* waka, const char* schema_name
 SageEntity sage_waka_field_resolve_entity(const SageWakaWorld* waka, const char* schema_name,
                                           SageEntity owner, const char* field_name);
 
+/* S4 reflective bridge: exports a Waka component schema (and optional live instance
+ * when owner != SAGE_NULL_ENTITY) as a standard S4 SAGEBIN1 blob consumable by
+ * sage_schema_parse() / sage_schema_editor_open() with zero Waka-specific editor UI.
+ * Free out_bytes via sage_free(allocator, out_bytes). */
+SageResult sage_waka_component_to_s4(const SageWakaWorld* waka,
+                                     const char* schema_name,
+                                     SageEntity owner,
+                                     const SageAllocator* allocator,
+                                     uint8_t** out_bytes,
+                                     size_t* out_size);
+
+/* Applies edited field values from a validated S4 SAGEBIN1 blob back into a live
+ * Waka component instance (enforcing META range/enum/readonly rules). */
+SageResult sage_waka_component_apply_s4(SageWakaWorld* waka,
+                                        const char* schema_name,
+                                        SageEntity owner,
+                                        const uint8_t* bin1_bytes,
+                                        size_t byte_size);
+
 /* Canonical SAGEBIN1 component pool serialization (instances sorted by 128-bit SageGuid,
  * runtime entity handles stripped; deserialize resolves each SageGuid in SageWorld). */
 SageResult sage_waka_serialize_components(const SageWakaWorld* waka,

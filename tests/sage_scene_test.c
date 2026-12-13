@@ -9,6 +9,10 @@
 #include "sage/sage_guid.h"
 #include "sage/sage_phys.h"
 #include "sage/sage_platform.h"
+#ifdef SAGE_SCENE_WITH_WAKA
+#include "sage/sage_waka.h"
+#include "waka/waka_query.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -894,6 +898,251 @@ static void test_asset_guid_persistence(void) {
     sage_vfs_destroy(vfs);
 }
 
+#ifdef SAGE_SCENE_WITH_WAKA
+typedef struct SceneWakaMemSrc {
+    const char* path;
+    const char* code;
+} SceneWakaMemSrc;
+
+static int scene_waka_read(void* ud, const char* vpath, const char** out_bytes, size_t* out_len) {
+    const SceneWakaMemSrc* s = (const SceneWakaMemSrc*)ud;
+    if (!s || !vpath || strcmp(vpath, s->path) != 0) return 1;
+    *out_bytes = s->code;
+    *out_len = strlen(s->code);
+    return 0;
+}
+
+static uint8_t* scene_waka_compile(const char* vpath, const char* code, size_t* out_size) {
+    SceneWakaMemSrc src = { vpath, code };
+    WakaFileProvider prov;
+    WakaQueryConfig qcfg;
+    WakaDiagnostic diag;
+    WakaQuery* q;
+    WakaQueryResult res;
+    uint8_t* copy = NULL;
+
+    memset(&prov, 0, sizeof(prov));
+    prov.abi_version = WAKA_QUERY_ABI_VERSION;
+    prov.struct_size = (uint32_t)sizeof(prov);
+    prov.user = &src;
+    prov.read = scene_waka_read;
+
+    memset(&qcfg, 0, sizeof(qcfg));
+    qcfg.abi_version = WAKA_QUERY_ABI_VERSION;
+    qcfg.struct_size = (uint32_t)sizeof(qcfg);
+
+    memset(&diag, 0, sizeof(diag));
+    q = waka_query_create(&prov, &qcfg, &diag);
+    if (!q) return NULL;
+    memset(&res, 0, sizeof(res));
+    if (waka_query_build(q, vpath, 0u, &res, &diag) == 0 && res.container && res.container_size > 0u) {
+        copy = (uint8_t*)malloc(res.container_size);
+        if (copy) {
+            memcpy(copy, res.container, res.container_size);
+            *out_size = res.container_size;
+        }
+    } else {
+        fprintf(stderr, "scene_waka_compile failed: %s\n",
+                res.diagnostics_json ? res.diagnostics_json : diag.message);
+    }
+    waka_query_destroy(q);
+    return copy;
+}
+
+/* W4.8 exit gate: Waka component pools + S4 SageSchemaEditor + EntityRef GUID
+ * resolution + canonical SAGEBIN1 round-trip + S5 PIE snapshot + 40-cycle leak check. */
+static void test_waka_components_scene_and_s4(void) {
+    const char* code =
+        "--!strict\n"
+        "type EntityRef = { id: number, guid_lo: number, guid_hi: number }\n"
+        "type GuardMode = \"patrol\" | \"chase\" | \"standby\"\n"
+        "component GuardStats\n"
+        "    @editable @range(0, 100) @step(0.5) @units(\"hp\") @category(\"Combat\")\n"
+        "    health: number = 50\n"
+        "    @editable @tooltip(\"Squad callsign\")\n"
+        "    callsign: string = \"Alpha\"\n"
+        "    @editable\n"
+        "    mode: GuardMode = \"patrol\"\n"
+        "    @editable\n"
+        "    target: EntityRef? = nil\n"
+        "    @readonly\n"
+        "    tier: number = 2\n"
+        "    var alert: boolean = false\n"
+        "end\n"
+        "return GuardStats\n";
+    size_t bin_sz = 0u;
+    uint8_t* bin = scene_waka_compile("guard.waka", code, &bin_sz);
+    char err[128] = { 0 };
+
+    CHECK(bin != NULL);
+    if (!bin) return;
+
+    /* 1. Attach, edit via standard S4 SageSchemaEditor, resolve EntityRef,
+     *    round-trip SAGEBIN1 scene + components, and verify S5 PIE snapshot. */
+    {
+        TrackState ts;
+        SageAllocator alloc;
+        SageWorldConfig wcfg = sage_ecs_config_default();
+        SageWakaConfig kcfg = sage_waka_config_default();
+        SageWorld* w1;
+        SageWakaWorld* k1;
+        SageGuid g_guard = sage_guid_from_name("scene/guard_a", 7u);
+        SageGuid g_other = sage_guid_from_name("scene/guard_b", 7u);
+        SageGuid g_wp = sage_guid_from_name("scene/waypoint", 7u);
+        SageEntity e_guard, e_other, e_wp;
+        uint8_t* s4_blob = NULL;
+        size_t s4_sz = 0u;
+        SageSchemaEditor* ed = NULL;
+        const uint8_t* edited_blob = NULL;
+        size_t edited_sz = 0u;
+        uint8_t* scene_bytes = NULL;
+        size_t scene_sz = 0u;
+        uint8_t* comp_bytes_1 = NULL;
+        size_t comp_sz_1 = 0u;
+        uint8_t* comp_stripped = NULL;
+        size_t comp_stripped_sz = 0u;
+        uint8_t* snap_ecs = NULL;
+        size_t snap_ecs_sz = 0u;
+        uint8_t* snap_waka = NULL;
+        size_t snap_waka_sz = 0u;
+        double hp = 0.0;
+        const char* cs = NULL;
+        int32_t alert = 0, pr = 0;
+
+        memset(&ts, 0, sizeof(ts));
+        alloc = track_allocator(&ts);
+        wcfg.max_entities = 64u;
+        w1 = sage_ecs_world_create_ex(&wcfg, &alloc);
+        kcfg.allocator = alloc;
+        k1 = sage_waka_create(w1, &kcfg);
+        CHECK(w1 != NULL && k1 != NULL);
+        CHECK(sage_waka_load_container(k1, "guard", bin, bin_sz, err, sizeof(err)) == SAGE_OK);
+        CHECK(sage_waka_schema_count(k1) == 1u);
+
+        e_guard = sage_ecs_entity_create_with_guid(w1, g_guard);
+        e_other = sage_ecs_entity_create_with_guid(w1, g_other);
+        e_wp = sage_ecs_entity_create_with_guid(w1, g_wp);
+        CHECK(sage_waka_component_attach(k1, "GuardStats", e_guard) == SAGE_OK);
+        CHECK(sage_waka_component_attach(k1, "GuardStats", e_other) == SAGE_OK);
+
+        /* Export to standard S4 SAGEBIN1 -> edit via SageSchemaEditor (zero Waka UI). */
+        CHECK(sage_waka_component_to_s4(k1, "GuardStats", e_guard, &alloc, &s4_blob, &s4_sz) == SAGE_OK);
+        CHECK(sage_schema_editor_open(s4_blob, s4_sz, &alloc, &ed) == SAGE_OK);
+        CHECK(sage_schema_validate(sage_schema_editor_view(ed)) == SAGE_OK);
+        /* Out-of-range value rejected by S4 META validation! */
+        CHECK(sage_schema_editor_write_f64(ed, 0u, 0u, "health", 999.0) != SAGE_OK);
+        /* Valid S4 edits succeed. */
+        CHECK(sage_schema_editor_write_f64(ed, 0u, 0u, "health", 75.5) == SAGE_OK);
+        CHECK(sage_schema_editor_write_str(ed, 0u, 0u, "callsign", "Vanguard") == SAGE_OK);
+        CHECK(sage_schema_editor_write_guid(ed, 0u, 0u, "target", g_wp) == SAGE_OK);
+        CHECK(sage_schema_editor_write_bool(ed, 0u, 0u, "alert", 1) == SAGE_OK);
+        CHECK(sage_schema_editor_finish(ed, &edited_blob, &edited_sz) == SAGE_OK);
+        /* Apply edited S4 blob back into WakaComponentPool and verify EntityRef resolution. */
+        CHECK(sage_waka_component_apply_s4(k1, "GuardStats", e_guard, edited_blob, edited_sz) == SAGE_OK);
+        sage_schema_editor_close(ed);
+        sage_free(&alloc, s4_blob);
+        CHECK(sage_waka_field_get_f64(k1, "GuardStats", e_guard, "health", &hp, &pr) == SAGE_OK && nearf((float)hp, 75.5f));
+        CHECK(sage_waka_field_get_str(k1, "GuardStats", e_guard, "callsign", &cs, &pr) == SAGE_OK && cs && strcmp(cs, "Vanguard") == 0);
+        CHECK(sage_waka_field_get_bool(k1, "GuardStats", e_guard, "alert", &alert, &pr) == SAGE_OK && alert == 1);
+        CHECK(sage_waka_field_resolve_entity(k1, "GuardStats", e_guard, "target") == e_wp);
+
+        /* S5 PIE snapshot & restore (enforcing W6.6 empty undo log). */
+        CHECK(sage_ecs_world_snapshot(w1, &alloc, &snap_ecs, &snap_ecs_sz) == SAGE_OK);
+        CHECK(sage_waka_snapshot(k1, &snap_waka, &snap_waka_sz) == SAGE_OK);
+        CHECK(sage_waka_field_set_f64(k1, "GuardStats", e_guard, "health", 10.0, 1, 1) == SAGE_OK);
+        CHECK(sage_waka_field_get_f64(k1, "GuardStats", e_guard, "health", &hp, &pr) == SAGE_OK && nearf((float)hp, 10.0f));
+        CHECK(sage_ecs_world_restore(w1, snap_ecs, snap_ecs_sz) == SAGE_OK);
+        CHECK(sage_waka_restore(k1, snap_waka, snap_waka_sz) == SAGE_OK);
+        CHECK(sage_waka_field_get_f64(k1, "GuardStats", e_guard, "health", &hp, &pr) == SAGE_OK && nearf((float)hp, 75.5f));
+        sage_free(&alloc, snap_ecs);
+        sage_waka_free_buffer(k1, snap_waka, snap_waka_sz);
+
+        /* Canonical SAGEBIN1 scene + component serialization (with & without strip_meta). */
+        CHECK(sage_scene_serialize(w1, &alloc, &scene_bytes, &scene_sz) == SAGE_OK);
+        CHECK(sage_waka_serialize_components(k1, 0, &comp_bytes_1, &comp_sz_1) == SAGE_OK);
+        CHECK(sage_waka_serialize_components(k1, 1, &comp_stripped, &comp_stripped_sz) == SAGE_OK);
+        CHECK(comp_stripped_sz < comp_sz_1);
+        sage_waka_free_buffer(k1, comp_stripped, comp_stripped_sz);
+
+        /* Copy comp_bytes_1 out before destroying k1 so k1 frees its pool cleanly. */
+        {
+            uint8_t* saved_comp = (uint8_t*)malloc(comp_sz_1);
+            SageWorld* w2;
+            SageWakaWorld* k2;
+            SageEntity e_guard2, e_wp2;
+            uint8_t* comp_bytes_2 = NULL;
+            size_t comp_sz_2 = 0u;
+            CHECK(saved_comp != NULL);
+            memcpy(saved_comp, comp_bytes_1, comp_sz_1);
+            sage_waka_free_buffer(k1, comp_bytes_1, comp_sz_1);
+
+            sage_waka_destroy(k1);
+            sage_ecs_world_destroy(w1);
+
+            /* Recreate world 2, load scene + Waka components, verify GUID reattachment & byte-identical save. */
+            w2 = sage_ecs_world_create_ex(&wcfg, &alloc);
+            k2 = sage_waka_create(w2, &kcfg);
+            CHECK(sage_scene_deserialize(scene_bytes, scene_sz, w2, NULL, NULL) == SAGE_OK);
+            CHECK(sage_waka_load_container(k2, "guard", bin, bin_sz, err, sizeof(err)) == SAGE_OK);
+            CHECK(sage_waka_deserialize_components(k2, saved_comp, comp_sz_1) == SAGE_OK);
+
+            e_guard2 = sage_ecs_entity_find_by_guid(w2, g_guard);
+            e_wp2 = sage_ecs_entity_find_by_guid(w2, g_wp);
+            CHECK(e_guard2 != SAGE_NULL_ENTITY && e_wp2 != SAGE_NULL_ENTITY);
+            CHECK(sage_waka_component_has(k2, "GuardStats", e_guard2) == 1);
+            CHECK(sage_waka_field_get_f64(k2, "GuardStats", e_guard2, "health", &hp, &pr) == SAGE_OK && nearf((float)hp, 75.5f));
+            CHECK(sage_waka_field_get_str(k2, "GuardStats", e_guard2, "callsign", &cs, &pr) == SAGE_OK && cs && strcmp(cs, "Vanguard") == 0);
+            CHECK(sage_waka_field_resolve_entity(k2, "GuardStats", e_guard2, "target") == e_wp2);
+
+            CHECK(sage_waka_serialize_components(k2, 0, &comp_bytes_2, &comp_sz_2) == SAGE_OK);
+            CHECK(comp_sz_2 == comp_sz_1 && memcmp(comp_bytes_2, saved_comp, comp_sz_1) == 0);
+            sage_waka_free_buffer(k2, comp_bytes_2, comp_sz_2);
+
+            /* Detach/delete check. */
+            CHECK(sage_waka_component_detach(k2, "GuardStats", e_guard2) == SAGE_OK);
+            CHECK(sage_waka_component_has(k2, "GuardStats", e_guard2) == 0);
+
+            sage_waka_destroy(k2);
+            sage_ecs_world_destroy(w2);
+            free(saved_comp);
+        }
+        sage_free(&alloc, scene_bytes);
+        CHECK(ts.live_bytes == 0u);
+        CHECK(ts.allocs == ts.frees);
+    }
+
+    /* 2. 40 world + Waka component cycles under tracking allocator -> 0 leaks. */
+    {
+        TrackState ts;
+        SageAllocator alloc;
+        int i;
+        memset(&ts, 0, sizeof(ts));
+        alloc = track_allocator(&ts);
+        for (i = 0; i < 40; ++i) {
+            SageWorldConfig wcfg = sage_ecs_config_default();
+            SageWakaConfig kcfg = sage_waka_config_default();
+            SageWorld* w;
+            SageWakaWorld* k;
+            SageEntity e;
+            wcfg.max_entities = 16u;
+            w = sage_ecs_world_create_ex(&wcfg, &alloc);
+            kcfg.allocator = alloc;
+            k = sage_waka_create(w, &kcfg);
+            e = sage_ecs_entity_create(w);
+            CHECK(sage_waka_load_container(k, "guard", bin, bin_sz, err, sizeof(err)) == SAGE_OK);
+            CHECK(sage_waka_component_attach(k, "GuardStats", e) == SAGE_OK);
+            CHECK(sage_waka_field_set_f64(k, "GuardStats", e, "health", 42.0, 1, 1) == SAGE_OK);
+            sage_waka_destroy(k);
+            sage_ecs_world_destroy(w);
+        }
+        CHECK(ts.live_bytes == 0u);
+        CHECK(ts.allocs == ts.frees);
+    }
+
+    free(bin);
+}
+#endif
+
 int main(void) {
     test_guid_primitives();
     test_guid_lifecycle();
@@ -904,6 +1153,9 @@ int main(void) {
     test_allocator_leaks();
     test_picking();
     test_asset_guid_persistence();
+#ifdef SAGE_SCENE_WITH_WAKA
+    test_waka_components_scene_and_s4();
+#endif
     if (failures == 0) {
         printf("sage_scene_test: all checks passed\n");
         return 0;

@@ -1709,10 +1709,15 @@ if(SAGE_BUILD_TESTS)
     target_link_libraries(sage_ecs_test PRIVATE sage_ecs)
     add_test(NAME sage_ecs_test COMMAND sage_ecs_test)
 
-    # S3 exit gate: GUID identity, hierarchy, SAGEBIN1 round-trips, leak check.
+    # S3/W4.8 exit gate: GUID identity, hierarchy, SAGEBIN1 round-trips, Waka components + S4 editor, leak check.
     add_executable(sage_scene_test tests/sage_scene_test.c)
     target_compile_features(sage_scene_test PRIVATE c_std_99)
     target_link_libraries(sage_scene_test PRIVATE sage_asset sage_phys sage_ecs)
+    if(TARGET sage_waka AND TARGET sage_waka_shared)
+        target_compile_definitions(sage_scene_test PRIVATE SAGE_SCENE_WITH_WAKA=1)
+        target_include_directories(sage_scene_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka/include)
+        target_link_libraries(sage_scene_test PRIVATE sage_waka sage_waka_shared)
+    endif()
     add_test(NAME sage_scene_test COMMAND sage_scene_test)
 
     # S4 exit gate: reflective META schemas, validation, editor round-trips.
