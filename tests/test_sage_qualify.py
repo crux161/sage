@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,6 +65,21 @@ class EvidenceTests(unittest.TestCase):
             path = Path(temp) / "ctest.xml"
             path.write_text('<testsuite><testcase name="good"/><testcase name="absent"><skipped/></testcase><testcase name="bad"><failure/></testcase></testsuite>')
             self.assertEqual(q.ctest_results(path), {"good": "passed", "absent": "unverified", "bad": "failed"})
+
+    def test_uncommitted_source_cannot_enter_implementation_inventory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "qualification").mkdir()
+            (root / "CMakeLists.txt").write_text("set(SAGE_PUBLIC_HEADERS\n)\n")
+            (root / "hidden.c").write_text("/* uncommitted */\n")
+            feature = dict(id="seed.cpu", owner="seed", implementation_state="implemented", backend="cpu",
+                           platforms=["linux"], source=["hidden.c"], tests=[], native_case=None, limits={}, gaps=[])
+            ledger = dict(schema_version=1, states=q.STATES, sdk_headers=[], features=[feature],
+                          policy=dict(fallback_is_native_validation=False))
+            q.write_json(root / "qualification/capabilities.json", ledger)
+            _, errors = q.validate_ledger(root)
+            self.assertTrue(any("untracked implementation source hidden.c" in e for e in errors))
 
     def test_unmatched_or_missing_external_runs_remain_unverified(self):
         self.assertEqual(q.compare_reports([])["status"], "unverified")

@@ -759,7 +759,6 @@
       ],
       "source": [
         "src/sage_fluid.c",
-        "src/sage_fluid_flip.c",
         "src/sage_fluid_gas.c",
         "src/sage_fluid_render.c",
         "src/sage_fluid_vk.c"
@@ -1160,6 +1159,524 @@
       },
       "gaps": [
         "Native device-loss recovery requires a physical-device run and backend lifecycle work."
+      ]
+    },
+    {
+      "id": "sage_render3d.vulkan",
+      "owner": "sage_render3d",
+      "implementation_state": "integrated",
+      "backend": "vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_render3d.c"
+      ],
+      "tests": [
+        "sage_render3d_test",
+        "sage_m21_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_render3d.gl",
+      "owner": "sage_render3d",
+      "implementation_state": "integrated",
+      "backend": "gl",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_render3d.c"
+      ],
+      "tests": [
+        "sage_render3d_test",
+        "sage_m21_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_render3d.gles",
+      "owner": "sage_render3d",
+      "implementation_state": "integrated",
+      "backend": "gles",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_render3d.c"
+      ],
+      "tests": [
+        "sage_render3d_test",
+        "sage_m21_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_render3d.ink",
+      "owner": "sage_render3d",
+      "implementation_state": "integrated",
+      "backend": "ink",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_render3d.c"
+      ],
+      "tests": [
+        "sage_render3d_test",
+        "sage_m21_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_fluid.vulkan_pbf",
+      "owner": "sage_fluid",
+      "implementation_state": "integrated",
+      "backend": "vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_fluid_vk.c"
+      ],
+      "tests": [
+        "sage_fluid_gpu_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_fluid.splishsplash_adapter",
+      "owner": "sage_fluid",
+      "implementation_state": "planned",
+      "backend": "plugin",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "include/sage/sage_fluid.h"
+      ],
+      "tests": [],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "External adapter is a registration seam; no native adapter execution evidence."
+      ]
+    },
+    {
+      "id": "sage_fluid.nvflow_adapter",
+      "owner": "sage_fluid",
+      "implementation_state": "planned",
+      "backend": "plugin",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "include/sage/sage_fluid.h"
+      ],
+      "tests": [],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Reserved external adapter; no implementation or native execution claimed."
+      ]
+    },
+    {
+      "id": "sage_fluid.vulkan_gas",
+      "owner": "sage_fluid",
+      "implementation_state": "planned",
+      "backend": "vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "include/sage/sage_fluid.h"
+      ],
+      "tests": [],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Reserved backend; CPU gas does not establish Vulkan gas execution."
+      ]
+    },
+    {
+      "id": "sage_pressure.vulkan_pcg_mg",
+      "owner": "sage_pressure",
+      "implementation_state": "integrated",
+      "backend": "vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_pressure.c",
+        "src/sage_pressure_vk.inl"
+      ],
+      "tests": [
+        "sage_m27_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_volume.vibrant_vulkan",
+      "owner": "sage_volume",
+      "implementation_state": "integrated",
+      "backend": "vibrant_vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_volume_vibrant.cpp"
+      ],
+      "tests": [
+        "sage_vibrant_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Optional compiled backend/fixture; skipped or CPU fallback runs do not qualify native volume playback."
+      ]
+    },
+    {
+      "id": "sage_rt.vulkan_compute",
+      "owner": "sage_rt",
+      "implementation_state": "integrated",
+      "backend": "vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_rt.c"
+      ],
+      "tests": [
+        "sage_rt_test",
+        "sage_rt_hw_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_rt.vulkan_ray_query",
+      "owner": "sage_rt",
+      "implementation_state": "integrated",
+      "backend": "vulkan_hw",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_rt_vk_hw.c"
+      ],
+      "tests": [
+        "sage_rt_hw_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Native feature path not independently identified by the runner; registered tests can include fallback paths."
+      ]
+    },
+    {
+      "id": "sage_rt.cuda",
+      "owner": "sage_rt",
+      "implementation_state": "integrated",
+      "backend": "cuda",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_rt_cuda.c"
+      ],
+      "tests": [
+        "sage_rt_hw_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Requires compiled CUDA kernels and an NVIDIA device; CPU reference fallback cannot qualify CUDA."
+      ]
+    },
+    {
+      "id": "sage_denoise.cpu",
+      "owner": "sage_rt",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_denoise.c"
+      ],
+      "tests": [
+        "sage_rt_test",
+        "sage_rt_hw_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Unit-test scope only; no production denoising/temporal quality claim."
+      ]
+    },
+    {
+      "id": "sage_denoise.npu_ingress",
+      "owner": "sage_rt",
+      "implementation_state": "implemented",
+      "backend": "npu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_denoise_npu.c"
+      ],
+      "tests": [
+        "sage_rt_hw_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Optional host/device contract and fallback paths; real NPU offload requires device evidence."
+      ]
+    },
+    {
+      "id": "sage_platform.sdl3",
+      "owner": "sage_platform_sdl3",
+      "implementation_state": "integrated",
+      "backend": "sdl3",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows"
+      ],
+      "source": [
+        "src/sage_platform_sdl3.c"
+      ],
+      "tests": [],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Interactive input/window/audio sessions are not independently captured by the headless runner."
+      ]
+    },
+    {
+      "id": "sage_platform.console_hooks",
+      "owner": "sage_platform",
+      "implementation_state": "implemented",
+      "backend": "host_vtable",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_platform_console.c"
+      ],
+      "tests": [
+        "sage_console_ops_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Host vtable dispatch tests do not qualify a native console SDK or device."
+      ]
+    },
+    {
+      "id": "sage_platform.kumo_hooks",
+      "owner": "sage_platform",
+      "implementation_state": "implemented",
+      "backend": "kumo_host",
+      "platforms": [
+        "kumo"
+      ],
+      "source": [
+        "src/sage_platform_kumo.c"
+      ],
+      "tests": [
+        "sage_sandbox_kumo_test"
+      ],
+      "native_case": null,
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Cross-compile/host sandbox evidence only; physical KUMO execution is unverified."
+      ]
+    },
+    {
+      "id": "sage_pack.host",
+      "owner": "sage_pack_lib",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows"
+      ],
+      "source": [
+        "src/sage_pack_lib.cpp"
+      ],
+      "tests": [
+        "sage_pack_lib_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Unit/cook fixture scope only; not arbitrary source-art importer qualification."
+      ]
+    },
+    {
+      "id": "sage_author.host",
+      "owner": "sage_author",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows"
+      ],
+      "source": [
+        "src/sage_author_mesh.c",
+        "src/sage_author_sculpt.c",
+        "src/sage_author_paint.c",
+        "src/sage_author_vector.c",
+        "src/sage_author_bake.c"
+      ],
+      "tests": [
+        "sage_author_test",
+        "sage_author_roundtrip_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "named backend requires independently identified native execution"
+      },
+      "gaps": [
+        "Kernel/roundtrip fixture scope; creator workflows and external comparison trials remain unverified."
       ]
     }
   ],

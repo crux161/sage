@@ -45,6 +45,7 @@ def git(source, *args):
 def validate_ledger(source):
     ledger = read_json(source / "qualification/capabilities.json")
     errors, ids = [], set()
+    tracked = set(git(source, "ls-files").splitlines())
     if ledger.get("schema_version") != 1 or ledger.get("states") != STATES:
         errors.append("unsupported ledger schema/states")
     cmake = (source / "CMakeLists.txt").read_text()
@@ -72,6 +73,8 @@ def validate_ledger(source):
             for path in feature.get("source", []):
                 if not (source / path).is_file():
                     errors.append(str(fid) + ": missing source " + path)
+                elif path not in tracked:
+                    errors.append(str(fid) + ": untracked implementation source " + path)
     if ledger["policy"].get("fallback_is_native_validation") is not False:
         errors.append("fallback cannot establish native validation")
     return ledger, errors

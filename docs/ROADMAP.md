@@ -2194,7 +2194,7 @@ illustrate the breadth of this diagnostic and test workflow.
 
 **Delivered foundation:**
 
-- `qualification/capabilities.json` inventories 44 feature/backend records and the
+- `qualification/capabilities.json` inventories 64 feature/backend records and the
   public SDK header surface. The runner emits per-platform implementation and
   validation states, source revision, artifact hashes, native/fallback identity,
   limits and gaps. A dirty checkout retains measurements but cannot promote a
