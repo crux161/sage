@@ -6,6 +6,7 @@
  * static vk_icdGetInstanceProcAddr on KUMO/panvk), with an optional desktop-
  * only dlopen fallback for headless CI tests when no host hook is supplied.
  */
+#include "sage/sage_trace.h"
 #include "sage_gpu_internal.h"
 
 #include <stdio.h>
@@ -1319,6 +1320,7 @@ typedef struct VkBackend {
     VkQueue queue;
     uint32_t queue_family;
     uint32_t api_version_packed;
+    uint32_t trace_vendor_id,trace_device_id,trace_driver_version,trace_device_type;
     VkPhysicalDeviceMemoryProperties mem_props;
     VkCommandPool cmd_pool;
     VkCommandBuffer cmd;
@@ -1371,6 +1373,7 @@ typedef struct VkBackend {
     uint64_t ts_mask;
     double ts_gpu_ms;
     int ts_valid;
+    uint64_t trace_timestamp_serial;
     int ts_frame_presented;
     PFN_vkCreateQueryPool fpCreateQueryPool;
     PFN_vkDestroyQueryPool fpDestroyQueryPool;
@@ -3236,6 +3239,7 @@ static void vk_collect_timestamps(VkBackend* vk) {
         if (ms >= 0.0 && ms < 10000.0 && ts[1] != 0u) {
             vk->ts_gpu_ms = ms;
             vk->ts_valid = 1;
+            ++vk->trace_timestamp_serial;
         }
     }
 }
@@ -4808,6 +4812,7 @@ void* sage_gpu_vk_create(const SageGpuDeviceConfig* config, const SageGpuBackend
     memset(&props, 0, sizeof(props));
     vk->fpGetPhysicalDeviceProperties(vk->phys, &props);
     vk->api_version_packed = props.apiVersion;
+    vk->trace_device_type=props.deviceType; vk->trace_vendor_id=props.vendorID; vk->trace_device_id=props.deviceID; vk->trace_driver_version=props.driverVersion;
     {
         /* VkPhysicalDeviceLimits starts at byte 296 of VkPhysicalDeviceProperties;
          * timestampPeriod is at byte 720 (rest[] begins at byte 292). */
@@ -5098,4 +5103,12 @@ void* sage_gpu_vk_create(const SageGpuDeviceConfig* config, const SageGpuBackend
 fail:
     vk_destroy(vk);
     return NULL;
+}
+
+void sage_gpu_vk_trace_info(const void *impl,SageTraceGpuInfo *out) {
+    const VkBackend *vk=(const VkBackend*)impl;
+    out->abi_version=SAGE_TRACE_ABI_VERSION; out->api_version_raw=vk->api_version_packed;
+    out->timestamp_serial=vk->trace_timestamp_serial;
+    out->native_gpu_duration_ns=vk->ts_valid?(uint64_t)(vk->ts_gpu_ms*1e6):0;
+    out->device_type=vk->trace_device_type; out->vendor_id=vk->trace_vendor_id; out->device_id=vk->trace_device_id; out->driver_version_raw=vk->trace_driver_version;
 }

@@ -88,8 +88,9 @@ int main(int argc, char** argv) {
     auto fn_ecreate = reinterpret_cast<EntityCreateFn>(dlsym(h_engine, "sage_ecs_entity_create"));
     auto fn_pcreate = reinterpret_cast<PackCreateFn>(dlsym(h_pack, "sage_pack_context_create"));
     auto fn_pdestroy = reinterpret_cast<PackDestroyFn>(dlsym(h_pack, "sage_pack_context_destroy"));
+    auto trace_create_symbol = dlsym(h_engine, "sage_trace_create");
 
-    if (!fn_ver || !fn_abi || !fn_wcreate || !fn_wdestroy || !fn_ecreate || !fn_pcreate || !fn_pdestroy) {
+    if (!fn_ver || !fn_abi || !fn_wcreate || !fn_wdestroy || !fn_ecreate || !fn_pcreate || !fn_pdestroy || !trace_create_symbol) {
         std::fprintf(stderr, "dlsym failed to resolve required SAGE SDK C99 entry points\n");
         dlclose(h_pack);
         dlclose(h_engine);

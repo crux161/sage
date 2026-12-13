@@ -10,4 +10,5 @@ target_link_libraries(sdk_consumer PRIVATE
     SAGE::sage_render3d
     SAGE::sage_asset
     SAGE::sage_pack_lib
+    SAGE::sage_trace
 )

@@ -71,6 +71,23 @@ option(SAGE_BUILD_TESTS "Build SAGE unit and boundary tests" ON)
 option(SAGE_BUILD_SDL3_DEMO "Build the SDL3 reference host" OFF)
 option(SAGE_BUILD_SDL3_AUDIO "Build the SDL3 audio and platform adapters" OFF)
 
+# M31 sanitizer builds are explicit and separate from device/performance qualification.
+set(SAGE_SANITIZER "none" CACHE STRING "Diagnostic sanitizer: none, address, undefined, address,undefined or thread")
+if(NOT SAGE_SANITIZER STREQUAL "none")
+    if(MSVC OR CMAKE_CROSSCOMPILING OR NOT SAGE_SANITIZER MATCHES "^(address|undefined|address,undefined|thread)$")
+        message(FATAL_ERROR "Requested sanitizer configuration is unsupported")
+    endif()
+    add_compile_options("-fsanitize=${SAGE_SANITIZER}" -fno-omit-frame-pointer -g)
+    add_link_options("-fsanitize=${SAGE_SANITIZER}")
+endif()
+option(SAGE_BUILD_FUZZERS "Build Clang/libFuzzer format-parser harness" OFF)
+if(SAGE_BUILD_FUZZERS)
+    if(CMAKE_CROSSCOMPILING OR NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" OR NOT SAGE_SANITIZER STREQUAL "address,undefined")
+        message(FATAL_ERROR "Format fuzzing requires native Clang and SAGE_SANITIZER=address,undefined")
+    endif()
+    add_compile_options(-fsanitize=fuzzer-no-link)
+endif()
+
 function(sage_apply_cxx_portability target_name)
     target_compile_definitions(${target_name} PRIVATE SUMI_NO_IOSTREAM=1)
     if(SAGE_CXX_NO_EXCEPTIONS_RTTI)
@@ -151,15 +168,24 @@ if(NOT MSVC)
     endif()
 endif()
 
+# M31 correlated tracing is optional at runtime and uses bounded owned storage.
+add_library(sage_trace STATIC src/sage_trace.c)
+target_include_directories(sage_trace PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_compile_features(sage_trace PUBLIC c_std_99)
+set_target_properties(sage_trace PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_trace PUBLIC sage_ecs)
+
 add_library(sage_jobs STATIC src/sage_jobs.c)
 target_include_directories(sage_jobs PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_jobs PUBLIC c_std_99)
 set_target_properties(sage_jobs PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(sage_jobs PUBLIC sage_ecs)
+target_link_libraries(sage_jobs PUBLIC sage_ecs sage_trace)
 if(SAGE_ENABLE_PTHREADS AND NOT WIN32)
     set(THREADS_PREFER_PTHREAD_FLAG ON)
     find_package(Threads)
     if(Threads_FOUND)
+        target_compile_definitions(sage_trace PRIVATE SAGE_TRACE_PTHREADS=1)
+        target_link_libraries(sage_trace PRIVATE Threads::Threads)
         target_compile_definitions(sage_jobs PRIVATE SAGE_ENABLE_PTHREADS=1)
         target_link_libraries(sage_jobs PRIVATE Threads::Threads)
     endif()
@@ -169,7 +195,7 @@ add_library(sage_profile STATIC src/sage_profile.c)
 target_include_directories(sage_profile PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_profile PUBLIC c_std_99)
 set_target_properties(sage_profile PROPERTIES C_EXTENSIONS OFF)
-target_link_libraries(sage_profile PUBLIC sage_ecs)
+target_link_libraries(sage_profile PUBLIC sage_ecs sage_trace)
 
 # ---------------------------------------------------------------------------
 # Scoped C++11 backend adapters (-fno-exceptions -fno-rtti, SUMI_NO_IOSTREAM)
@@ -1185,6 +1211,15 @@ if(NOT MSVC AND SAGE_MATH_LIBRARY)
     target_link_libraries(sage_demo_harness PUBLIC "${SAGE_MATH_LIBRARY}")
 endif()
 
+if(SAGE_BUILD_FUZZERS)
+    add_executable(sage_formats_fuzz tests/fuzz/sage_formats_fuzz.cpp)
+    target_compile_features(sage_formats_fuzz PRIVATE cxx_std_17)
+    sage_apply_cxx_portability(sage_formats_fuzz)
+    target_compile_options(sage_formats_fuzz PRIVATE -fsanitize=fuzzer)
+    target_link_options(sage_formats_fuzz PRIVATE -fsanitize=fuzzer)
+    target_link_libraries(sage_formats_fuzz PRIVATE sage_trace sage_asset sage_volume sage_swe sage_field)
+endif()
+
 # M29 asset-free, headless river-to-floodplain reference and timing tiers.
 if(NOT CMAKE_CROSSCOMPILING)
     add_executable(sage_swe_demo examples/shallow_water_demo.cpp)
@@ -1217,12 +1252,16 @@ if(SAGE_BUILD_SDL3_DEMO OR SAGE_BUILD_SDL3_AUDIO)
 endif()
 
 # S6: permissive standalone player CLI (desktop SDL3 or headless golden mode).
-if(TARGET sage_platform_sdl3 AND NOT CMAKE_CROSSCOMPILING)
+if(NOT CMAKE_CROSSCOMPILING)
     add_executable(sage_player tools/sage_player.cpp)
     target_compile_features(sage_player PRIVATE cxx_std_17)
     set_target_properties(sage_player PROPERTIES CXX_EXTENSIONS OFF)
     sage_apply_cxx_portability(sage_player)
-    target_link_libraries(sage_player PRIVATE sage_player_main sage_platform_sdl3)
+    target_link_libraries(sage_player PRIVATE sage_player_main sage_platform)
+    if(TARGET sage_platform_sdl3)
+        target_compile_definitions(sage_player PRIVATE SAGE_PLAYER_WITH_SDL3=1)
+        target_link_libraries(sage_player PRIVATE sage_platform_sdl3)
+    endif()
 endif()
 
 if(SAGE_BUILD_SDL3_DEMO)
@@ -1890,6 +1929,34 @@ if(SAGE_BUILD_TESTS)
         add_test(NAME sage_m26_test COMMAND sage_m26_test)
         set_tests_properties(sage_m26_test PROPERTIES TIMEOUT 300)
 
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME sage_qualification_policy_test
+                COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}/tests" -p test_sage_qualify.py)
+        endif()
+        add_executable(sage_qualify_probe tools/sage_qualify_probe.cpp)
+        target_compile_features(sage_qualify_probe PRIVATE cxx_std_17)
+        sage_apply_cxx_portability(sage_qualify_probe)
+        target_compile_definitions(sage_qualify_probe PRIVATE SAGE_DIAGNOSTIC_SANITIZER="${SAGE_SANITIZER}")
+        target_link_libraries(sage_qualify_probe PRIVATE sage_trace sage_asset sage_gpu sage_swe sage_field sage_pack_lib)
+        if(APPLE)
+            get_filename_component(_sage_compiler_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
+            find_program(SAGE_DSYMUTIL NAMES dsymutil HINTS "${_sage_compiler_dir}")
+            if(SAGE_DSYMUTIL)
+                add_custom_command(TARGET sage_qualify_probe POST_BUILD
+                    COMMAND "${SAGE_DSYMUTIL}" "$<TARGET_FILE:sage_qualify_probe>"
+                        -o "$<TARGET_FILE:sage_qualify_probe>.dSYM"
+                    COMMENT "Retaining source-line crash symbols for qualification" VERBATIM)
+            endif()
+        endif()
+
+        add_executable(sage_m31_test tests/sage_m31_test.cpp)
+        target_compile_features(sage_m31_test PRIVATE cxx_std_17)
+        sage_apply_cxx_portability(sage_m31_test)
+        target_link_libraries(sage_m31_test PRIVATE sage_trace sage_platform sage_asset sage_gpu)
+        add_test(NAME sage_m31_test COMMAND sage_m31_test)
+        set_tests_properties(sage_m31_test PROPERTIES TIMEOUT 60)
+
         add_executable(sage_m30_test tests/sage_m30_test.cpp)
         target_compile_features(sage_m30_test PRIVATE cxx_std_17)
         sage_apply_cxx_portability(sage_m30_test)
@@ -1940,6 +2007,7 @@ if(SAGE_BUILD_TESTS)
     set(SAGE_CORE_ARCHIVE_FILES
         "$<TARGET_FILE:sage_ecs>"
         "$<TARGET_FILE:sage_jobs>"
+        "$<TARGET_FILE:sage_trace>"
         "$<TARGET_FILE:sage_profile>"
         "$<TARGET_FILE:eshi_core>"
         "$<TARGET_FILE:sage_renderer>"
@@ -2024,7 +2092,7 @@ set(SAGE_RUNTIME_CORE_TARGETS
     sage_audio sage_platform sage_material sage_asset sage_sky sage_render3d
     sage_vehicle sage_anim sage_radio sage_rt sage_rt_metal sage_stream
     sage_ai sage_script sage_ui sage_seq sage_vfx sage_fluid sage_fluid_render sage_volume sage_flow sage_pressure sage_swe
-    sage_replay sage_player_main sage_probe sage_field sage_distance
+    sage_replay sage_player_main sage_probe sage_field sage_distance sage_trace
 )
 
 if(NOT CMAKE_CROSSCOMPILING)
@@ -2144,6 +2212,7 @@ set(SAGE_PUBLIC_HEADERS
     include/sage/sage_player.h
     include/sage/sage_platform_kumo.h
     include/sage/sage_platform_sdl3.h
+    include/sage/sage_trace.h
     include/sage/sage_profile.h
     include/sage/sage_probe.h
     include/sage/sage_radio.h
@@ -2216,6 +2285,9 @@ endif()
 if(TARGET sage_player)
     install(TARGETS sage_player RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
+
+install(DIRECTORY qualification/ DESTINATION "${CMAKE_INSTALL_DATADIR}/sage/qualification"
+    FILES_MATCHING PATTERN "*.json" PATTERN "LICENSE" PATTERN "README.md")
 
 install(FILES ${SAGE_PUBLIC_HEADERS} DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/sage")
 install(FILES LICENSE DESTINATION ".")

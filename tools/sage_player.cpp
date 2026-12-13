@@ -9,7 +9,9 @@
  */
 #include "sage/sage_player.h"
 #include "sage/sage_platform.h"
+#if defined(SAGE_PLAYER_WITH_SDL3)
 #include "sage/sage_platform_sdl3.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -92,12 +94,16 @@ int main(int argc, char** argv) {
         SageHeadlessConfig hcfg = { width, height, 16666667ull };
         platform = sage_platform_headless_create(&hcfg, nullptr);
     } else {
+#if defined(SAGE_PLAYER_WITH_SDL3)
         SageSdl3Config sdl = sage_platform_sdl3_config_default();
         sdl.title = "SAGE Player";
         sdl.width = width;
         sdl.height = height;
         sdl.video_mode = SAGE_SDL3_VIDEO_RENDERER;
         platform = sage_platform_sdl3_create(&sdl, nullptr);
+#else
+        std::fprintf(stderr, "Interactive mode is unavailable in this build; use --headless.\n");
+#endif
     }
     if (!platform) {
         std::fprintf(stderr, "sage_player: failed to create platform\n");

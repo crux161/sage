@@ -145,7 +145,7 @@ pins down concrete requirements that shape M1–M4:
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path + M20.5 Vibrant `.vbr` complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` and Vibrant HDDA cinematic rendering with the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
 | Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done** — `sage_flow` staggered-MAC incompressible reference with Chorin splitting, limited RK2/MacCormack transport, a damped-Jacobi pressure reference and PBF diagnostics. **M27 Done** (KUMO device timing open) — versioned `sage_pressure` interface shared with M26: Jacobi, red–black Gauss–Seidel, SOR with an operator-derived ω, an in-house periodic FFT solver, CG with diagonal, MIC(0) or multigrid preconditioning, and a Vulkan-compute multigrid CG (fp32 on the GPU inside double-precision refinement, 7× faster than the CPU at 128³–256³); per-island gauges, monitored budgets and explicit failure policies. AUTO uses FFT where eligible, else the GPU path for large grids when given a device, else CPU multigrid CG, by measured time to tolerance. **M28 planned; M29 Done** — conservative tiled shallow water, M9/M12 integration and SAGESWE1 checkpoints. **M30 Done** — shared limited field sampling, versioned Perlin/curl noise and bounded Vulkan distance updates. |
-| Production capability & shipping qualification | **M31–M60 planned** — assessed below; no engine-wide parity claim |
+| Production capability & shipping qualification | **M31 diagnostic foundation implemented; qualification gaps open. M32–M60 planned** — no engine-wide parity claim |
 
 ## RAGE feature map
 
@@ -2163,9 +2163,13 @@ Every milestone below inherits these gates:
 
 ### M31 — Capability Ledger, Observability & Continuous Qualification
 
-**Dependencies:** existing test/profile infrastructure; begins now.
+**Status (2026-12-12):** diagnostic foundation implemented. Qualification remains
+per feature/backend/platform; physical-device, external-comparison and remote-CI
+exit evidence is still open. See [`qualification/README.md`](../qualification/README.md).
 
-- [ ] **M31a:** maintain a machine-readable feature/backend/platform ledger with
+**Dependencies:** existing test/profile infrastructure.
+
+- [x] **M31a:** maintain a machine-readable feature/backend/platform ledger with
   planned, implemented, integrated, validated and production-qualified states;
   record native execution versus fallback, limits, test artifact and revision.
   Audit historical completion claims without deleting their scoped evidence.
@@ -2187,6 +2191,68 @@ by appropriate checks. Publish coverage gaps, rather than one global green badge
 Epic's [Insights](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-insights-in-unreal-engine)
 and [automation framework](https://dev.epicgames.com/documentation/en-us/unreal-engine/automation-test-framework-in-unreal-engine)
 illustrate the breadth of this diagnostic and test workflow.
+
+**Delivered foundation:**
+
+- `qualification/capabilities.json` inventories 44 feature/backend records and the
+  public SDK header surface. The runner emits per-platform implementation and
+  validation states, source revision, artifact hashes, native/fallback identity,
+  limits and gaps. A dirty checkout retains measurements but cannot promote a
+  revision. Historical claims remain scoped; no production state is automatic.
+- `sage_trace` is a bounded C99 collector with causal scopes, concurrent worker
+  lanes, result codes and preallocated event storage. Optional app, profiler,
+  jobs, VFS, sync/async asset, shader/pipeline-create and RHI providers share the capture.
+  Network ingress is a host-supplied category; an engine transport remains M38.
+  Allocation wrappers expose owners, live/peak bytes and allocation-failure
+  ordinals. Capture JSON reports event overwrites, lane exhaustion, label
+  truncation, clock anomalies and internal recorder overhead.
+- Vulkan duration counters require completed native timestamp queries. They use
+  CPU observation anchors with **unknown** cross-clock uncertainty, can observe a
+  prior presented frame and exclude CPU timing fallbacks. Raw native driver,
+  vendor and device properties are recorded. The older M30 evidence's MoltenVK
+  label was inferred from the host; its exact historical driver identity is
+  **unverified**, and its numerical/timing evidence is preserved as scoped.
+- `sage_qualify_probe` and the standard-library Python runner capture deterministic
+  jobs/behavior, 32x32 offscreen image agreement, replay, first/warm frame timing,
+  p50/p95/p99/hitches, tracked allocation/RHI/process peaks, corrupt pack rejection
+  and a separately cooked, headless packaged game with a pinned CRC. This fixture
+  does not establish game-scale performance or cold filesystem loading.
+- Isolated seeds exercise tracked leaks, allocation/VFS read failures, corrupt
+  assets, synthetic post-submit errors, image/behavior mutations and a hitch.
+  Separate ASan/UBSan/TSan builds require actual diagnoses of their crash, heap or
+  race seeds. macOS probe builds retain dSYM source-line symbols. Native device
+  loss/recovery and unwrapped vendor/OS leaks remain unverified.
+- CI recipes cover Linux GCC/Clang, software Vulkan, macOS Clang, separate
+  sanitizer builds and coverage-instrumented, allocation-bounded format fuzzing.
+  Local build/test success does not assert that a remote matrix ran. Artifact
+  uploads retain failures; the physical lab catalog explicitly lists missing
+  device runs.
+- An original CC0 courtyard recipe, fixed camera and comparison protocol require
+  pinned engine/tools/source, quality/feature disclosures, raw artifact hashes,
+  frame/load/memory/visual/temporal measurements, creator task results and both
+  engines' optimization effort. The validator rejects incomplete or unmatched
+  reports. External adapters/captures and creator trials are still unverified;
+  no comparison or parity result is fabricated.
+
+**Local implementation evidence:** 64 host CTests passed, with the unavailable
+Vibrant fixture skipped separately. The runtime and detector-policy tests passed;
+Ink and native Vulkan fixtures replayed deterministically and agreed within one
+RGBA8 LSB. Eight non-sanitizer fault seeds were detected. Separate ASan/UBSan runs
+passed the concurrent provider test and diagnosed source-line crash/heap seeds;
+ThreadSanitizer also passed the concurrent provider test and detected its
+source-line race seed. The KUMO/NIMBUS cross-build passed for the collector and
+all modified provider libraries (compile evidence only).
+10,000 parser mutations completed without a finding (five original valid format
+seeds, 1,395 covered edges). These development runs used a checkout containing
+pre-existing M28 edits, so the ledger correctly leaves their revision qualification
+unverified. Clean-checkout evidence is recorded separately after the local commit.
+
+**Remaining exit gates:** remote compiler/backend CI artifacts, physical KUMO and
+REF_HIGH performance runs, Windows native validation, native GPU device-loss
+recovery, calibrated GPU clocks, complete allocation coverage, external-engine
+adapters/captures and creator trials. M31b–d stay open for this evidence. Publish
+these gaps with each report; neither a checked-in workflow nor a cross-build is a
+physical-device or production qualification.
 
 ### M32 — Task Scheduling, ECS Scale & Resource Lifetimes
 

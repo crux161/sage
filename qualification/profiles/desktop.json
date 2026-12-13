@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "id": "desktop_diagnostic_60hz",
+  "description": "Initial diagnostic fixture targets; not engine-wide shipping qualification.",
+  "frames": 48,
+  "warmup_frames": 4,
+  "seed": 1337,
+  "resolution": [
+    32,
+    32
+  ],
+  "frame_budget_ms": 16.666666666666668,
+  "hitch_threshold_ms": 33.333333333333336,
+  "max_hitches": 0,
+  "cold_frame_budget_ms": 5000,
+  "owned_peak_budget_bytes": 16777216,
+  "gpu_peak_budget_bytes": 1048576,
+  "max_image_error_lsb": 1,
+  "max_trace_overwritten": 0,
+  "max_trace_lane_drops": 0,
+  "cache_definition": "first frame starts with an empty engine asset cache; warm frames reuse engine objects. OS/filesystem cache is not flushed.",
+  "packaged_crc32": "8EDECD82",
+  "packaged_entities": 6
+}

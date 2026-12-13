@@ -1,0 +1,86 @@
+name: Qualification evidence
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  host:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, cc: gcc, cxx: g++, sanitizer: none, id: linux-gcc}
+          - {os: ubuntu-24.04, cc: clang, cxx: clang++, sanitizer: none, id: linux-clang-vulkan}
+          - {os: ubuntu-24.04, cc: clang, cxx: clang++, sanitizer: 'address,undefined', id: linux-asan-ubsan}
+          - {os: ubuntu-24.04, cc: clang, cxx: clang++, sanitizer: thread, id: linux-tsan}
+          - {os: macos-15, cc: clang, cxx: clang++, sanitizer: none, id: macos-clang}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, pinned
+        with:
+          submodules: true
+      - name: Linux tools and software Vulkan
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang llvm libvulkan1 mesa-vulkan-drivers
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DSAGE_BUILD_SDL3_DEMO=OFF -DSAGE_BUILD_SDL3_AUDIO=OFF
+          -DSAGE_ENABLE_VIBRANT=OFF -DSAGE_SANITIZER=${{ matrix.sanitizer }}
+      - name: Build
+        run: cmake --build build -j 4
+      - name: Capture host qualification
+        if: matrix.sanitizer == 'none'
+        shell: bash
+        run: |
+          native=()
+          if [[ '${{ matrix.id }}' == 'linux-clang-vulkan' ]]; then native=(--require-backend vulkan); fi
+          python3 tools/sage_qualify.py run --build build --out build/qualification "${native[@]}"
+      - name: Capture instrumented qualification
+        if: matrix.sanitizer != 'none'
+        env:
+          ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer
+        # The full instrumented build is retained. The concurrent provider test
+        # and isolated failing children keep sanitizer diagnostics attributable.
+        run: >-
+          python3 tools/sage_qualify.py run --build build --out build/qualification
+          --ctest-regex 'sage_m31_test|sage_qualification_policy_test' --require-sanitizer
+      - name: Preserve evidence, including failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4, pinned
+        with:
+          name: qualification-${{ matrix.id }}
+          path: |
+            build/qualification
+            build/Testing/Temporary
+          if-no-files-found: warn
+  parser-fuzz:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          submodules: true
+      - run: sudo apt-get update && sudo apt-get install -y clang llvm cmake
+      - name: Build instrumented parsers
+        env: {CC: clang, CXX: clang++}
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DSAGE_BUILD_SDL3_DEMO=OFF -DSAGE_BUILD_SDL3_AUDIO=OFF -DSAGE_ENABLE_VIBRANT=OFF
+          -DSAGE_SANITIZER=address,undefined -DSAGE_BUILD_FUZZERS=ON
+      - run: cmake --build build --target sage_formats_fuzz sage_qualify_probe -j 4
+      - name: Fuzz original valid formats and mutations
+        env: {ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer}
+        run: |
+          mkdir -p build/fuzz/artifacts
+          build/sage_qualify_probe --make-fuzz-corpus=build/fuzz/corpus
+          build/sage_formats_fuzz build/fuzz/corpus -runs=20000 -max_len=65536 -timeout=5 -rss_limit_mb=1024 -artifact_prefix=build/fuzz/artifacts/ 2>build/fuzz/fuzzer.log
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: parser-fuzz-evidence
+          path: build/fuzz

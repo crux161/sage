@@ -7,9 +7,16 @@
 #include "sage/sage_material.h"
 #include "sage/sage_pack.h"
 #include "sage/sage_render3d.h"
+#include "sage/sage_trace.h"
 
 #include <cstdio>
 #include <cstring>
+#include <chrono>
+
+static uint64_t clock_ns(void*) {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 int main() {
     SageBuildInfo bi{};
@@ -28,6 +35,15 @@ int main() {
         return 1;
     }
     sage_ecs_world_destroy(world);
+
+    auto trace_config = sage_trace_config_default();
+    trace_config.clock_ns = clock_ns;
+    auto* trace = sage_trace_create(&trace_config, nullptr);
+    if (!trace) return 1;
+    auto scope = sage_trace_begin(trace, SAGE_TRACE_CPU, "sdk.consumer", 0);
+    if (sage_trace_end(&scope, SAGE_OK) != SAGE_OK ||
+        sage_trace_write_json(trace, nullptr, 0) == 0 ||
+        sage_trace_destroy(trace) != SAGE_OK) return 1;
 
     SageGpuDeviceConfig gcfg = sage_gpu_device_config_default();
     gcfg.preferred_backend = SAGE_GPU_BACKEND_INK;

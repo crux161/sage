@@ -35,6 +35,7 @@
 #include "sage/sage_seq.h"
 #include "sage/sage_sky.h"
 #include "sage/sage_stream.h"
+#include "sage/sage_trace.h"
 #include "sage/sage_ui.h"
 #include "sage/sage_vehicle.h"
 #include "sage/sage_vfx.h"

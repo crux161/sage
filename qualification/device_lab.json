@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "profiles": [
+    {
+      "id": "REF_HIGH",
+      "target": "Linux x86-64 / NVIDIA",
+      "execution": "unverified"
+    },
+    {
+      "id": "KUMO_G610",
+      "target": "RK3588 Mali-G610 / KUMO",
+      "execution": "unverified"
+    },
+    {
+      "id": "MAC_NATIVE",
+      "target": "macOS native hardware",
+      "execution": "per-run artifact required"
+    },
+    {
+      "id": "VK_SOFTWARE_CI",
+      "target": "Lavapipe software Vulkan",
+      "execution": "API functional evidence only; not physical GPU qualification"
+    }
+  ]
+}
