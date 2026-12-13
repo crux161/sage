@@ -46,6 +46,7 @@ const char* sage_asset_type_name(SageAssetType type) {
         case SAGE_ASSET_IBL:        return "ibl";
         case SAGE_ASSET_VOLUME:     return "volume";
         case SAGE_ASSET_PROBE:      return "probe";
+        case SAGE_ASSET_SCRIPT:     return "script";
         default:                    return "blob";
     }
 }

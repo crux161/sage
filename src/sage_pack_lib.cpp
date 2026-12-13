@@ -13,6 +13,8 @@
 #include "sage/sage_material.h"
 #include "sage/sage_phys.h"
 #include "sage/sage_probe.h"
+#include "sage/sage_guid.h"
+#include "waka/waka_assets.h"
 
 #include <algorithm>
 #include <atomic>
@@ -88,7 +90,9 @@ enum class EntryKind {
     MeshRaw,      /* S7: raw SageMeshVertex buffers from libsage_author */
     TextureRaw,   /* S7: raw RGBA8 pixels from libsage_author */
     Probe,        /* M24: SAGEPRB1 irradiance probe volume baked from a scene spec */
-    SchemaRaw     /* S2: pre-built SAGEBIN1 blob from host bakers */
+    SchemaRaw,    /* S2: pre-built SAGEBIN1 blob from host bakers */
+    Script,       /* W5: compiled SAGEWAK1 container file -> SAGE_ASSET_SCRIPT (15) */
+    ScriptRaw     /* W5: raw compiled SAGEWAK1 container bytes -> SAGE_ASSET_SCRIPT (15) */
 };
 
 struct RegisteredEntry {
@@ -353,6 +357,7 @@ static uint64_t compute_entry_fingerprint(const RegisteredEntry& e, const std::s
         case EntryKind::Blob:
         case EntryKind::Subpack:
         case EntryKind::Material:
+        case EntryKind::Script:
             deps.push_back(e.src_a);
             break;
         case EntryKind::PongScene:
@@ -361,6 +366,7 @@ static uint64_t compute_entry_fingerprint(const RegisteredEntry& e, const std::s
         case EntryKind::MeshRaw:
         case EntryKind::TextureRaw:
         case EntryKind::SchemaRaw:
+        case EntryKind::ScriptRaw:
         case EntryKind::Volume:
             break;
     }
@@ -383,7 +389,7 @@ static uint64_t compute_entry_fingerprint(const RegisteredEntry& e, const std::s
         XXH64_update(st, &e.raw_height, sizeof(e.raw_height));
         XXH64_update(st, e.raw_rgba8.data(), e.raw_rgba8.size());
     }
-    if (e.kind == EntryKind::SchemaRaw) {
+    if (e.kind == EntryKind::SchemaRaw || e.kind == EntryKind::ScriptRaw) {
         XXH64_update(st, e.raw_schema.data(), e.raw_schema.size());
     }
     if (e.kind == EntryKind::Shader || e.kind == EntryKind::S2lShader) {
@@ -1645,6 +1651,7 @@ static uint32_t schema_asset_type_from_name(const std::string& name) {
     if (name == "schema") return SAGE_ASSET_SCHEMA;
     if (name == "ibl") return SAGE_ASSET_IBL;
     if (name == "volume") return SAGE_ASSET_VOLUME;
+    if (name == "script") return SAGE_ASSET_SCRIPT;
     return SAGE_ASSET_BLOB;
 }
 
@@ -3398,6 +3405,29 @@ static bool cook_single_entry(const RegisteredEntry& reg,
             }
             break;
         }
+        case EntryKind::Script: {
+            std::vector<uint8_t> raw;
+            if (!read_file_bytes(reg.src_a, raw) || raw.size() < 16u ||
+                std::memcmp(raw.data(), "SAGEWAK1", 8u) != 0) {
+                diag.emit(SAGE_PACK_LOG_ERROR, reg.src_a.c_str(), 0u,
+                          "invalid or unreadable SAGEWAK1 script container");
+            } else {
+                out.virt = std::move(raw);
+                ok = true;
+            }
+            break;
+        }
+        case EntryKind::ScriptRaw: {
+            if (reg.raw_schema.size() >= 16u &&
+                std::memcmp(reg.raw_schema.data(), "SAGEWAK1", 8u) == 0) {
+                out.virt = reg.raw_schema;
+                ok = true;
+            } else {
+                diag.emit(SAGE_PACK_LOG_ERROR, reg.vpath.c_str(), 0u,
+                          "invalid SAGEWAK1 script container bytes");
+            }
+            break;
+        }
     }
     if (!ok) return false;
 
@@ -3886,6 +3916,78 @@ SageResult sage_pack_add_blob(SagePackContext* ctx,
     if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
     ctx->entries.push_back(std::move(e));
     return SAGE_OK;
+}
+
+SageResult sage_pack_add_script(SagePackContext* ctx,
+                                const char* vpath,
+                                const char* wak_file_path) {
+    if (!ctx || !vpath || !wak_file_path) return SAGE_ERR_ARGUMENT;
+    RegisteredEntry e;
+    e.kind = EntryKind::Script;
+    e.vpath = normalize_vpath(vpath);
+    e.type = SAGE_ASSET_SCRIPT;
+    e.preferred_codec = SAGE_PACK_COMP_ZSTD;
+    e.src_a = wak_file_path;
+    if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
+    ctx->entries.push_back(std::move(e));
+    return SAGE_OK;
+}
+
+SageResult sage_pack_add_script_raw(SagePackContext* ctx,
+                                    const char* vpath,
+                                    const uint8_t* wak1_bytes,
+                                    size_t byte_size) {
+    if (!ctx || !vpath || !wak1_bytes || byte_size < 16u) return SAGE_ERR_ARGUMENT;
+    if (std::memcmp(wak1_bytes, "SAGEWAK1", 8u) != 0) return SAGE_ERR_ARGUMENT;
+    RegisteredEntry e;
+    e.kind = EntryKind::ScriptRaw;
+    e.vpath = normalize_vpath(vpath);
+    e.type = SAGE_ASSET_SCRIPT;
+    e.preferred_codec = SAGE_PACK_COMP_ZSTD;
+    e.raw_schema.assign(wak1_bytes, wak1_bytes + byte_size);
+    if (e.vpath.empty()) return SAGE_ERR_ARGUMENT;
+    ctx->entries.push_back(std::move(e));
+    return SAGE_OK;
+}
+
+static bool write_host_bytes(const char* path, const void* data, size_t size) {
+    FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
+    bool ok = (size == 0u || std::fwrite(data, 1u, size, f) == size);
+    if (std::fclose(f) != 0) ok = false;
+    return ok;
+}
+
+SageResult sage_pack_write_waka_assets_digest(const SagePackContext* ctx,
+                                              const char* out_digest_path,
+                                              const char* out_index_json_path) {
+    if (!ctx || !out_digest_path || !out_digest_path[0]) return SAGE_ERR_ARGUMENT;
+    std::vector<WakaAssetEntry> entries;
+    entries.reserve(ctx->entries.size());
+    for (const auto& e : ctx->entries) {
+        SageGuid g = sage_guid_from_name(e.vpath.c_str(), 0u);
+        WakaAssetEntry wa{};
+        wa.virtual_path = e.vpath.c_str();
+        wa.asset_type = static_cast<WakaAssetType>(e.type);
+        wa.guid_lo = g.lo;
+        wa.guid_hi = g.hi;
+        wa.deprecated_alias = nullptr;
+        entries.push_back(wa);
+    }
+    WakaAssetsOutput out{};
+    WakaDiagnostic diag{};
+    int rc = waka_assets_generate_digest(
+        entries.empty() ? nullptr : entries.data(), entries.size(), &out, &diag);
+    if (rc != 0 || !out.digest_waka) {
+        waka_assets_output_free(&out);
+        return SAGE_ERR_ARGUMENT;
+    }
+    bool wrote = write_host_bytes(out_digest_path, out.digest_waka, out.digest_waka_size);
+    if (wrote && out_index_json_path && out_index_json_path[0] && out.index_json) {
+        wrote = write_host_bytes(out_index_json_path, out.index_json, out.index_json_size);
+    }
+    waka_assets_output_free(&out);
+    return wrote ? SAGE_OK : SAGE_ERR_ARGUMENT;
 }
 
 /* S7: packs a pre-serialized SAGEBIN1 scene blob with the SCENE asset type so

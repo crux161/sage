@@ -72,7 +72,8 @@ typedef enum SageAssetType {
     SAGE_ASSET_MATERIAL = 11,
     SAGE_ASSET_IBL = 12,
     SAGE_ASSET_VOLUME = 13,
-    SAGE_ASSET_PROBE = 14 /* M24 SAGEPRB1 irradiance probe volume */
+    SAGE_ASSET_PROBE = 14, /* M24 SAGEPRB1 irradiance probe volume */
+    SAGE_ASSET_SCRIPT = 15 /* M36 / W5 SAGEWAK1 compiled Waka script container */
 } SageAssetType;
 
 const char* sage_asset_type_name(SageAssetType type);

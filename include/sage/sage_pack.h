@@ -165,6 +165,19 @@ SageResult sage_pack_add_schema_raw(SagePackContext* ctx,
 SageResult sage_pack_add_blob(SagePackContext* ctx,
                               const char* vpath,
                               const char* file_path);
+/* W5 / Ω6: packs a compiled SAGEWAK1 script container as SAGE_ASSET_SCRIPT (15). */
+SageResult sage_pack_add_script(SagePackContext* ctx,
+                                const char* vpath,
+                                const char* wak_file_path);
+SageResult sage_pack_add_script_raw(SagePackContext* ctx,
+                                    const char* vpath,
+                                    const uint8_t* wak1_bytes,
+                                    size_t byte_size);
+/* W5 / Ω6: enumerates registered pack entries (with S3 TRG2 GUIDs) and emits
+ * a deterministic assets.digest.waka (and optional assets.index.json). */
+SageResult sage_pack_write_waka_assets_digest(const SagePackContext* ctx,
+                                              const char* out_digest_path,
+                                              const char* out_index_json_path);
 /* Validates a compiled SAGEVDB1 cache and packs it for ranged playback. */
 SageResult sage_pack_add_volume(SagePackContext* ctx, const char* vpath,
                                 const char* file_path);

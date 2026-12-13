@@ -857,6 +857,10 @@ target_include_directories(sage_player_main PUBLIC $<BUILD_INTERFACE:${CMAKE_CUR
 target_compile_features(sage_player_main PUBLIC c_std_99)
 set_target_properties(sage_player_main PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_player_main PUBLIC sage_asset sage_script sage_renderer sage_phys sage_platform sage_ecs)
+if(TARGET sage_waka)
+    target_compile_definitions(sage_player_main PRIVATE SAGE_PLAYER_WITH_WAKA=1)
+    target_link_libraries(sage_player_main PUBLIC sage_waka)
+endif()
 
 # ---------------------------------------------------------------------------
 # Offline asset compiler & .sagepack archive builder (host tool)
@@ -973,6 +977,7 @@ if(NOT CMAKE_CROSSCOMPILING)
             ${CMAKE_CURRENT_SOURCE_DIR}/vendor/cgltf
             ${CMAKE_CURRENT_SOURCE_DIR}/vendor/xxhash
             ${CMAKE_CURRENT_SOURCE_DIR}/vendor/qoa
+            ${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka/include
     )
     target_compile_features(sage_pack_lib PRIVATE cxx_std_17)
     target_link_libraries(sage_pack_lib
@@ -988,6 +993,7 @@ if(NOT CMAKE_CROSSCOMPILING)
             sage_meshopt_enc
             sage_bc7enc
             sage_astcenc
+            sage_waka_shared
     )
 
     # Host-only rainforest baker: deterministic eshi rainforest.cpp (libsumi)
@@ -1738,14 +1744,22 @@ if(SAGE_BUILD_TESTS)
     target_link_libraries(sage_console_ops_test PRIVATE sage_platform)
     add_test(NAME sage_console_ops_test COMMAND sage_console_ops_test)
 
-    # S6 exit gate (part 2): standalone player boots a packed scene + script.
+    # S6/W5 exit gate (part 2): standalone player boots packed scene + M11 & Waka SAGEWAK1 scripts.
     if(TARGET sage_pack_lib)
         add_executable(sage_player_test tests/sage_player_test.cpp)
         target_compile_features(sage_player_test PRIVATE cxx_std_17)
         set_target_properties(sage_player_test PROPERTIES CXX_EXTENSIONS OFF)
         sage_apply_cxx_portability(sage_player_test)
         target_link_libraries(sage_player_test PRIVATE sage_player_main sage_pack_lib sage_platform)
-        add_test(NAME sage_player_test COMMAND sage_player_test)
+        if(TARGET sage_waka AND TARGET sage_waka_shared)
+            target_compile_definitions(sage_player_test PRIVATE SAGE_PLAYER_TEST_WITH_WAKA=1)
+            target_include_directories(sage_player_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka/include)
+            target_link_libraries(sage_player_test PRIVATE sage_waka_shared)
+            add_dependencies(sage_player_test sage_waka_digests)
+            add_test(NAME sage_player_test COMMAND sage_player_test "${SAGE_WAKA_GEN_DIGEST}")
+        else()
+            add_test(NAME sage_player_test COMMAND sage_player_test)
+        endif()
     endif()
 
     # S7 exit gate: authoring kernels + 1M-tri 60 Hz / 8K touched-tile budgets.
@@ -2316,6 +2330,13 @@ endif()
 set(SAGE_SDK_ENGINE_DYLIB_REL "")
 set(SAGE_SDK_PACK_DYLIB_REL "")
 set(SAGE_SDK_PACK_CLI_REL "")
+set(SAGE_SDK_WAKA_DYLIB_REL "")
+set(SAGE_SDK_FUDE_CLI_REL "")
+if(TARGET sage_waka_shared)
+    set(SAGE_SDK_HAS_WAKA_BOOL "true")
+else()
+    set(SAGE_SDK_HAS_WAKA_BOOL "false")
+endif()
 if(APPLE AND NOT CMAKE_CROSSCOMPILING)
     set(SAGE_SDK_HAS_METAL_RT "true")
 else()
@@ -2383,15 +2404,17 @@ if(NOT CMAKE_CROSSCOMPILING)
         target_link_libraries(sage_pack_shared PRIVATE
             "-Wl,-force_load,$<TARGET_FILE:sage_pack_lib>"
             sage_sdk_shared
+            sage_waka_shared
             sage_lz4_hc sage_zstd_host sage_meshopt_enc sage_bc7enc sage_astcenc miniaudio)
     elseif(UNIX)
         target_link_libraries(sage_pack_shared PRIVATE
             -Wl,--whole-archive sage_pack_lib -Wl,--no-whole-archive
             sage_sdk_shared
+            sage_waka_shared
             sage_lz4_hc sage_zstd_host sage_meshopt_enc sage_bc7enc sage_astcenc miniaudio)
         set_target_properties(sage_pack_shared PROPERTIES INSTALL_RPATH "\$ORIGIN")
     else()
-        target_link_libraries(sage_pack_shared PRIVATE sage_pack_lib sage_sdk_shared)
+        target_link_libraries(sage_pack_shared PRIVATE sage_pack_lib sage_sdk_shared sage_waka_shared)
     endif()
     # -force_load $<TARGET_FILE:...> is a raw link flag, so CMake does not infer
     # the build-order edge; without this, parallel builds race libsage_pack.a.
@@ -2428,6 +2451,8 @@ if(NOT CMAKE_CROSSCOMPILING)
     set(SAGE_SDK_PACK_DYLIB_REL "lib/${CMAKE_SHARED_LIBRARY_PREFIX}sage_pack_shared${CMAKE_SHARED_LIBRARY_SUFFIX}")
     set(SAGE_SDK_PACK_CLI_REL "bin/sage_pack${CMAKE_EXECUTABLE_SUFFIX}")
     set(SAGE_SDK_AUTHOR_DYLIB_REL "lib/${CMAKE_SHARED_LIBRARY_PREFIX}sage_author_shared${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    set(SAGE_SDK_WAKA_DYLIB_REL "lib/${CMAKE_SHARED_LIBRARY_PREFIX}sage_waka_shared${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    set(SAGE_SDK_FUDE_CLI_REL "bin/fude${CMAKE_EXECUTABLE_SUFFIX}")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -2519,6 +2544,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         sage_pack_shared
         sage_author
         sage_author_shared
+        sage_waka_shared
     )
 endif()
 if(TARGET sage_platform_sdl3)
@@ -2536,6 +2562,25 @@ if(TARGET sage_pack)
 endif()
 if(TARGET sage_player)
     install(TARGETS sage_player RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
+if(TARGET fude)
+    install(TARGETS fude RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
+if(TARGET sage_waka_digests)
+    install(FILES
+        "${SAGE_WAKA_GEN_DIGEST}"
+        "${SAGE_WAKA_GEN_SYMBOLS}"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/sage/digests"
+    )
+    install(FILES
+        vendor/waka/include/waka/host.h
+        vendor/waka/include/waka/waka_query.h
+        vendor/waka/include/waka/waka_bind.h
+        vendor/waka/include/waka/waka_assets.h
+        vendor/waka/include/waka/bind_rt.h
+        vendor/waka/include/waka/container.h
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/waka"
+    )
 endif()
 
 install(DIRECTORY qualification/ DESTINATION "${CMAKE_INSTALL_DATADIR}/sage/qualification"
@@ -2591,6 +2636,9 @@ add_custom_target(sage_sdk_zip
     DEPENDS ${SAGE_EXPORT_TARGETS} $<$<TARGET_EXISTS:sage_pack>:sage_pack>
         $<$<TARGET_EXISTS:sage_player>:sage_player>
         $<$<TARGET_EXISTS:sage_author_shared>:sage_author_shared>
+        $<$<TARGET_EXISTS:sage_waka_shared>:sage_waka_shared>
+        $<$<TARGET_EXISTS:fude>:fude>
+        $<$<TARGET_EXISTS:sage_waka_digests>:sage_waka_digests>
     COMMENT "Packaging versioned SAGE SDK pack: ${SAGE_SDK_ZIP_FILE}"
 )
 

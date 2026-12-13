@@ -33,8 +33,11 @@ set(_engine_dylib "@SAGE_SDK_ENGINE_DYLIB_REL@")
 set(_pack_dylib "@SAGE_SDK_PACK_DYLIB_REL@")
 set(_pack_cli "@SAGE_SDK_PACK_CLI_REL@")
 set(_author_dylib "@SAGE_SDK_AUTHOR_DYLIB_REL@")
+set(_waka_dylib "@SAGE_SDK_WAKA_DYLIB_REL@")
+set(_fude_cli "@SAGE_SDK_FUDE_CLI_REL@")
 set(_has_metal_rt "@SAGE_SDK_HAS_METAL_RT@")
 set(_has_vibrant "@SAGE_SDK_HAS_VIBRANT_BOOL@")
+set(_has_waka "@SAGE_SDK_HAS_WAKA_BOOL@")
 set(_built_with_nimbus "@SAGE_SDK_BUILT_WITH_NIMBUS_BOOL@")
 
 string(CONCAT _json
@@ -55,6 +58,10 @@ string(CONCAT _json
 "    \"pack_dylib\": \"${_pack_dylib}\",\n"
 "    \"pack_cli\": \"${_pack_cli}\",\n"
 "    \"author_dylib\": \"${_author_dylib}\",\n"
+"    \"waka_dylib\": \"${_waka_dylib}\",\n"
+"    \"fude_cli\": \"${_fude_cli}\",\n"
+"    \"waka_sage_digest\": \"share/sage/digests/sage.digest.waka\",\n"
+"    \"waka_sage_symbols\": \"share/sage/digests/sage.symbols.json\",\n"
 "    \"cmake_config\": \"lib/cmake/SAGE/SAGEConfig.cmake\"\n"
 "  },\n"
 "  \"toolchain\": {\n"
@@ -80,6 +87,12 @@ string(CONCAT _json
 "    \"has_vibrant\": ${_has_vibrant},\n"
 "    \"has_author\": true,\n"
 "    \"author_abi_version\": 1,\n"
+"    \"has_waka\": ${_has_waka},\n"
+"    \"script_container\": \"SAGEWAK1\",\n"
+"    \"script_asset_type\": 15,\n"
+"    \"waka_query_abi\": 1,\n"
+"    \"waka_assets_abi\": 1,\n"
+"    \"waka_bind_abi\": 1,\n"
 "    \"flow_pressure\": {\"abi_version\":1,\"grid\":\"staggered_mac\",\"cpu_methods\":[\"jacobi\",\"rbgs\",\"sor\",\"fft_periodic\",\"cg\",\"pcg_mic0\",\"pcg_multigrid\"],\"gpu_methods\":[\"vulkan_pcg_multigrid\"],\"boundaries\":[\"walls\",\"periodic\"],\"cell_types\":[\"fluid\",\"solid\",\"air\"],\"variable_face_coefficients\":true},\n"
 "    \"shallow_water\": {\"abi_version\":1,\"cpu_methods\":[\"hydrostatic_hll_minmod\"],\"grid\":\"cell_centered_xz\",\"boundaries\":[\"wall\",\"outflow\",\"stage\"],\"wet_dry\":true,\"tiled_flux\":true,\"checkpoint\":\"SAGESWE1\",\"gpu_methods\":[]},\n"
 "    \"fields\": {\"abi_version\":1,\"cpu_interpolation\":[\"trilinear\",\"limited_tricubic\"],\"noise_recipes\":[\"value_worley_v1\",\"gradient_perlin_v2\"],\"curl\":\"edge_potential_mac\",\"distance_cpu\":[\"jfa_refine\"],\"distance_gpu\":[\"vulkan_jfa_refine\"],\"distance_sign\":\"independent\",\"immutable_versions\":true,\"settings\":\"SAGEFLD1\"},\n"
@@ -102,7 +115,8 @@ string(CONCAT _json
 "    \"SAGESCN1\": 1,\n"
 "    \"SAGEPHY1\": 1,\n"
 "    \"SAGESWE1\": 1,\n"
-"    \"SAGEFLD1\": 1\n"
+"    \"SAGEFLD1\": 1,\n"
+"    \"SAGEWAK1\": 1\n"
 "  },\n"
 "  \"files\": [\n"
 "${_files_json}\n"
