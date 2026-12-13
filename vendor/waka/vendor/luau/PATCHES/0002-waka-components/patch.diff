@@ -1,0 +1,114 @@
+--- a/Ast/include/Luau/Parser.h
++++ b/Ast/include/Luau/Parser.h
+@@ -118,6 +118,7 @@ private:
+     // local namelist [`=' explist]
+     // laststat ::= return [explist] | break
+     AstStat* parseStat();
++    AstStat* parseWakaComponent();
+     AstExpr* parseWakaBlock();
+     AstExpr* parseWakaTry();
+     AstExprFunction* wakaClosure(AstStatBlock* body, const Location& location, bool vararg);
+--- a/Ast/src/Parser.cpp
++++ b/Ast/src/Parser.cpp
+@@ -451,6 +451,8 @@ AstStat* Parser::parseStat()
+         bool block = next.type == Lexeme::Name || next.type == Lexeme::ReservedEnd || next.type == Lexeme::Eof ||
+             (next.type >= Lexeme::Reserved_BEGIN && next.type <= Lexeme::Reserved_END) ||
+             next.type == Lexeme::Attribute || next.type == Lexeme::AttributeOpen;
++        if (name == "component" && next.type == Lexeme::Name)
++            return parseWakaComponent();
+         if (block && (name == "sync" || name == "race" || name == "rush" || name == "branch" || name == "defer"))
+         {
+             AstExpr* call = parseWakaBlock();
+@@ -3550,7 +3552,7 @@ AstTypeOrPack Parser::parseSimpleType(bool allowPack, bool inDeclarationContext)
+ 
+     if (lexer.current().type == Lexeme::Attribute || lexer.current().type == Lexeme::AttributeOpen)
+     {
+-        if (!inDeclarationContext)
++        if (!inDeclarationContext && !options.wakaSyntax)
+         {
+             return {reportTypeError(start, {}, "attributes are not allowed in declaration context")};
+         }
+@@ -4082,6 +4084,83 @@ AstExpr* Parser::parseWakaBlock()
+     return wakaCall(callee, location, copy({argument}), vararg);
+ }
+ 
++AstStat* Parser::parseWakaComponent()
++{
++    unsigned oldRecursionCount = recursionCounter;
++    incrementRecursionCounter("Waka component");
++    Lexeme start = lexer.current();
++    nextLexeme();
++    Name compName = parseName("component name");
++    if (functionStack.size() > 1)
++        report(start.location, "component declarations are only allowed at module top level");
++    std::vector<AstExprTable::Item> items;
++    while (!blockFollow(lexer.current()))
++    {
++        Position before = lexer.current().location.begin;
++        Location fieldStart = lexer.current().location;
++        std::vector<AstExprTable::Item> attrItems;
++        while (lexer.current().type == Lexeme::Attribute)
++        {
++            Location aloc = lexer.current().location;
++            const char* aname = lexer.current().name ? lexer.current().name : "";
++            nextLexeme();
++            std::vector<AstExprTable::Item> entry;
++            entry.push_back({AstExprTable::Item::Kind::List, nullptr,
++                allocator.alloc<AstExprConstantString>(aloc, copy(aname, strlen(aname)), AstExprConstantString::QuoteStyle::QuotedSimple)});
++            Location endLoc = aloc;
++            if (lexer.current().type == '(')
++            {
++                auto [args, argsLoc, exprLoc] = parseCallList(nullptr, nullptr);
++                (void)exprLoc;
++                endLoc = argsLoc;
++                if (args.size == 0)
++                    report(argsLoc, "Attribute argument list cannot be empty");
++                for (AstExpr* arg : args)
++                    entry.push_back({AstExprTable::Item::Kind::List, nullptr, arg});
++            }
++            attrItems.push_back({AstExprTable::Item::Kind::List, nullptr,
++                allocator.alloc<AstExprTable>(Location(aloc, endLoc), copy(entry.data(), entry.size()))});
++        }
++        bool isVar = false;
++        if (lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "var" && lexer.lookahead().type == Lexeme::Name)
++        {
++            isVar = true;
++            nextLexeme();
++        }
++        Name fieldName = parseName("component field name");
++        expectAndConsume(':', "component field type");
++        AstType* fieldType = parseType();
++        expectAndConsume('=', "component field default");
++        AstExpr* defaultExpr = parseExpr();
++        if (lexer.current().type == ';')
++            nextLexeme();
++        const char* fname = fieldName.name.value ? fieldName.name.value : "";
++        Location fieldLoc(fieldStart, defaultExpr->location);
++        auto* fieldGlobal = allocator.alloc<AstExprGlobal>(fieldLoc, AstName("__waka_field"));
++        AstTypeOrPack typeArg{fieldType, nullptr};
++        auto* inst = allocator.alloc<AstExprInstantiate>(fieldLoc, fieldGlobal, copy(&typeArg, 1));
++        auto* varExpr = allocator.alloc<AstExprConstantBool>(fieldName.location, isVar);
++        auto* attrsExpr = allocator.alloc<AstExprTable>(fieldStart, copy(attrItems.data(), attrItems.size()));
++        AstExpr* callArgs[3] = {defaultExpr, varExpr, attrsExpr};
++        auto* call = allocator.alloc<AstExprCall>(fieldLoc, inst, copy(callArgs, 3), false, false, AstArray<AstTypeOrPack>{}, fieldLoc);
++        auto* key = allocator.alloc<AstExprConstantString>(fieldName.location, copy(fname, strlen(fname)), AstExprConstantString::QuoteStyle::Unquoted);
++        items.push_back({AstExprTable::Item::Kind::Record, key, call});
++        if (lexer.current().location.begin == before && !blockFollow(lexer.current()))
++            nextLexeme();
++    }
++    Location endLoc = lexer.current().location;
++    expectMatchEndAndConsume(Lexeme::ReservedEnd, start);
++    Location compLoc(start.location, endLoc);
++    const char* cname = compName.name.value ? compName.name.value : "";
++    auto* fieldsTable = allocator.alloc<AstExprTable>(compLoc, copy(items.data(), items.size()));
++    auto* nameStr = allocator.alloc<AstExprConstantString>(compName.location, copy(cname, strlen(cname)), AstExprConstantString::QuoteStyle::QuotedSimple);
++    AstExpr* compArgs[2] = {fieldsTable, nameStr};
++    auto* compCall = wakaCall("__waka_component", compLoc, copy(compArgs, 2), false);
++    AstLocal* local = pushLocal(Binding(compName, nullptr, {0, 0}));
++    recursionCounter = oldRecursionCount;
++    return allocator.alloc<AstStatLocal>(compLoc, copy(&local, 1), copy(&compCall, 1), std::optional<Location>(compName.location));
++}
++
+ // prefixexp -> NAME | '(' expr ')'
+ AstExpr* Parser::parsePrefixExpr()
+ {

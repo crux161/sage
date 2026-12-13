@@ -1,0 +1,193 @@
+--- a/Ast/include/Luau/Parser.h
++++ b/Ast/include/Luau/Parser.h
+@@ -119,6 +119,7 @@ private:
+     // laststat ::= return [explist] | break
+     AstStat* parseStat();
+     AstStat* parseWakaComponent();
++    AstStatBlock* instrumentWakaDefers(AstStatBlock* body, const Location& location, bool vararg, AstTypePack* returnType, bool topLevel);
+     AstExpr* parseWakaBlock();
+     AstExpr* parseWakaTry();
+     AstExprFunction* wakaClosure(AstStatBlock* body, const Location& location, bool vararg);
+@@ -502,6 +503,7 @@ private:
+     {
+         bool vararg;
+         AstTypePack* varargAnnotation = nullptr;
++        bool hasWakaDefer = false;
+         unsigned int loopDepth;
+ 
+         Function()
+--- a/Ast/src/Parser.cpp
++++ b/Ast/src/Parser.cpp
+@@ -367,6 +367,8 @@ bool Parser::blockFollow(const Lexeme& l)
+ AstStatBlock* Parser::parseChunk()
+ {
+     AstStatBlock* result = parseBlock();
++    if (options.wakaSyntax && functionStack.back().hasWakaDefer)
++        result = instrumentWakaDefers(result, result->location, true, nullptr, true);
+ 
+     if (lexer.current().type != Lexeme::Eof)
+         expectAndConsumeFail(Lexeme::Eof, nullptr);
+@@ -2620,6 +2622,8 @@ std::pair<AstExprFunction*, AstLocal*> Parser::parseFunctionBody(
+     auto [self, vars] = prepareFunctionArguments(start, hasself, args);
+ 
+     AstStatBlock* body = parseBlock();
++    if (options.wakaSyntax && functionStack.back().hasWakaDefer)
++        body = instrumentWakaDefers(body, Location(start, lexer.current().location), vararg, typelist, false);
+ 
+     functionStack.pop_back();
+ 
+@@ -4064,11 +4068,15 @@ AstExpr* Parser::parseWakaBlock()
+             body = allocator.alloc<AstStatBlock>(statement->location, copy({statement}));
+             if (lexer.current().type == ';') nextLexeme();
+         }
++        if (functionStack.back().hasWakaDefer)
++            body = instrumentWakaDefers(body, body->location, vararg, nullptr, false);
+         functionStack.pop_back(); restoreLocals(locals);
+         callbacks.push_back(wakaClosure(body, body->location, vararg));
+     } while (!whole && !blockFollow(lexer.current()));
+     Location location(start.location, lexer.current().location);
+     expectMatchEndAndConsume(Lexeme::ReservedEnd, start);
++    if (keyword == "defer")
++        functionStack.back().hasWakaDefer = true;
+     if (!whole && callbacks.empty()) report(location, "Concurrency block requires at least one arm");
+     const char* callee = keyword == "sync" ? "__waka_sync" : keyword == "race" ? "__waka_race" :
+         keyword == "rush" ? "__waka_rush" : keyword == "branch" ? "__waka_branch" : "__waka_defer";
+@@ -4161,6 +4169,138 @@ AstStat* Parser::parseWakaComponent()
+     return allocator.alloc<AstStatLocal>(compLoc, copy(&local, 1), copy(&compCall, 1), std::optional<Location>(compName.location));
+ }
+ 
++AstStatBlock* Parser::instrumentWakaDefers(AstStatBlock* body, const Location& location, bool vararg, AstTypePack* returnType, bool topLevel)
++{
++    std::vector<AstStat*> hoisted;
++    if (topLevel)
++    {
++        std::vector<AstStat*> kept;
++        for (AstStat* s : body->body)
++            if (auto* ta = s->as<AstStatTypeAlias>(); ta && ta->exported) hoisted.push_back(s);
++            else kept.push_back(s);
++        if (!hoisted.empty())
++            body = allocator.alloc<AstStatBlock>(body->location, copy(kept.data(), kept.size()));
++    }
++    struct Bumper : AstVisitor {
++        size_t depth;
++        explicit Bumper(size_t d) : depth(d) {}
++        bool visit(AstType*) override { return false; }
++        bool visit(AstExprLocal* n) override { n->upvalue = n->local->functionDepth < depth; return false; }
++        bool visit(AstStatLocal* n) override { for (AstExpr* v : n->values) v->visit(this); for (AstLocal* l : n->vars) l->functionDepth++; return false; }
++        bool visit(AstStatLocalFunction* n) override { n->name->functionDepth++; n->func->visit(this); return false; }
++        bool visit(AstStatFor* n) override { n->from->visit(this); n->to->visit(this); if (n->step) n->step->visit(this); n->var->functionDepth++; n->body->visit(this); return false; }
++        bool visit(AstStatForIn* n) override { for (AstExpr* v : n->values) v->visit(this); for (AstLocal* l : n->vars) l->functionDepth++; n->body->visit(this); return false; }
++        bool visit(AstStatIf* n) override { n->condition->visit(this); if (n->conditionLocal) n->conditionLocal->functionDepth++; n->thenbody->visit(this); if (n->elsebody) n->elsebody->visit(this); return false; }
++        bool visit(AstStatWhile* n) override { n->condition->visit(this); if (n->conditionLocal) n->conditionLocal->functionDepth++; n->body->visit(this); return false; }
++        bool visit(AstExprIfElse* n) override { n->condition->visit(this); if (n->conditionLocal) n->conditionLocal->functionDepth++; n->trueExpr->visit(this); n->falseExpr->visit(this); return false; }
++        bool visit(AstStatClass* n) override { if (n->localName) n->localName->functionDepth++; return true; }
++        bool visit(AstExprFunction* n) override {
++            n->functionDepth++; if (n->self) n->self->functionDepth++; for (AstLocal* a : n->args) a->functionDepth++;
++            size_t saved = depth; depth = n->functionDepth; n->body->visit(this); depth = saved; return false;
++        }
++    };
++    size_t wrapperDepth = functionStack.size();
++    Bumper bumper(wrapperDepth);
++    body->visit(&bumper);
++    auto isDeferStat = [](AstStat* s) -> AstExprCall* {
++        auto* se = s->as<AstStatExpr>(); if (!se) return nullptr;
++        auto* call = se->expr->as<AstExprCall>(); if (!call) return nullptr;
++        auto* g = call->func->as<AstExprGlobal>();
++        return (g && g->name == "__waka_defer" && g->location == call->location) ? call : nullptr;
++    };
++    std::function<void(AstStatBlock*, std::vector<AstLocal*>&, size_t)> rewriteBlock;
++    std::function<void(AstStatIf*, std::vector<AstLocal*>&, size_t)> rewriteIf = [&](AstStatIf* ifs, std::vector<AstLocal*>& scopes, size_t loopBase) {
++        rewriteBlock(ifs->thenbody, scopes, loopBase);
++        if (ifs->elsebody)
++        {
++            if (auto* eb = ifs->elsebody->as<AstStatBlock>()) rewriteBlock(eb, scopes, loopBase);
++            else if (auto* ei = ifs->elsebody->as<AstStatIf>()) rewriteIf(ei, scopes, loopBase);
++        }
++    };
++    rewriteBlock = [&](AstStatBlock* blk, std::vector<AstLocal*>& scopes, size_t loopBase) {
++        bool hasDirect = false;
++        for (AstStat* s : blk->body) if (isDeferStat(s)) { hasDirect = true; break; }
++        std::vector<AstStat*> out;
++        AstLocal* token = nullptr;
++        if (hasDirect)
++        {
++            token = allocator.alloc<AstLocal>(AstName("__waka_scope"), blk->location, nullptr, wrapperDepth, 0, nullptr, false);
++            AstExpr* enter = wakaCall("__waka_scope_enter", blk->location, AstArray<AstExpr*>{}, false);
++            out.push_back(allocator.alloc<AstStatLocal>(blk->location, copy(&token, 1), copy(&enter, 1), std::optional<Location>()));
++            scopes.push_back(token);
++        }
++        for (AstStat* s : blk->body)
++        {
++            if (auto* call = isDeferStat(s))
++            {
++                std::vector<AstExpr*> args;
++                args.push_back(allocator.alloc<AstExprLocal>(s->location, token, false));
++                args.insert(args.end(), call->args.begin(), call->args.end());
++                call->args = copy(args.data(), args.size());
++                out.push_back(s);
++            }
++            else if (auto* ret = s->as<AstStatReturn>())
++            {
++                if (!scopes.empty())
++                {
++                    AstArray<AstExpr*> vals = ret->list;
++                    for (size_t i = scopes.size(); i-- > 0;)
++                    {
++                        std::vector<AstExpr*> args;
++                        args.push_back(allocator.alloc<AstExprLocal>(ret->location, scopes[i], false));
++                        args.insert(args.end(), vals.begin(), vals.end());
++                        AstExpr* ex = wakaCall("__waka_scope_exit", ret->location, copy(args.data(), args.size()), false);
++                        vals = copy(&ex, 1);
++                    }
++                    ret->list = vals;
++                }
++                out.push_back(ret);
++            }
++            else if (s->is<AstStatBreak>() || s->is<AstStatContinue>())
++            {
++                for (size_t i = scopes.size(); i-- > loopBase;)
++                {
++                    AstExpr* tok = allocator.alloc<AstExprLocal>(s->location, scopes[i], false);
++                    AstExpr* ex = wakaCall("__waka_scope_exit", s->location, copy(&tok, 1), false);
++                    out.push_back(allocator.alloc<AstStatExpr>(s->location, ex));
++                }
++                out.push_back(s);
++            }
++            else
++            {
++                if (auto* nb = s->as<AstStatBlock>()) rewriteBlock(nb, scopes, loopBase);
++                else if (auto* ifs = s->as<AstStatIf>()) rewriteIf(ifs, scopes, loopBase);
++                else if (auto* wh = s->as<AstStatWhile>()) rewriteBlock(wh->body, scopes, scopes.size());
++                else if (auto* rp = s->as<AstStatRepeat>()) rewriteBlock(rp->body, scopes, scopes.size());
++                else if (auto* fr = s->as<AstStatFor>()) rewriteBlock(fr->body, scopes, scopes.size());
++                else if (auto* fi = s->as<AstStatForIn>()) rewriteBlock(fi->body, scopes, scopes.size());
++                out.push_back(s);
++            }
++        }
++        if (token)
++        {
++            scopes.pop_back();
++            if (blk->body.size == 0 || !isStatLast(blk->body.data[blk->body.size - 1]))
++            {
++                AstExpr* tok = allocator.alloc<AstExprLocal>(blk->location, token, false);
++                AstExpr* ex = wakaCall("__waka_scope_exit", blk->location, copy(&tok, 1), false);
++                out.push_back(allocator.alloc<AstStatExpr>(blk->location, ex));
++            }
++        }
++        if (out.size() != blk->body.size)
++            blk->body = copy(out.data(), out.size());
++    };
++    std::vector<AstLocal*> scopes;
++    rewriteBlock(body, scopes, 0);
++    auto* wrapper = allocator.alloc<AstExprFunction>(location, AstArray<AstAttr*>{}, AstArray<AstGenericType*>{},
++        AstArray<AstGenericTypePack*>{}, nullptr, AstArray<AstLocal*>{}, vararg, location,
++        body, wrapperDepth, AstName("__waka_scope"), returnType, functionStack.back().varargAnnotation);
++    AstExpr* runCall = wakaCall("__waka_scope_run", location, copy<AstExpr*>({wrapper}), vararg);
++    AstStat* retStat = allocator.alloc<AstStatReturn>(location, copy(&runCall, 1));
++    hoisted.push_back(retStat);
++    return allocator.alloc<AstStatBlock>(location, copy(hoisted.data(), hoisted.size()));
++}
++
+ // prefixexp -> NAME | '(' expr ')'
+ AstExpr* Parser::parsePrefixExpr()
+ {

@@ -521,6 +521,119 @@ target_compile_features(sage_script PUBLIC c_std_99)
 set_target_properties(sage_script PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_script PUBLIC sage_platform sage_ecs)
 
+# ---------------------------------------------------------------------------
+# M36 / Waka: Luau-based gameplay scripting runtime (waka_rt) + host tools
+# ---------------------------------------------------------------------------
+# Runtime targets (Luau.Common, Luau.VM, waka_rt) obey DR-W-0016:
+#   -fno-exceptions -fno-rtti, LUA_USE_LONGJMP=1, -ffp-contract=off.
+# Desktop host-only targets (Luau.Analysis/Compiler, sage_waka_shared, fude)
+#   build only when NOT CMAKE_CROSSCOMPILING behind C99 exception guards.
+set(LUAU_BUILD_CLI OFF CACHE BOOL "" FORCE)
+set(LUAU_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LUAU_BUILD_WEB OFF CACHE BOOL "" FORCE)
+set(LUAU_WERROR OFF CACHE BOOL "" FORCE)
+set(LUAU_EXTERN_C ON CACHE BOOL "" FORCE)
+add_subdirectory(vendor/waka/vendor/luau EXCLUDE_FROM_ALL)
+set_property(TARGET Luau.VM PROPERTY INTERFACE_COMPILE_DEFINITIONS
+    "LUA_USE_LONGJMP=1"
+    "LUA_API=$<IF:$<COMPILE_LANGUAGE:CXX>,extern \"C\",extern>")
+foreach(_luau_rt Luau.VM Luau.Common)
+    target_compile_definitions(${_luau_rt} PRIVATE LUA_USE_LONGJMP=1)
+    if(NOT MSVC)
+        target_compile_options(${_luau_rt} PRIVATE -fno-exceptions -fno-rtti -ffp-contract=off)
+    else()
+        target_compile_options(${_luau_rt} PRIVATE /GR- /EHs-c-)
+    endif()
+endforeach()
+
+add_library(waka_rt STATIC
+    vendor/waka/runtime/vm.c
+    vendor/waka/runtime/component.c
+    vendor/waka/runtime/transaction.c
+    vendor/waka/runtime/container.c
+    vendor/waka/runtime/pack.c
+    vendor/waka/runtime/sha256.c
+)
+target_include_directories(waka_rt
+    PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka/include>
+)
+target_compile_features(waka_rt PUBLIC c_std_11)
+set_target_properties(waka_rt PROPERTIES C_EXTENSIONS OFF)
+if(NOT MSVC)
+    target_compile_options(waka_rt PRIVATE -ffp-contract=off)
+endif()
+target_link_libraries(waka_rt PRIVATE Luau.VM)
+
+if(NOT CMAKE_CROSSCOMPILING)
+    foreach(_luau_host Luau.Ast Luau.Bytecode Luau.Compiler Luau.Config Luau.Analysis)
+        if(NOT MSVC)
+            target_compile_options(${_luau_host} PRIVATE -fexceptions -fno-rtti -ffp-contract=off)
+        endif()
+    endforeach()
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 20)
+        target_compile_options(Luau.Analysis PRIVATE -Wno-unused-but-set-variable)
+    endif()
+
+    add_library(sage_waka_shared SHARED
+        vendor/waka/host/services.cpp
+        vendor/waka/host/assets_digest.cpp
+        vendor/waka/query/query.cpp
+        vendor/waka/query/dialect.cpp
+        vendor/waka/bind/wakabind.cpp
+    )
+    set_target_properties(sage_waka_shared PROPERTIES
+        OUTPUT_NAME sage_waka_shared
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        CXX_VISIBILITY_PRESET hidden
+        C_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+        INSTALL_RPATH "@loader_path"
+        BUILD_WITH_INSTALL_RPATH ON
+    )
+    target_include_directories(sage_waka_shared
+        PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka/include>
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka/host
+    )
+    if(NOT MSVC)
+        target_compile_options(sage_waka_shared PRIVATE -fexceptions -fno-rtti -ffp-contract=off)
+    endif()
+    target_link_libraries(sage_waka_shared PRIVATE Luau.Analysis Luau.Compiler waka_rt)
+    if(APPLE)
+        target_link_options(sage_waka_shared PRIVATE
+            -Wl,-exported_symbol,_waka_host_compile
+            -Wl,-exported_symbol,_waka_host_analyze
+            -Wl,-exported_symbol,_waka_host_free
+            -Wl,-exported_symbol,_waka_query_create
+            -Wl,-exported_symbol,_waka_query_destroy
+            -Wl,-exported_symbol,_waka_query_check
+            -Wl,-exported_symbol,_waka_query_build
+            -Wl,-exported_symbol,_waka_bind_generate
+            -Wl,-exported_symbol,_waka_bind_output_free
+            -Wl,-exported_symbol,_waka_assets_generate_digest
+            -Wl,-exported_symbol,_waka_assets_output_free)
+    elseif(UNIX)
+        set_target_properties(sage_waka_shared PROPERTIES INSTALL_RPATH "\$ORIGIN")
+        target_link_options(sage_waka_shared PRIVATE
+            "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka/host/exports.map")
+        set_property(TARGET sage_waka_shared APPEND PROPERTY LINK_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka/host/exports.map")
+    endif()
+
+    add_executable(fude vendor/waka/fude/main.cpp)
+    set_target_properties(fude PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        INSTALL_RPATH "@executable_path/../lib"
+    )
+    if(NOT MSVC)
+        target_compile_options(fude PRIVATE -fexceptions -fno-rtti -ffp-contract=off)
+    endif()
+    target_link_libraries(fude PRIVATE sage_waka_shared waka_rt)
+endif()
+
 add_library(sage_ui STATIC src/sage_ui.c)
 target_include_directories(sage_ui PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_ui PUBLIC c_std_99)
@@ -2061,6 +2174,9 @@ if(SAGE_BUILD_TESTS)
         "$<TARGET_FILE:sage_stream>"
         "$<TARGET_FILE:sage_ai>"
         "$<TARGET_FILE:sage_script>"
+        "$<TARGET_FILE:waka_rt>"
+        "$<TARGET_FILE:Luau.VM>"
+        "$<TARGET_FILE:Luau.Common>"
         "$<TARGET_FILE:sage_ui>"
         "$<TARGET_FILE:sage_seq>"
         "$<TARGET_FILE:sage_vfx>"

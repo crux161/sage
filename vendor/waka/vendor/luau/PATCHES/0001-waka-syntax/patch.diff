@@ -1,0 +1,171 @@
+--- a/Ast/include/Luau/ParseOptions.h
++++ b/Ast/include/Luau/ParseOptions.h
+@@ -26,6 +26,7 @@
+ 
+ struct ParseOptions
+ {
++    bool wakaSyntax = false;
+     bool allowDeclarationSyntax = false;
+     bool captureComments = false;
+     std::optional<FragmentParseResumeSettings> parseFragment = std::nullopt;
+--- a/Ast/include/Luau/Parser.h
++++ b/Ast/include/Luau/Parser.h
+@@ -118,6 +118,10 @@
+     // local namelist [`=' explist]
+     // laststat ::= return [explist] | break
+     AstStat* parseStat();
++    AstExpr* parseWakaBlock();
++    AstExpr* parseWakaTry();
++    AstExprFunction* wakaClosure(AstStatBlock* body, const Location& location, bool vararg);
++    AstExpr* wakaCall(const char* name, const Location& location, const AstArray<AstExpr*>& args, bool forwardVarargs);
+ 
+     // if exp then block {elseif exp then block} [else block] end
+     AstStat* parseIf();
+@@ -496,6 +500,7 @@
+     struct Function
+     {
+         bool vararg;
++        AstTypePack* varargAnnotation = nullptr;
+         unsigned int loopDepth;
+ 
+         Function()
+--- a/Ast/src/Parser.cpp
++++ b/Ast/src/Parser.cpp
+@@ -444,6 +444,19 @@
+ // laststat ::= return [explist] | break
+ AstStat* Parser::parseStat()
+ {
++    if (options.wakaSyntax && lexer.current().type == Lexeme::Name)
++    {
++        AstName name(lexer.current().name);
++        Lexeme next = lexer.lookahead();
++        bool block = next.type == Lexeme::Name || next.type == Lexeme::ReservedEnd || next.type == Lexeme::Eof ||
++            (next.type >= Lexeme::Reserved_BEGIN && next.type <= Lexeme::Reserved_END) ||
++            next.type == Lexeme::Attribute || next.type == Lexeme::AttributeOpen;
++        if (block && (name == "sync" || name == "race" || name == "rush" || name == "branch" || name == "defer"))
++        {
++            AstExpr* call = parseWakaBlock();
++            return allocator.alloc<AstStatExpr>(call->location, call);
++        }
++    }
+     // guess the type from the token type
+     switch (lexer.current().type)
+     {
+@@ -1093,6 +1106,15 @@
+     const AstArray<AstExpr*>& args
+ )
+ {
++    if (options.wakaSyntax && (!strcmp(attributeName, "transacts") || !strcmp(attributeName, "decides") || !strcmp(attributeName, "suspends")))
++    {
++        for (const AstAttr* attr : attributes)
++            if (attr->name == attributeName)
++                report(loc, "Cannot duplicate attribute '@%s'", attributeName);
++        if (args.size)
++            report(loc, "Effect attribute '@%s' takes no arguments", attributeName);
++        return AstAttr::Type::Unknown;
++    }
+     // check if the attribute name is valid
+     std::optional<AstAttr::Type> type;
+     std::optional<AttributeArgumentsValidator> argsValidator;
+@@ -2589,6 +2611,7 @@
+ 
+     Function fun;
+     fun.vararg = vararg;
++    fun.varargAnnotation = varargAnnotation;
+ 
+     functionStack.emplace_back(fun);
+ 
+@@ -3978,9 +4001,93 @@
+     return allocator.alloc<AstExprGlobal>(name->location, name->name);
+ }
+ 
++// Waka uses existing AST nodes; closures are parsed in their own lexical scope.
++AstExprFunction* Parser::wakaClosure(AstStatBlock* body, const Location& location, bool vararg)
++{
++    return allocator.alloc<AstExprFunction>(location, AstArray<AstAttr*>{}, AstArray<AstGenericType*>{},
++        AstArray<AstGenericTypePack*>{}, nullptr, AstArray<AstLocal*>{}, vararg, location,
++        body, functionStack.size(), AstName("__waka_body"), nullptr, functionStack.back().varargAnnotation);
++}
++
++AstExpr* Parser::wakaCall(const char* name, const Location& location, const AstArray<AstExpr*>& args, bool forwardVarargs)
++{
++    std::vector<AstExpr*> arguments(args.begin(), args.end());
++    if (forwardVarargs)
++        arguments.push_back(allocator.alloc<AstExprVarargs>(location));
++    auto* global = allocator.alloc<AstExprGlobal>(location, AstName(name));
++    return allocator.alloc<AstExprCall>(location, global, copy(arguments.data(), arguments.size()), false, false,
++        AstArray<AstTypeOrPack>{}, location);
++}
++
++AstExpr* Parser::parseWakaTry()
++{
++    unsigned oldRecursionCount = recursionCounter;
++    incrementRecursionCounter("try expression");
++    Location start = lexer.current().location;
++    nextLexeme();
++    unsigned locals = saveLocals();
++    bool vararg = functionStack.back().vararg;
++    Function fun; fun.vararg = vararg; fun.varargAnnotation = functionStack.back().varargAnnotation; functionStack.push_back(fun);
++    AstExpr* expression = parsePrimaryExpr(false);
++    if (!expression->is<AstExprCall>())
++        report(expression->location, "try requires a function call");
++    auto* statement = allocator.alloc<AstStatReturn>(expression->location, copy({expression}));
++    auto* body = allocator.alloc<AstStatBlock>(expression->location, copy<AstStat*>({statement}));
++    functionStack.pop_back(); restoreLocals(locals);
++    Location location(start, expression->location);
++    auto* closure = wakaClosure(body, location, vararg);
++    recursionCounter = oldRecursionCount;
++    return wakaCall("__waka_try", location, copy<AstExpr*>({closure}), vararg);
++}
++
++AstExpr* Parser::parseWakaBlock()
++{
++    unsigned oldRecursionCount = recursionCounter;
++    incrementRecursionCounter("Waka block");
++    Lexeme start = lexer.current(); AstName keyword(start.name);
++    bool whole = keyword == "defer" || keyword == "branch";
++    bool vararg = functionStack.back().vararg;
++    nextLexeme();
++    std::vector<AstExpr*> callbacks;
++    do
++    {
++        if (!whole && blockFollow(lexer.current())) break;
++        unsigned locals = saveLocals();
++        Function fun; fun.vararg = vararg; fun.varargAnnotation = functionStack.back().varargAnnotation; functionStack.push_back(fun);
++        AstStatBlock* body;
++        if (whole) body = parseBlock();
++        else
++        {
++            AstStat* statement = parseStat();
++            body = allocator.alloc<AstStatBlock>(statement->location, copy({statement}));
++            if (lexer.current().type == ';') nextLexeme();
++        }
++        functionStack.pop_back(); restoreLocals(locals);
++        callbacks.push_back(wakaClosure(body, body->location, vararg));
++    } while (!whole && !blockFollow(lexer.current()));
++    Location location(start.location, lexer.current().location);
++    expectMatchEndAndConsume(Lexeme::ReservedEnd, start);
++    if (!whole && callbacks.empty()) report(location, "Concurrency block requires at least one arm");
++    const char* callee = keyword == "sync" ? "__waka_sync" : keyword == "race" ? "__waka_race" :
++        keyword == "rush" ? "__waka_rush" : keyword == "branch" ? "__waka_branch" : "__waka_defer";
++    AstExpr* argument;
++    if (whole) argument = callbacks.front();
++    else
++    {
++        std::vector<AstExprTable::Item> items;
++        for (AstExpr* callback : callbacks) items.push_back({AstExprTable::Item::Kind::List, nullptr, callback});
++        argument = allocator.alloc<AstExprTable>(location, copy(items.data(), items.size()));
++    }
++    recursionCounter = oldRecursionCount;
++    return wakaCall(callee, location, copy({argument}), vararg);
++}
++
+ // prefixexp -> NAME | '(' expr ')'
+ AstExpr* Parser::parsePrefixExpr()
+ {
++    if (options.wakaSyntax && lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "try" &&
++        lexer.lookahead().type == Lexeme::Name)
++        return parseWakaTry();
+     if (lexer.current().type == '(')
+     {
+         Position start = lexer.current().location.begin;

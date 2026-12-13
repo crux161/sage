@@ -1,0 +1,35 @@
+{
+  "native_medians": {
+    "luau.load_ns": 730.0,
+    "luau.compile_load_ns": 8120.0,
+    "luau.mission_ns_per_native": 15.6,
+    "luau.incremental_bytes_per_fiber": 511.0,
+    "luau.wake_ns_per_fiber": 31.25,
+    "m11.preallocated_vm_bytes": 474424.0,
+    "m11.preallocated_bytes_per_fiber": 14064.0,
+    "m11.compile_load_ns": 2130.0,
+    "m11.mission_ns_per_native": 125.2,
+    "m11.wake_ns_per_fiber": 31.25
+  },
+  "host_dlopen_ns_samples": [
+    634625,
+    599916,
+    577708,
+    611083,
+    640708,
+    596500,
+    555375,
+    582333,
+    546334
+  ],
+  "host_dlopen_ns_median": 596500,
+  "sizes_bytes": {
+    "build/libwaka_rt.a": 2696,
+    "build/libm11_baseline.a": 60360,
+    "build/vendor/luau/libLuau.VM.a": 478288,
+    "build/vendor/luau/libLuau.Common.a": 14184,
+    "build/vendor/luau/libLuau.Compiler.a": 777152,
+    "build/vendor/luau/libLuau.Analysis.a": 28042792,
+    "build/libwaka_host.dylib": 6045696
+  }
+}

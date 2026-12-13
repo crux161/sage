@@ -2757,23 +2757,28 @@ recoverable previous or new save, and unloaded-cell changes survive return.
 
 **Dependencies:** S4/S5, M34/M35.
 
-> **Proposed answer: Waka** (和歌, compiler *fude* 筆), tracked in its own
-> Apache-2.0 repository (`waka/`, sibling to this one; see its `SEED.md`).
-> Waka is a Luau dialect adding structured concurrency (`sync`/`race`/`rush`/
-> `branch`) and effect-checked transactions. Its components compile to S4
-> `SCHM`/`META` schemas, and its engine bindings are generated from
-> `.wakabind` declarations against the C99 headers. SAGE would vendor it like
-> `eshi`/`libsumi` as `sage_waka` (runtime) and `libsage_waka_shared`
-> (host-only fude, shipped in the SDK zip). Its W0 spike is this milestone's
-> evaluation gate: Luau under `-fno-exceptions -fno-rtti`, `SageAllocator`,
-> KUMO `relibc`, and a benchmark against M11 `sage_script`. The proposal is
-> not adopted until that spike's decision record lands here.
+> **Proposed answer (adoption review pending): Waka** (和歌, compiler *fude* 筆),
+> tracked in [DR-W-0001-waka-adoption.md](decisions/DR-W-0001-waka-adoption.md)
+> with retained W0 evaluation evidence in [docs/evidence/W0/README.md](evidence/W0/README.md).
+> Waka is a Luau dialect (vendored in `vendor/waka/`) whose implementation plan
+> is maintained in [`waka/ROADMAP.md`](../../waka/ROADMAP.md), with the design
+> contract in [`waka/SEED.md`](../../waka/SEED.md).
+> Per `DR-W-0016`, the runtime (`Luau.VM`, `Luau.Common`, `waka_rt`, `sage_waka`)
+> remains strictly exception-free (`-fno-exceptions -fno-rtti`,
+> `LUA_USE_LONGJMP=1`, `-ffp-contract=off`). Desktop-only compiler/analyzer
+> targets (`libsage_waka_shared`, `fude`) may use `-fexceptions` behind guarded
+> C99 APIs and never link into shipping bytecode-only or cross-built runtime
+> profiles. KUMO development integration is nonblocking; qualification claims
+> remain limited to recorded evidence. M11 `sage_script` remains supported
+> alongside `sage_waka` until adoption sign-off and parity retirement are
+> completed.
 
-- [ ] Decide and document the supported scripting language. Evaluate Lua or
-  Luau against the existing VM for portability, allocator control, debugging,
-  ecosystem and license fit; no assumption that Lua is already implemented.
-  Provide modules, typed host bindings, diagnostics, debugger/source maps,
-  instruction/memory limits and deliberate hot-reload state migration.
+- [ ] Decide and document the supported scripting-language direction:
+  Waka adoption record ([DR-W-0001-waka-adoption.md](decisions/DR-W-0001-waka-adoption.md))
+  and W0 evidence index landed; pending outside review and hosted CI sign-off.
+- [ ] Deliver modules, typed host bindings, diagnostics, debugger/source maps,
+  instruction/memory limits and deliberate hot-reload state migration,
+  following Waka's implementation milestones.
 - [ ] Typed graph assets, stable node/pin identity, subgraphs/functions,
   validation, versioning and compiler diagnostics. Share editing/schema services
   across domains, but keep gameplay, materials, animation, audio and VFX execution
