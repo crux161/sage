@@ -1673,6 +1673,35 @@
       ]
     },
     {
+      "id": "sage_content_build.host",
+      "owner": "sage_pack_lib",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows"
+      ],
+      "source": [
+        "tools/sage_build.py",
+        "src/sage_pack_lib.cpp"
+      ],
+      "tests": [
+        "sage_m34_test",
+        "sage_m34_build_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "pinned host tool bundle and declared static-glTF/content fixtures; no runtime target-device qualification"
+      },
+      "gaps": [
+        "Two physical clean machines and Linux/Windows/remote-filesystem qualification remain open.",
+        "Shared filesystem shards only; no cloud transport or execution daemon. Static mesh policies reject skins, animation and morphs.",
+        "No universal byte identity across OS/dynamic libraries, compiler/codec versions or CPU floating-point environments."
+      ]
+    },
+    {
       "id": "sage_author.host",
       "owner": "sage_author",
       "implementation_state": "integrated",

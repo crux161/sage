@@ -248,6 +248,28 @@ SageResult sage_pack_add_probe(SagePackContext* ctx,
                                const char* vpath,
                                const char* spec_path);
 
+/* M34 host build services. Explicit GUIDs survive virtual-path renames and are
+ * also used by the Waka digest. Setting units scales static glTF mesh positions
+ * into meters; axes remain glTF RH/Y-up, material indices/factors are preserved.
+ * Skins, animation and morph targets require a separate adapter and are rejected.
+ * Call setters after registration. Zero GUIDs and nonpositive/nonfinite scales
+ * fail. Existing registration APIs retain vpath-derived GUIDs by default. */
+SageResult sage_pack_set_asset_guid(SagePackContext* ctx, const char* vpath,
+                                    uint64_t guid_lo, uint64_t guid_hi);
+SageResult sage_pack_set_mesh_units(SagePackContext* ctx, const char* vpath,
+                                    float units_to_meters);
+SageResult sage_pack_add_shader_binary(SagePackContext* ctx, const char* vpath,
+                                       const char* stage, const char* spirv_path,
+                                       const char* glsl330_path, const char* essl310_path);
+
+/* Imports flat cooked entries, preserving types, GUIDs and both payload streams.
+ * Requires a complete non-patch SAGEPAK2 with a TRG2 trailer. Validates bounds,
+ * stream sizes, codecs, chunk checksums, path hashes and entry content hashes.
+ * Decoded payload is limited to 1 GiB per archive. Registration is transactional.
+ * Shared caches are trusted build infrastructure, not an authentication boundary. */
+SageResult sage_pack_add_cooked(SagePackContext* ctx, const char* pack_path);
+SageResult sage_pack_validate(const char* pack_path);
+
 /*
  * Incrementally cooks any dirty entries (reusing cache_dir hits) and writes a
  * complete SAGEPAK2 archive to `output_pack_path`. If `optional_patch_base_path`

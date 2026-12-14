@@ -71,6 +71,8 @@ namespace {
 
 enum class EntryKind {
     Shader,
+    ShaderBinary, /* M34: SPIR-V compiled by a bounded host worker. */
+    Cooked,       /* M34: validated derived artifact, no importer execution. */
     Texture,
     Mesh,
     ColliderMesh,
@@ -102,6 +104,10 @@ struct RegisteredEntry {
     SagePackCompression preferred_codec = SAGE_PACK_COMP_ZSTD;
     bool phys_raw_no_compress = false;
 
+    SageGuid guid{}; /* Zero means legacy vpath-derived identity. */
+    float units_to_meters = 1.0f;
+    std::vector<uint8_t> raw_phys;
+
     /* Kind-specific inputs */
     std::string stage;
     std::string src_a;
@@ -132,6 +138,7 @@ struct CookedEntry {
     std::vector<uint8_t> phys;
     uint64_t content_xxh64 = 0u;
     uint64_t base_xxh64 = 0u;
+    SageGuid guid{};
 };
 
 static uint64_t pack_xxh64(const void* data, size_t size) {
@@ -329,6 +336,13 @@ static uint64_t compute_entry_fingerprint(const RegisteredEntry& e, const std::s
     std::set<std::string> visited;
 
     switch (e.kind) {
+        case EntryKind::ShaderBinary:
+            deps.push_back(e.src_a);
+            deps.push_back(e.src_b);
+            deps.push_back(e.src_c);
+            break;
+        case EntryKind::Cooked:
+            break;
         case EntryKind::Shader:
             collect_shader_includes(e.src_a, visited, deps);
             collect_shader_includes(e.src_b, visited, deps);
@@ -377,6 +391,7 @@ static uint64_t compute_entry_fingerprint(const RegisteredEntry& e, const std::s
     uint32_t type_u = (uint32_t)e.type;
     XXH64_update(st, &kind_u, sizeof(kind_u));
     XXH64_update(st, &type_u, sizeof(type_u));
+    XXH64_update(st, &e.units_to_meters, sizeof(e.units_to_meters));
     XXH64_update(st, e.vpath.data(), e.vpath.size());
     XXH64_update(st, e.stage.data(), e.stage.size());
     if (e.kind == EntryKind::MeshRaw) {
@@ -992,7 +1007,7 @@ static bool pack_mesh_cook_raw(std::vector<SageMeshVertex>& raw_verts,
 static bool pack_mesh_v2(const std::string& gltf_path,
                          std::vector<uint8_t>& out_virt,
                          std::vector<uint8_t>& out_phys,
-                         const PackDiagSink& diag) {
+                         const PackDiagSink& diag, float units_to_meters = 1.0f) {
     if (str_ends_with_ci(gltf_path, ".obj")) {
         std::vector<SageMeshVertex> verts;
         std::vector<uint32_t> indices;
@@ -1032,6 +1047,21 @@ static bool pack_mesh_v2(const std::string& gltf_path,
         return false;
     }
 
+    if (cgltf_validate(data) != cgltf_result_success || data->skins_count || data->animations_count) {
+        cgltf_free(data);
+        diag.emit(SAGE_PACK_LOG_ERROR, gltf_path.c_str(), 0u,
+                  "invalid glTF or unsupported skeleton/animation; static mesh import requires an explicit adapter");
+        return false;
+    }
+    for (cgltf_size m = 0; m < data->meshes_count; ++m) {
+        for (cgltf_size p = 0; p < data->meshes[m].primitives_count; ++p) {
+            if (data->meshes[m].primitives[p].targets_count) {
+                cgltf_free(data);
+                diag.emit(SAGE_PACK_LOG_ERROR, gltf_path.c_str(), 0u, "morph targets require an explicit adapter");
+                return false;
+            }
+        }
+    }
     std::vector<SageMeshVertex> raw_verts;
     std::vector<uint32_t> raw_indices;
     std::vector<RawSubmesh> raw_submeshes;
@@ -1076,6 +1106,12 @@ static bool pack_mesh_v2(const std::string& gltf_path,
             for (cgltf_size i = 0; i < pos_acc->count; ++i) {
                 SageMeshVertex v = {};
                 cgltf_accessor_read_float(pos_acc, i, v.position, 3);
+                for (int k = 0; k < 3; ++k) v.position[k] *= units_to_meters;
+                if (!std::isfinite(v.position[0]) || !std::isfinite(v.position[1]) || !std::isfinite(v.position[2])) {
+                    cgltf_free(data);
+                    diag.emit(SAGE_PACK_LOG_ERROR, gltf_path.c_str(), 0u, "nonfinite or overflowing mesh position");
+                    return false;
+                }
                 if (norm_acc && i < norm_acc->count) cgltf_accessor_read_float(norm_acc, i, v.normal, 3);
                 else v.normal[2] = 1.0f;
                 if (uv_acc && i < uv_acc->count) cgltf_accessor_read_float(uv_acc, i, v.uv, 2);
@@ -3277,6 +3313,15 @@ static bool cook_single_entry(const RegisteredEntry& reg,
     out.type = reg.type;
     out.preferred_codec = reg.preferred_codec;
     out.phys_raw_no_compress = reg.phys_raw_no_compress;
+    out.guid = reg.guid;
+    if (reg.kind == EntryKind::Cooked) {
+        out.virt = reg.raw_schema;
+        out.phys = reg.raw_phys;
+        out.content_xxh64 = compute_content_hash(out.virt, out.phys);
+        out.from_cache = true;
+        apply_schema_strip(out, strip_meta);
+        return true;
+    }
 
     uint64_t fp = compute_entry_fingerprint(reg, glslc_bin);
     if (try_load_cache(cache_dir, out.path_hash, fp, out.virt, out.phys)) {
@@ -3288,6 +3333,30 @@ static bool cook_single_entry(const RegisteredEntry& reg,
 
     bool ok = false;
     switch (reg.kind) {
+        case EntryKind::Cooked: break; /* handled above */
+        case EntryKind::ShaderBinary: {
+            std::vector<uint8_t> spv, g330, e310;
+            ok = read_file_bytes(reg.src_a, spv) && spv.size() >= 20u && spv.size() % 4u == 0u;
+            uint32_t magic = 0;
+            if (ok) std::memcpy(&magic, spv.data(), 4u);
+            ok = ok && magic == 0x07230203u;
+            if (reg.src_b != "-" && !reg.src_b.empty()) ok = read_file_bytes(reg.src_b, g330) && ok;
+            if (reg.src_c != "-" && !reg.src_c.empty()) ok = read_file_bytes(reg.src_c, e310) && ok;
+            if (!g330.empty()) g330.push_back(0u);
+            if (!e310.empty()) e310.push_back(0u);
+            SageShaderAssetHeader h = {};
+            h.stage = reg.stage == "vert" ? SAGE_GPU_STAGE_VERTEX :
+                      reg.stage == "frag" ? SAGE_GPU_STAGE_FRAGMENT : SAGE_GPU_STAGE_COMPUTE;
+            h.flags = 1u; h.spirv_bytes = (uint32_t)spv.size();
+            h.glsl330_bytes = (uint32_t)g330.size(); h.essl310_bytes = (uint32_t)e310.size();
+            if (ok) {
+                append_bytes(out.virt, &h, sizeof(h));
+                append_bytes(out.virt, spv.data(), spv.size());
+                append_bytes(out.virt, g330.data(), g330.size());
+                append_bytes(out.virt, e310.data(), e310.size());
+            } else diag.emit(SAGE_PACK_LOG_ERROR, reg.src_a.c_str(), 0u, "invalid compiled shader inputs");
+            break;
+        }
         case EntryKind::Shader:
             ok = pack_shader(glslc_bin, reg.stage, reg.src_a, reg.src_b, reg.src_c, out.virt, diag);
             break;
@@ -3295,7 +3364,7 @@ static bool cook_single_entry(const RegisteredEntry& reg,
             ok = pack_texture_v2(reg.src_a, out.virt, out.phys, diag);
             break;
         case EntryKind::Mesh:
-            ok = pack_mesh_v2(reg.src_a, out.virt, out.phys, diag);
+            ok = pack_mesh_v2(reg.src_a, out.virt, out.phys, diag, reg.units_to_meters);
             break;
         case EntryKind::ColliderMesh:
             ok = pack_collider_mesh(reg.src_a, out.virt, diag);
@@ -3575,9 +3644,8 @@ static SageResult write_sagepak2_file(const std::string& output_path,
     std::vector<uint8_t> trailer;
     if (write_trailer && !items.empty()) {
         /* S3 cold trailer v2 ("TRG2"): string offsets + pool followed by a
-         * persistent per-entry GUID table. GUIDs are deterministic from the
-         * vpath (sage_guid_from_name(vpath, 0)) so rebuilds and source-file
-         * moves keep scene/material links stable; readers prefer the stored
+         * persistent per-entry GUID table. M34 explicit IDs survive virtual
+         * renames; legacy registrations derive IDs from the vpath. Readers prefer the stored
          * table over any derived fallback. Legacy offset-only trailers stay
          * readable (their first u32 is always 0, never the magic). */
         std::vector<uint32_t> str_offs(items.size());
@@ -3598,8 +3666,10 @@ static SageResult write_sagepak2_file(const std::string& output_path,
         append_bytes(trailer, pool.data(), pool.size());
         for (size_t i = 0u; i < items.size(); ++i) {
             const std::string& vp = items[i].vpath;
-            uint64_t lo = (uint64_t)XXH64(vp.data(), vp.size(), 0u);
-            uint64_t hi = (uint64_t)XXH64(vp.data(), vp.size(), 0x5A6E67756964ull);
+            const SageGuid g = (items[i].guid.lo || items[i].guid.hi)
+                ? items[i].guid : sage_guid_from_name(vp.c_str(), 0u);
+            uint64_t lo = g.lo;
+            uint64_t hi = g.hi;
             append_bytes(trailer, &lo, sizeof(lo));
             append_bytes(trailer, &hi, sizeof(hi));
         }
@@ -3658,6 +3728,115 @@ static SageResult write_sagepak2_file(const std::string& output_path,
     return SAGE_OK;
 }
 
+/* M34: strict reader for derived artifacts. Never reinterpret an untrusted
+ * offset as an aligned pointer, and bound every allocation before decoding. */
+static bool read_cooked_archive(const char* path, std::vector<RegisteredEntry>& out) {
+    std::vector<uint8_t> file;
+    std::error_code size_error;
+    if (!path || fs::file_size(path, size_error) > (1ull << 30) || size_error) return false;
+    if (!path || !read_file_bytes(path, file) || file.size() < sizeof(SagePack2Header)) return false;
+    auto range = [&](uint64_t off, uint64_t n) { return off <= file.size() && n <= file.size() - off; };
+    SagePack2Header h{};
+    std::memcpy(&h, file.data(), sizeof(h));
+    const uint64_t toc_size = uint64_t(h.entry_count) * (8u + sizeof(SagePack2Entry)) +
+                              uint64_t(h.chunk_count) * sizeof(SagePack2Chunk);
+    if (std::memcmp(h.magic, SAGE_PACK2_MAGIC, 8u) || h.version != 2u ||
+        h.flags != SAGE_PACK2_FLAG_HAS_TRAILER || h.total_size != file.size() ||
+        h.page_alignment != SAGE_PACK2_PAGE_ALIGN || h.toc_offset != sizeof(h) ||
+        !h.entry_count || h.toc_bytes != toc_size || !range(h.toc_offset, toc_size) ||
+        !range(h.trailer_offset, h.trailer_bytes) ||
+        h.trailer_offset < uint64_t(h.toc_offset) + toc_size ||
+        h.trailer_offset + h.trailer_bytes != file.size()) return false;
+    const uint8_t* t = file.data() + h.trailer_offset;
+    auto u32 = [](const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4u); return v; };
+    const uint64_t prefix = 12ull + uint64_t(h.entry_count) * 4u;
+    if (h.trailer_bytes < prefix || u32(t) != 0x32475254u || u32(t + 4) != h.entry_count) return false;
+    uint32_t guid_off = u32(t + 8u + size_t(h.entry_count) * 4u);
+    if (guid_off < prefix || uint64_t(guid_off) + uint64_t(h.entry_count) * 16u != h.trailer_bytes) return false;
+    const uint8_t* hashes = file.data() + h.toc_offset;
+    const uint8_t* entries = hashes + size_t(h.entry_count) * 8u;
+    const uint8_t* chunks = entries + size_t(h.entry_count) * sizeof(SagePack2Entry);
+    if (pack_xxh64(entries, size_t(h.entry_count) * sizeof(SagePack2Entry)) != h.archive_id) return false;
+    uint64_t decoded = 0u, prev_hash = 0u;
+    uint32_t used_chunks = 0u;
+    std::set<std::pair<uint64_t, uint64_t>> identities;
+    std::vector<RegisteredEntry> result;
+    const uint64_t data_start = (uint64_t(h.toc_offset) + toc_size + 4095u) & ~uint64_t(4095u);
+    if (h.trailer_offset < data_start) return false;
+    uint64_t last_end = data_start;
+    for (uint32_t i = 0; i < h.entry_count; ++i) {
+        uint64_t hash;
+        SagePack2Entry e{};
+        std::memcpy(&hash, hashes + size_t(i) * 8u, 8u);
+        std::memcpy(&e, entries + size_t(i) * sizeof(e), sizeof(e));
+        uint32_t so = u32(t + 8u + size_t(i) * 4u);
+        if ((i && hash <= prev_hash) || so >= guid_off - prefix ||
+            (e.flags & ~SAGE_PACK2_ENTRY_HAS_PHYSICAL) || e.base_xxh64 ||
+            bool(e.flags & SAGE_PACK2_ENTRY_HAS_PHYSICAL) != bool(e.phys_size)) return false;
+        prev_hash = hash;
+        const char* name = reinterpret_cast<const char*>(t + prefix + so);
+        const char* nul = static_cast<const char*>(std::memchr(name, 0, size_t(guid_off - prefix - so)));
+        if (!nul) return false;
+        RegisteredEntry r;
+        r.kind = EntryKind::Cooked;
+        r.vpath.assign(name, nul);
+        if (r.vpath.empty() || r.vpath.size() >= SAGE_ASSET_PATH_CAPACITY || r.vpath != normalize_vpath(r.vpath.c_str()) ||
+            pack_xxh64_str(r.vpath) != hash) return false;
+        std::memcpy(&r.guid.lo, t + guid_off + size_t(i) * 16u, 8u);
+        std::memcpy(&r.guid.hi, t + guid_off + size_t(i) * 16u + 8u, 8u);
+        if ((!r.guid.lo && !r.guid.hi) || !identities.insert({r.guid.lo, r.guid.hi}).second) return false;
+        if (e.asset_type > SAGE_ASSET_SCRIPT) return false;
+        r.type = static_cast<SageAssetType>(e.asset_type);
+        r.preferred_codec = (r.type == SAGE_ASSET_MESH || r.type == SAGE_ASSET_COLLIDER)
+            ? SAGE_PACK_COMP_LZ4 : SAGE_PACK_COMP_ZSTD;
+        r.phys_raw_no_compress = r.type == SAGE_ASSET_SUBPACK || r.type == SAGE_ASSET_VOLUME;
+        if (r.phys_raw_no_compress) r.preferred_codec = SAGE_PACK_COMP_NONE;
+        decoded += uint64_t(e.virt_size) + e.phys_size;
+        if (decoded > (1ull << 30)) return false;
+        auto stream = [&](uint32_t first, uint32_t count, uint32_t size, bool physical,
+                          std::vector<uint8_t>& dst) {
+            if (first != used_chunks || first > h.chunk_count || count > h.chunk_count - first ||
+                bool(count) != bool(size)) return false;
+            dst.resize(size);
+            size_t off = 0;
+            for (uint32_t c = 0; c < count; ++c) {
+                SagePack2Chunk ch{};
+                std::memcpy(&ch, chunks + size_t(first + c) * sizeof(ch), sizeof(ch));
+                if (!ch.uncompressed_size || ch.uncompressed_size > size - off ||
+                    ch.flags != (physical ? SAGE_PACK2_CHUNK_PHYSICAL : 0u) ||
+                    !range(ch.file_offset, ch.compressed_size) || ch.file_offset < last_end ||
+                    ch.file_offset % (physical ? SAGE_PACK2_PAGE_ALIGN : 16u) != 0u ||
+                    ch.file_offset + ch.compressed_size > h.trailer_offset ||
+                    ch.compressed_size > INT32_MAX || ch.uncompressed_size > INT32_MAX) return false;
+                const uint8_t* src = file.data() + ch.file_offset;
+                uint8_t* dest = dst.data() + off;
+                if (ch.codec == SAGE_PACK_COMP_NONE) {
+                    if (ch.compressed_size != ch.uncompressed_size) return false;
+                    std::memcpy(dest, src, ch.uncompressed_size);
+                } else if (ch.codec == SAGE_PACK_COMP_LZ4) {
+                    if (LZ4_decompress_safe(reinterpret_cast<const char*>(src), reinterpret_cast<char*>(dest),
+                        int(ch.compressed_size), int(ch.uncompressed_size)) != int(ch.uncompressed_size)) return false;
+                } else if (ch.codec == SAGE_PACK_COMP_ZSTD) {
+                    size_t n = sage_zstd_host_decompress(dest, ch.uncompressed_size, src, ch.compressed_size);
+                    if (sage_zstd_host_is_error(n) || n != ch.uncompressed_size) return false;
+                } else return false;
+                if (pack_xxh32(dest, ch.uncompressed_size) != ch.xxh32) return false;
+                off += ch.uncompressed_size;
+                last_end = ch.file_offset + ch.compressed_size;
+            }
+            used_chunks += count;
+            return off == size;
+        };
+        if (!stream(e.first_virt_chunk, e.virt_chunk_count, e.virt_size, false, r.raw_schema) ||
+            !stream(e.first_phys_chunk, e.phys_chunk_count, e.phys_size, true, r.raw_phys) ||
+            compute_content_hash(r.raw_schema, r.raw_phys) != e.content_xxh64) return false;
+        result.push_back(std::move(r));
+    }
+    if (used_chunks != h.chunk_count) return false;
+    out = std::move(result);
+    return true;
+}
+
 } // namespace
 
 struct SagePackContext {
@@ -3704,6 +3883,47 @@ void sage_pack_context_destroy(SagePackContext* ctx) {
 
 void sage_pack_context_clear(SagePackContext* ctx) {
     if (ctx) ctx->entries.clear();
+}
+
+SageResult sage_pack_set_asset_guid(SagePackContext* ctx, const char* vpath, uint64_t lo, uint64_t hi) {
+    if (!ctx || !vpath || (!lo && !hi)) return SAGE_ERR_ARGUMENT;
+    for (auto& e : ctx->entries) if (e.vpath == normalize_vpath(vpath)) {
+        e.guid.lo = lo; e.guid.hi = hi;
+        return SAGE_OK;
+    }
+    return SAGE_ERR_NOT_FOUND;
+}
+
+SageResult sage_pack_set_mesh_units(SagePackContext* ctx, const char* vpath, float scale) {
+    if (!ctx || !vpath || !std::isfinite(scale) || scale <= 0.0f) return SAGE_ERR_ARGUMENT;
+    for (auto& e : ctx->entries) if (e.vpath == normalize_vpath(vpath) && e.kind == EntryKind::Mesh) {
+        if (!str_ends_with_ci(e.src_a, ".gltf") && !str_ends_with_ci(e.src_a, ".glb")) return SAGE_ERR_UNSUPPORTED;
+        e.units_to_meters = scale;
+        return SAGE_OK;
+    }
+    return SAGE_ERR_NOT_FOUND;
+}
+
+SageResult sage_pack_add_shader_binary(SagePackContext* ctx, const char* vpath, const char* stage,
+                                       const char* spv, const char* gl330, const char* es310) {
+    if (!stage || (std::strcmp(stage, "vert") && std::strcmp(stage, "frag") &&
+                   std::strcmp(stage, "comp") && std::strcmp(stage, "comp_rq"))) return SAGE_ERR_ARGUMENT;
+    SageResult res = sage_pack_add_shader(ctx, vpath, stage, spv, gl330, es310);
+    if (res == SAGE_OK) ctx->entries.back().kind = EntryKind::ShaderBinary;
+    return res;
+}
+
+SageResult sage_pack_add_cooked(SagePackContext* ctx, const char* path) {
+    if (!ctx || !path) return SAGE_ERR_ARGUMENT;
+    std::vector<RegisteredEntry> loaded;
+    if (!read_cooked_archive(path, loaded)) return SAGE_ERR_ARGUMENT;
+    for (auto& e : loaded) ctx->entries.push_back(std::move(e));
+    return SAGE_OK;
+}
+
+SageResult sage_pack_validate(const char* path) {
+    std::vector<RegisteredEntry> loaded;
+    return read_cooked_archive(path, loaded) ? SAGE_OK : SAGE_ERR_ARGUMENT;
 }
 
 SageResult sage_pack_add_shader(SagePackContext* ctx,
@@ -3965,7 +4185,7 @@ SageResult sage_pack_write_waka_assets_digest(const SagePackContext* ctx,
     std::vector<WakaAssetEntry> entries;
     entries.reserve(ctx->entries.size());
     for (const auto& e : ctx->entries) {
-        SageGuid g = sage_guid_from_name(e.vpath.c_str(), 0u);
+        SageGuid g = (e.guid.lo || e.guid.hi) ? e.guid : sage_guid_from_name(e.vpath.c_str(), 0u);
         WakaAssetEntry wa{};
         wa.virtual_path = e.vpath.c_str();
         wa.asset_type = static_cast<WakaAssetType>(e.type);
@@ -4157,6 +4377,13 @@ static SageResult run_cook_and_pack(SagePackContext* ctx,
         return SAGE_ERR_ARGUMENT;
     }
 
+    std::set<uint64_t> paths;
+    std::set<std::pair<uint64_t, uint64_t>> guids;
+    for (const auto& e : ctx->entries) {
+        SageGuid g = (e.guid.lo || e.guid.hi) ? e.guid : sage_guid_from_name(e.vpath.c_str(), 0u);
+        if (!paths.insert(pack_xxh64_str(e.vpath)).second || !guids.insert({g.lo, g.hi}).second)
+            return SAGE_ERR_ARGUMENT;
+    }
     std::mutex cb_mtx;
     PackDiagSink diag{ ctx->diag_fn, ctx->diag_ud, &cb_mtx };
 

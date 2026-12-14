@@ -2062,6 +2062,10 @@ if(SAGE_BUILD_TESTS)
     endif()
 
     if(TARGET sage_pack_lib)
+        add_executable(sage_m34_test tests/sage_m34_test.cpp)
+        target_compile_features(sage_m34_test PRIVATE cxx_std_17)
+        target_link_libraries(sage_m34_test PRIVATE sage_pack_lib sage_asset)
+        add_test(NAME sage_m34_test COMMAND sage_m34_test "${CMAKE_CURRENT_BINARY_DIR}")
         add_executable(sage_pack_lib_test tests/sage_pack_lib_test.cpp)
         target_compile_features(sage_pack_lib_test PRIVATE cxx_std_17)
         target_link_libraries(sage_pack_lib_test PRIVATE sage_pack_lib sage_asset)
@@ -2182,6 +2186,10 @@ if(SAGE_BUILD_TESTS)
 
         find_package(Python3 COMPONENTS Interpreter QUIET)
         if(Python3_Interpreter_FOUND)
+            add_test(NAME sage_m34_build_test
+                COMMAND "${CMAKE_COMMAND}" -E env "SAGE_PACK_EXE=$<TARGET_FILE:sage_pack>"
+                    "${Python3_EXECUTABLE}" -B -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}/tests" -p test_sage_build.py)
+            set_tests_properties(sage_m34_build_test PROPERTIES TIMEOUT 180)
             add_test(NAME sage_qualification_policy_test
                 COMMAND "${Python3_EXECUTABLE}" -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}/tests" -p test_sage_qualify.py)
         endif()
@@ -2578,6 +2586,7 @@ install(TARGETS ${SAGE_EXPORT_TARGETS}
 )
 if(TARGET sage_pack)
     install(TARGETS sage_pack RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    install(PROGRAMS tools/sage_build.py DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 if(TARGET sage_player)
     install(TARGETS sage_player RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
@@ -2612,6 +2621,9 @@ install(FILES vendor/README.md
     RENAME "THIRD_PARTY_NOTICES.md"
 )
 install(FILES docs/ASSET_PACK_V2.md
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/sage/format-spec"
+)
+install(FILES docs/M34_CONTENT_BUILDS.md
     DESTINATION "${CMAKE_INSTALL_DATADIR}/sage/format-spec"
 )
 

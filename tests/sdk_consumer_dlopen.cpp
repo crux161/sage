@@ -107,6 +107,11 @@ int main(int argc, char** argv) {
     auto fn_ecreate = reinterpret_cast<EntityCreateFn>(dlsym(h_engine, "sage_ecs_entity_create"));
     auto fn_pcreate = reinterpret_cast<PackCreateFn>(dlsym(h_pack, "sage_pack_context_create"));
     auto fn_pdestroy = reinterpret_cast<PackDestroyFn>(dlsym(h_pack, "sage_pack_context_destroy"));
+    auto pack_guid_symbol = dlsym(h_pack, "sage_pack_set_asset_guid");
+    auto pack_units_symbol = dlsym(h_pack, "sage_pack_set_mesh_units");
+    auto pack_cooked_symbol = dlsym(h_pack, "sage_pack_add_cooked");
+    auto pack_validate_symbol = dlsym(h_pack, "sage_pack_validate");
+    auto pack_shader_binary_symbol = dlsym(h_pack, "sage_pack_add_shader_binary");
     auto trace_create_symbol = dlsym(h_engine, "sage_trace_create");
     auto graph_create_symbol=dlsym(h_engine,"sage_graph_create");
     auto gpu_caps_symbol=dlsym(h_engine,"sage_gpu_capabilities");
@@ -116,7 +121,8 @@ int main(int argc, char** argv) {
     auto waka_bind_gen_symbol = dlsym(h_waka, "waka_bind_generate");
 
     if (!fn_ver || !fn_abi || !fn_wcreate || !fn_wdestroy || !fn_ecreate || !fn_pcreate || !fn_pdestroy ||
-        !trace_create_symbol || !waka_rt_create_symbol || !waka_query_create_symbol ||
+        !pack_guid_symbol || !pack_units_symbol || !pack_cooked_symbol || !pack_validate_symbol ||
+        !pack_shader_binary_symbol || !trace_create_symbol || !waka_rt_create_symbol || !waka_query_create_symbol ||
         !waka_assets_gen_symbol || !waka_bind_gen_symbol) {
         std::fprintf(stderr, "dlsym failed to resolve required SAGE/Waka SDK C99 entry points\n");
         dlclose(h_waka);

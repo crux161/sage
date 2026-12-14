@@ -145,7 +145,7 @@ pins down concrete requirements that shape M1–M4:
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path + M20.5 Vibrant `.vbr` complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` and Vibrant HDDA cinematic rendering with the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
 | Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done** — `sage_flow` staggered-MAC incompressible reference with Chorin splitting, limited RK2/MacCormack transport, a damped-Jacobi pressure reference and PBF diagnostics. **M27 Done** (KUMO device timing open) — versioned `sage_pressure` interface shared with M26: Jacobi, red–black Gauss–Seidel, SOR with an operator-derived ω, an in-house periodic FFT solver, CG with diagonal, MIC(0) or multigrid preconditioning, and a Vulkan-compute multigrid CG (fp32 on the GPU inside double-precision refinement, 7× faster than the CPU at 128³–256³); per-island gauges, monitored budgets and explicit failure policies. AUTO uses FFT where eligible, else the GPU path for large grids when given a device, else CPU multigrid CG, by measured time to tolerance. **M28 Done** — `SAGE_FLUID_CPU_FLIP` hybrid PIC/FLIP liquid behind the existing `sage_fluid` API: tent-weight transfers on a staggered grid, `sage_pressure` projection with a free surface, documented blend (pure PIC as baseline), gravity and collision impulses applied once on the grid, RK2 advection, extrapolation, a volume-drift divergence target, mass-neutral reseeding, moving M19 SDF colliders as a cut-cell boundary with reaction impulses, shown in the M20 demo (L switches PBF/FLIP/PIC); exact mass, ≤ 0.4% volume drift over 10 s, 54% vs 0.9% vortex energy kept against PIC, 0.9 to 209 ms per frame from 4k to 262k particles. **M29 Done** — conservative tiled shallow water, M9/M12 integration and SAGESWE1 checkpoints. **M30 Done** — shared limited field sampling, versioned Perlin/curl noise and bounded Vulkan distance updates. |
-| Production capability & shipping qualification | **M31 diagnostic foundation implemented; qualification gaps open. M32 scoped implementation complete (scheduler, ECS access/commands, async streaming); M33 scoped graph/RHI implementation delivered; M34–M60 planned** — no engine-wide parity claim |
+| Production capability & shipping qualification | **M31 diagnostic foundation implemented; qualification gaps open. M32 scoped implementation complete (scheduler, ECS access/commands, async streaming); M33 scoped graph/RHI implementation delivered; M34 scoped host content builds delivered (qualification gaps open); M35–M60 planned** — no engine-wide parity claim |
 
 ## RAGE feature map
 
@@ -2805,22 +2805,43 @@ hashes, exact revisions and both baseline rounds are recorded in
 
 **Dependencies:** S2/S4; M31/M32 for instrumentation and scheduling.
 
-- [ ] Import manifests, dependency graph and content-addressed derived data keyed
+- [x] Import manifests, dependency graph and content-addressed derived data keyed
   by source, importer/compiler version, settings and target. Local/shared caches,
   concurrent builders, cache corruption recovery and offline operation.
-- [ ] Stable asset identity across reimport; explicit skeleton/material/unit/color
+- [x] Stable asset identity across reimport; explicit skeleton/material/unit/color
   conversion; missing-reference diagnostics and cancellation. Keep glTF baseline;
   evaluate USD/Alembic/other DCC bridges as host-only, license-reviewed adapters.
-- [ ] Headless and distributed cook/shader builds with reproducible manifests,
+- [x] Headless and distributed cook/shader builds with reproducible manifests,
   dependency explanations, bounded concurrency and content validators. Specify
   reproducibility limits for third-party codecs/toolchains rather than promising
   universal byte identity across unrelated versions.
 
-**Exit:** two clean machines using the pinned toolchain produce matching required
+**Implementation scope (2026-12-14):** delivered the host manifest/cache service
+and additive cooked-pack/GUID/shader APIs on `codex/m34-content-builds`, based on
+M33. Reused S2/S4 importers and the existing Waka digest instead of duplicating
+them. Conversion policies cover static glTF mesh-local RH/Y-up geometry, explicit
+unit scaling, material indices/linear factors and encoded texture colors; unsupported
+skeleton/animation/morph conversion fails explicitly. Distributed operation uses
+bounded filesystem worker shards. USD/Alembic/Assimp are evaluated host adapter
+options; no new DCC dependency is bundled. See
+[`M34_CONTENT_BUILDS.md`](M34_CONTENT_BUILDS.md) for contracts and limits.
+
+**Exit qualification remains open:** two clean machines using the pinned toolchain produce matching required
 artifacts; changing one source invalidates its dependency closure only. Interrupted
 builds and corrupt caches recover. Benchmark a declared large project, including
 cold import, warm import and single-asset iteration. Compare workflow scope with
 Epic's [derived-data cache](https://dev.epicgames.com/documentation/unreal-engine/using-derived-data-cache-in-unreal-engine?lang=en-US).
+
+Local integration tests cover two independent clean roots/caches with matching
+required artifacts, dependency-closure edits, concurrent/shared/offline caches,
+interruption/corruption recovery and native runtime identity/unit/material checks.
+The declared synthetic 4,096-asset project contains 2,040 blobs, 2,008 schemas,
+32 meshes, 8 textures and 8 shaders (~127.6 MiB unique source data). The initial
+8-worker run took 29.5 s cold, 1.75 s warm and 1.77 s for a one-source iteration
+that rebuilt exactly 3 assets; another clean root took 29.6 s and matched every
+required pack/receipt. This is one Apple Silicon host, not two physical machines
+or production-project qualification. Platform/remote-storage and cross-machine
+gates remain open; no global green qualification badge is claimed.
 
 ### M35 — Production Scenes, Prefabs & Persistent Game State
 

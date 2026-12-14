@@ -23,6 +23,26 @@ endif()
 
 set(SDK_DIR "${WORK_DIR}/unzipped_sdk")
 
+# M34: exercise the installed driver against the installed native cooker.
+find_program(SAGE_CONTENT_PYTHON NAMES python3)
+if(SAGE_CONTENT_PYTHON)
+    file(MAKE_DIRECTORY "${WORK_DIR}/m34-content")
+    file(WRITE "${WORK_DIR}/m34-content/payload.bin" "sdk-content-build-roundtrip")
+    file(WRITE "${WORK_DIR}/m34-content/manifest.json"
+        "{\"version\":1,\"target\":\"desktop-vulkan\",\"assets\":[{\"id\":\"00000000000000000000000000000001\",\"path\":\"sdk/blob\",\"importer\":\"blob\",\"source\":\"payload.bin\"}]}")
+    execute_process(COMMAND "${SAGE_CONTENT_PYTHON}" -B "${SDK_DIR}/bin/sage_build.py" pin
+        --packer "${SDK_DIR}/bin/sage_pack" --name sdk-smoke
+        --output "${WORK_DIR}/m34-content/lock.json" RESULT_VARIABLE CONTENT_PIN_RES)
+    execute_process(COMMAND "${SAGE_CONTENT_PYTHON}" -B "${SDK_DIR}/bin/sage_build.py" build
+        "${WORK_DIR}/m34-content/manifest.json" --lock "${WORK_DIR}/m34-content/lock.json"
+        --packer "${SDK_DIR}/bin/sage_pack" --cache "${WORK_DIR}/m34-cache"
+        --output "${WORK_DIR}/m34.sagepack" --receipt "${WORK_DIR}/m34-receipt.json"
+        RESULT_VARIABLE CONTENT_BUILD_RES)
+    if(NOT CONTENT_PIN_RES EQUAL 0 OR NOT CONTENT_BUILD_RES EQUAL 0)
+        message(FATAL_ERROR "Installed M34 content build failed")
+    endif()
+endif()
+
 # 2. Verify required SDK files and absence of excluded demo/internal headers
 foreach(REQ_FILE
     "sage-sdk.json"
@@ -39,6 +59,8 @@ foreach(REQ_FILE
     "share/sage/qualification/ledger.schema.json"
     "lib/cmake/SAGE/SAGEConfig.cmake"
     "bin/sage_pack"
+    "bin/sage_build.py"
+    "share/sage/format-spec/M34_CONTENT_BUILDS.md"
 )
     if(NOT EXISTS "${SDK_DIR}/${REQ_FILE}")
         message(FATAL_ERROR "SDK pack missing required file: ${REQ_FILE}")

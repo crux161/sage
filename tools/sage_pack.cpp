@@ -8,6 +8,8 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -33,6 +35,11 @@ static void cli_diag_callback(SagePackLogSeverity sev,
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--validate") == 0) {
+        if (sage_pack_validate(argv[2]) == SAGE_OK) return 0;
+        std::fprintf(stderr, "sage_pack: invalid cooked SAGEPAK2 archive: %s\n", argv[2]);
+        return 1;
+    }
     if (argc == 3 && std::strcmp(argv[1], "--budget") == 0) {
         SagePackBudgetReport rep = {};
         if (sage_pack_audit_budget(argv[2], &rep) != SAGE_OK) {
@@ -109,13 +116,38 @@ int main(int argc, char** argv) {
                     std::strcmp(argv[i], "--glslc") == 0 ||
                     std::strcmp(argv[i], "--jobs") == 0) && i + 1 < argc) {
             ++i; /* handled in pre-scan */
-        } else if (std::strcmp(argv[i], "--shader") == 0 && i + 5 < argc) {
+        } else if (std::strcmp(argv[i], "--cooked") == 0 && i + 1 < argc) {
+            ok = sage_pack_add_cooked(ctx, argv[++i]) == SAGE_OK;
+        } else if (std::strcmp(argv[i], "--cooked-list") == 0 && i + 1 < argc) {
+            std::ifstream list(argv[++i]);
+            ok = list.is_open();
+            std::string path;
+            while (ok && std::getline(list, path)) {
+                if (!path.empty() && path.back() == '\r') path.pop_back();
+                ok = !path.empty() && sage_pack_add_cooked(ctx, path.c_str()) == SAGE_OK;
+            }
+        } else if (std::strcmp(argv[i], "--asset-id") == 0 && i + 2 < argc) {
+            const char* vp = argv[++i];
+            std::string hex = argv[++i];
+            ok = hex.size() == 32u && hex.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+            if (ok) {
+                uint64_t hi = std::strtoull(hex.substr(0u, 16u).c_str(), nullptr, 16);
+                uint64_t lo = std::strtoull(hex.substr(16u).c_str(), nullptr, 16);
+                ok = sage_pack_set_asset_guid(ctx, vp, lo, hi) == SAGE_OK;
+            }
+        } else if (std::strcmp(argv[i], "--mesh-units") == 0 && i + 2 < argc) {
+            const char* vp = argv[++i];
+            char* end = nullptr;
+            float scale = std::strtof(argv[++i], &end);
+            ok = end && !*end && sage_pack_set_mesh_units(ctx, vp, scale) == SAGE_OK;
+        } else if ((std::strcmp(argv[i], "--shader") == 0 || std::strcmp(argv[i], "--shader-binary") == 0) && i + 5 < argc) {
+            bool binary = std::strcmp(argv[i], "--shader-binary") == 0;
             const char* vp = argv[++i];
             const char* st = argv[++i];
             const char* g4 = argv[++i];
             const char* g3 = argv[++i];
             const char* e3 = argv[++i];
-            ok = (sage_pack_add_shader(ctx, vp, st, g4, g3, e3) == SAGE_OK);
+            ok = ((binary ? sage_pack_add_shader_binary : sage_pack_add_shader)(ctx, vp, st, g4, g3, e3) == SAGE_OK);
         } else if (std::strcmp(argv[i], "--texture") == 0 && i + 2 < argc) {
             const char* vp = argv[++i];
             const char* img = argv[++i];
@@ -224,7 +256,8 @@ int main(int argc, char** argv) {
         if (output_path.empty()) {
             std::fprintf(stderr,
                 "Usage: sage_pack --output <out.sagepack> [--cache-dir <dir>] [--glslc <path>] [--jobs <N>] "
-                "[--shader|--s2l|--texture|--mesh|--collider-mesh|--collider-hull|--collider-dynamic|--audio-bank|--schema|--material|--bsdf-lut|--ibl|--probe|--volume|--blob|--pong-scene|--subpack|--patch-base|--delta-patch|--budget] [--strip-meta]\n");
+                "[--shader|--shader-binary|--s2l|--texture|--mesh|--collider-mesh|--collider-hull|--collider-dynamic|--audio-bank|--schema|--material|--bsdf-lut|--ibl|--probe|--volume|--blob|--pong-scene|--subpack|--patch-base|--delta-patch|--budget] [--strip-meta] "
+                "[--cooked <pack>|--cooked-list <file>] [--asset-id <vpath> <32hex>] [--mesh-units <vpath> <scale>]\n");
         }
         return 1;
     }
