@@ -2836,12 +2836,22 @@ Local integration tests cover two independent clean roots/caches with matching
 required artifacts, dependency-closure edits, concurrent/shared/offline caches,
 interruption/corruption recovery and native runtime identity/unit/material checks.
 The declared synthetic 4,096-asset project contains 2,040 blobs, 2,008 schemas,
-32 meshes, 8 textures and 8 shaders (~127.6 MiB unique source data). The initial
-8-worker run took 29.5 s cold, 1.75 s warm and 1.77 s for a one-source iteration
-that rebuilt exactly 3 assets; another clean root took 29.6 s and matched every
-required pack/receipt. This is one Apple Silicon host, not two physical machines
-or production-project qualification. Platform/remote-storage and cross-machine
-gates remain open; no global green qualification badge is claimed.
+32 meshes, 8 textures and 8 shaders (~127.6 MiB unique source data). The final
+8-worker run took 29.25 s cold, 1.77 s warm and
+1.74 s for a one-source iteration that rebuilt exactly 3 assets; another clean
+root took 29.42 s and matched every required pack/receipt. This is one Apple
+Silicon host, not two physical machines or production-project qualification.
+
+The clean full host suite passed 67/67 tests at `76b6c0475cc6`. The subsequent
+shared-cache group-permission change passed all 5 affected CTest gates (including
+17 Python integration cases) at `456c376534e8`. Address/undefined sanitizers,
+relocated SDK cooking, external SDK consumers and additive-symbol loading passed.
+The first full run exposed an installed cooker library-search-path defect; it was
+fixed and the failed capture retained. Evidence, exact revisions and artifact
+hashes are recorded in
+[`qualification/m34-local-evidence-2026-12-14.json`](../qualification/m34-local-evidence-2026-12-14.json).
+Platform/remote-storage and cross-machine gates remain open; no global production
+qualification badge is claimed.
 
 ### M35 — Production Scenes, Prefabs & Persistent Game State
 

@@ -1,0 +1,148 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-14",
+  "milestone": "M34",
+  "baseline_revision": "456c376534e829ebc2cea46da0c3a209a771797a",
+  "source_clean": true,
+  "branch": "codex/m34-content-builds",
+  "host": {
+    "os": "macOS-27.0-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu": "Apple M4 Pro"
+  },
+  "build": {
+    "schema_version": 1,
+    "git_sha": "456c376534e8",
+    "target": "arm64-apple-darwin",
+    "compiler": "clang 21.0.0 (clang-2100.3.34.2)",
+    "sanitizer": "none",
+    "engine_version": "0.14.0",
+    "physics_backend": "jolt"
+  },
+  "feature_scope": "Host manifests, explicit identities/import policies, SHA-256 filesystem caches and bounded cook/shader worker shards; no engine-wide production qualification.",
+  "worktree_audit": "Based on the completed M33 branch. No M34 implementation or stashes found at intake. Existing Claude M32/M45/vendor/UI worktrees and edits were preserved; no pushes.",
+  "full_suite": {
+    "revision": "76b6c0475cc68fde4d3d90b73ad8f6afc2fee5a5",
+    "source_clean": true,
+    "directory": "/Users/crux/.codex/worktrees/m34-content-builds/sage/build/m34-final-qualification",
+    "tests_passed": 67,
+    "tests_failed": 0,
+    "report_sha256": "8b89516988c572da607b01be1c11aa70f70daab9a40471240e7df2fc0704c1a8",
+    "artifact_index_sha256": "8bb155b0de8357cdc42625c5db0cd40a1a741271232c8a36552f1afbcaa9fcc4",
+    "validated_feature_platforms": 43,
+    "unverified_feature_platforms": 214
+  },
+  "final_focused_capture": {
+    "revision": "456c376534e829ebc2cea46da0c3a209a771797a",
+    "source_clean": true,
+    "directory": "/Users/crux/.codex/worktrees/m34-content-builds/sage/build/m34-permissions-qualification",
+    "tests_passed": 5,
+    "tests_failed": 0,
+    "report_sha256": "9fc42159ec508e41869282b522db7d79cd47b39ec8d82599f46fd9605d9ca58c",
+    "artifact_index_sha256": "90dcab2b53873fe65f6081b41af5dd7a74d8cb67b55255de590ab96daf344848",
+    "scope": "After shared-cache group-permission changes only: native M34, 17 Python integration cases, S2 packer, SDK and qualification policy checks. Other native/runtime sources are unchanged from the full-suite revision."
+  },
+  "checks": {
+    "asan_ubsan": "Native M34 and all 17 Python integration cases passed using address/undefined-sanitized native tools at this revision; Darwin LeakSanitizer unavailable, detect_leaks=0.",
+    "sdk": "Relocated SDK driver/cooker roundtrip, external CMake consumer and dlopen of all additive M34 symbols passed.",
+    "caches": "Concurrent builders, shared/offline reuse, corruption and interrupted entries, cancellation, same-key nondeterminism rejection and group-readable shared publication checked.",
+    "reimport": "Runtime GUID lookup survives virtual rename; centimeter-to-meter positions/bounds, material factors/indices and Waka digest IDs checked.",
+    "distributed": "Independent filesystem shards, including pinned shader compilation, assemble matching final content.",
+    "platform_scope": "Host-only changes; no new KUMO runtime dependency. Linux/Windows/remote-filesystem execution not performed."
+  },
+  "prior_failure": {
+    "revision": "646e5bc4dfc8",
+    "directory": "/Users/crux/.codex/worktrees/m34-content-builds/sage/build/m34-qualification",
+    "tests_passed": 66,
+    "tests_failed": 1,
+    "test": "sage_sdk_smoke_test",
+    "reason": "Installed sage_pack had no LC_RPATH to its sibling Waka shared library.",
+    "resolution": "Fixed loader paths in 76b6c0475cc6; subsequent clean full suite passed 67/67. Failed evidence retained."
+  },
+  "benchmark": {
+    "assets": 4096,
+    "edited_closure": [
+      "00000000000000000000000000000001",
+      "00000000000000000000000000000002",
+      "00000000000000000000000000000004"
+    ],
+    "fixture": "synthetic-mixed-content-v1",
+    "host": {
+      "machine": "arm64",
+      "release": "27.0.0",
+      "system": "Darwin"
+    },
+    "independent_roots_match": true,
+    "jobs": 8,
+    "kinds": {
+      "blob": 2040,
+      "material": 0,
+      "mesh": 32,
+      "schema": 2008,
+      "script": 0,
+      "shader": 8,
+      "texture": 8
+    },
+    "matching_pack_sha256": "d8edc368090db142ad2130dcd9e2896d3934c2bc9a735fda1e9dd47f57f67649",
+    "pack_bytes": 134730988,
+    "results": {
+      "cold": {
+        "counts": {
+          "cooked": 4096,
+          "local-hit": 0,
+          "shared-hit": 0
+        },
+        "seconds": 28.78590125000028,
+        "wall_seconds": 29.249418500000047
+      },
+      "independent-root": {
+        "counts": {
+          "cooked": 4096,
+          "local-hit": 0,
+          "shared-hit": 0
+        },
+        "seconds": 28.952943875000074,
+        "wall_seconds": 29.416066541999953
+      },
+      "single-source": {
+        "counts": {
+          "cooked": 3,
+          "local-hit": 4093,
+          "shared-hit": 0
+        },
+        "seconds": 1.245485583000118,
+        "wall_seconds": 1.7442329999998947
+      },
+      "warm": {
+        "counts": {
+          "cooked": 0,
+          "local-hit": 4096,
+          "shared-hit": 0
+        },
+        "seconds": 1.2629001669997706,
+        "wall_seconds": 1.7711390419999589
+      }
+    },
+    "toolchain": {
+      "byte_order": "little",
+      "driver_sha256": "7995f01384838c59b9e352c19a0a5e14eb2112b95e86ddba5402a621eec78e50",
+      "glslc_sha256": "618537020e93ac566988a93e42b41d181052fa0b81731c0bfa8dcec1acb54955",
+      "name": "m34-declared-fixture",
+      "packer_sha256": "49b4c4e9d5c30ca1e0e40dfcfdc76ee5d869d132b5a74995df7829a65a9f27f3",
+      "version": 1
+    },
+    "two_physical_machines_tested": false,
+    "unique_source_bytes": 133806433,
+    "version": 1
+  },
+  "production_qualified": false,
+  "gaps": [
+    "Two physical clean machines using the pinned deployed tool bundle have not been tested.",
+    "Independent clean roots/caches on one host and a declared synthetic project do not establish shipping-project or cross-platform qualification.",
+    "Remote filesystem atomicity/ACLs, multiple real user accounts and Linux/Windows require deployment qualification.",
+    "Static glTF conversion policies reject skeleton/animation/morph imports. USD/Alembic/Assimp are evaluated candidates, not bundled adapters.",
+    "No universal byte identity across OS/dynamic libraries, CPU floating-point, compiler or codec versions; no cloud execution/storage service."
+  ],
+  "artifact_directory": "/Users/crux/.codex/worktrees/m34-content-builds/sage/build/m34-evidence",
+  "artifact_index_sha256": "4e68020a817a64f306bce95a5824233714181baade27f07d327a3550e911fcb5"
+}
