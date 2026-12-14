@@ -2886,6 +2886,12 @@ and allocation failures. Production-project, real power-loss/device, remote stor
 and additional-platform execution remain qualification gates; these scoped checks
 do not establish engine-wide production parity.
 
+Clean host qualification passed **69/69** tests at `d134d96664b9`, including
+external SDK consumers and packed-prefab execution. Address/undefined sanitizers
+and the NIMBUS KUMO static build passed; KUMO execution and real storage power-cut
+qualification remain open. Exact revisions, checks and artifact hashes are in
+[`qualification/m35-local-evidence-2026-12-14.json`](../qualification/m35-local-evidence-2026-12-14.json).
+
 ### M36 — Production Scripting & Typed Graph Infrastructure
 
 **Dependencies:** S4/S5, M34/M35.

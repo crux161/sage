@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-14",
+  "milestone": "M35",
+  "baseline_revision": "d134d96664b9c1a0bd52dbc7dc0e3fa18de3255e",
+  "source_clean": true,
+  "branch": "codex/m35-scenes",
+  "host": {
+    "os": "macOS-27.0-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu": "Apple M4 Pro"
+  },
+  "build": {
+    "schema_version": 1,
+    "git_sha": "d134d96664b9",
+    "target": "arm64-apple-darwin",
+    "compiler": "clang 21.0.0 (clang-2100.3.34.2)",
+    "sanitizer": "none",
+    "engine_version": "0.14.0",
+    "physics_backend": "jolt"
+  },
+  "feature_scope": "Bounded managed worlds, stable nested prefab/variant compilation, explicit POD schemas, persistent unloaded-cell deltas and staged versioned two-slot saves. No engine-wide production qualification.",
+  "clean_capture": {
+    "directory": "/Users/crux/.codex/worktrees/m35-scenes/sage/build/m35-qualification",
+    "tests_passed": 69,
+    "tests_failed": 0,
+    "report_sha256": "066986754b11950e3a97efad282bd02c97c0a5e4ef7a848fab484e30b0285fdd",
+    "artifact_index_sha256": "f442a2df10064749f7e6e015941718ae49180450f7271e7b21070e7d5e77c5ff",
+    "validated_feature_platforms": 45,
+    "unverified_feature_platforms": 220
+  },
+  "checks": {
+    "strict_c99": "New runtime/save and host adapter sources compiled under C99 with -Wall -Wextra -Werror.",
+    "prefabs": "Six Python cases including real compiler-to-C99 runtime reimport/undo and M34 cached scene-pack loading; nested paths/identities remain stable across label/default/order changes.",
+    "world_lifecycle": "Loaded/unloaded edits, explicit session isolation, soft/required references, stale/foreign leases and plugin-owner guards passed.",
+    "identity": "Automatic entity GUID cursor survives edit/undo/unload/save/restore/reimport; deleted runtime IDs are not reused after reload.",
+    "saves": "V1->V2->V3 and optional-section migration, staged cross-subsystem failure, future-version protection, quotas, every prefix interrupted write and every-byte corruption on a small save passed.",
+    "ownership": "100 allocation-failure points verified preserved live state and zero remaining tracked allocations.",
+    "asan_ubsan": {
+      "status": "passed native and prefab/cook integration gates",
+      "revision": "b8fb7f295129",
+      "limits": "Darwin LeakSanitizer unavailable; ASAN_OPTIONS=detect_leaks=0. Subsequent commit changes CI configuration and the external SDK consumer only."
+    },
+    "sdk": "Relocated cooker/driver workflow, out-of-tree CMake linkage of runtime and host adapter, and dlopen of scene/save symbols passed.",
+    "kumo": {
+      "status": "portable sage_scenes archive cross-compiled",
+      "revision": "b8fb7f295129",
+      "toolchain": "/Volumes/V93/nimbus-sdk/current/share/cmake/nimbus.toolchain.cmake",
+      "execution": "unverified"
+    },
+    "ci": "Workflow now provisions glslc, packages the SDK before its consumer gate and includes M35 gates in sanitizer captures. Hosted execution is not implied by this local record."
+  },
+  "production_qualified": false,
+  "gaps": [
+    "Real power-cut/device-cache/filesystem durability qualification remains open.",
+    "Additional platform execution, multiple-account/remote storage and shipping-project/editor workflows are unverified.",
+    "Native runtime bindings for physics/render/audio/VM services, arbitrary component schema conversion and M38 rig/animation schemas remain domain-owned work.",
+    "Existing S3/S6 scene loading and same-build replay formats remain separate from SAGEWRL1 managed-world documents."
+  ],
+  "artifact_directory": "/Users/crux/.codex/worktrees/m35-scenes/sage/build/m35-evidence",
+  "artifact_index_sha256": "03e96054d8d24450cebb1212e48f6e7e854e992ffe41269a52ac67901ae2e886"
+}

@@ -88,8 +88,9 @@ are 32 zero hex digits. Reference selectors are remapped with their nested route
 
 Custom component/field IDs are nonzero 32-digit lowercase hex GUIDs. Component
 versions are explicit. Types reuse S4's scalar, vector, quaternion, GUID and asset
-reference vocabulary; `ref` contains world/entity GUIDs and `text` is inline UTF-8
-(up to 63 bytes plus NUL). NaNs, infinities, conversion overflow, zero quaternions,
+reference vocabulary; `ref` contains world/entity GUIDs. Builtin labels use inline UTF-8 `text`
+(up to 63 bytes plus NUL); registered POD fields use fixed-width S4 types or `ref`.
+Custom string state needs an explicit subsystem codec. NaNs, infinities, conversion overflow, zero quaternions,
 invalid booleans, duplicate JSON keys and unknown authoring fields are rejected.
 The compiler limits depth to 64, expanded entities to 8,192, and cooked records to
 16,384 by default. A library is one source dependency; editing it invalidates its
@@ -202,7 +203,8 @@ older build.
 `sage_scenes_save_participant` supplies a version-1 world-state participant (64 MiB
 section ceiling; adjust it to the application's save quota). Its prepare reserves
 the scene service and stages a replacement; its commit leaves restored persistent
-worlds unloaded. Session instances disappear. A failed later participant releases
+worlds unloaded. Unregister/destroy the save registry before destroying the scene
+service whose pointer that participant borrows. Session instances disappear. A failed later participant releases
 the reserve and leaves the original worlds untouched. For breaking component
 schemas, version that participant and supply explicit converters for the documented
 world-state payload; no universal component migration is implied.
@@ -256,3 +258,33 @@ only its container versions and reserved builtin GUID namespace. It does not fre
 bone-array ABI, retargeting data, physics/audio state, networking or arbitrary VM
 layouts. Rich editor undo/redo, editor UI, world-partition automation and production
 project/storage/platform qualification are not claimed by these headless fixtures.
+
+## Wire layout for versioned converters
+
+All integers and IEEE float bit patterns are little-endian. GUIDs are two U64s,
+`lo` then `hi`; canonical ordering compares `hi` then `lo`. CRC32 uses the existing
+Sage IEEE CRC helper. Reserved bytes and unused inline value bytes are zero.
+
+| Container | Header fields (byte offsets) |
+| --- | --- |
+| `SAGEWRL1` (64 bytes) | magic 0; U32 version 8; U32 record count 12; U64 total bytes 16; U32 body CRC 24; U32 kind 28 (1 cooked, 2 delta); asset GUID 32; U32 CRC of bytes 0..47 at 48; reserved 52..63. |
+| `SAGEWSS1` (32 bytes) | magic 0; U32 version 8; U32 world count 12; U64 total bytes 16; U32 body CRC 24; U32 CRC of bytes 0..27 at 28. |
+| `SAGESAV2` (48 bytes) | magic 0; U32 version 8 (2); U32 section count 12; U64 sequence 16; U64 total bytes 24; U32 body CRC 32; U32 CRC of bytes 0..35 at 36; reserved 40..47. |
+
+Cooked/delta records are 128 bytes: entity GUID 0, component GUID 16, field GUID 32,
+U32 type 48, U32 value length 52, inline value 56..119 and reserved 120..127.
+Records sort by entity/component/field. Type-0 entity markers have null component/
+field and no value; component markers have null field and a four-byte version.
+Delta tombstones use 1003 (entity) or 1004 (component). RESET (1002) is an API edit
+command, not a stored record. Text uses bounded NUL-terminated bytes; the host
+compiler emits UTF-8, while the C runtime checks bounds/NUL shape.
+
+World entries are 64 bytes: instance GUID 0, asset GUID 16, U64 base length 32,
+U64 delta length 40, U32 persistent flag 48 (1), U32 identity algorithm 52 (1,
+S3 splitmix64 stream), and U64 identity cursor 56. Each entry is followed by its
+cooked base and delta documents, with no extra padding. Entries sort by instance.
+
+Save section headers are 40 bytes: participant GUID 0, U32 version 16, reserved
+flags 20, U64 payload length 24, U32 payload CRC 32, reserved 36. Each is followed
+immediately by its payload. Sections sort by participant GUID. Optional-section
+policy is in the current registry and is not a serialized callback/flag grant.
