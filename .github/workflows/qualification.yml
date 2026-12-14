@@ -23,7 +23,12 @@ jobs:
           submodules: true
       - name: Linux tools and software Vulkan
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang llvm libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang llvm glslc libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers
+      - name: macOS shader compiler
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: command -v glslc || brew install shaderc
       - name: Configure
         env:
           CC: ${{ matrix.cc }}
@@ -34,6 +39,9 @@ jobs:
           -DSAGE_ENABLE_VIBRANT=OFF -DSAGE_SANITIZER=${{ matrix.sanitizer }}
       - name: Build
         run: cmake --build build -j 4
+      - name: Package SDK for the relocated consumer gate
+        if: matrix.sanitizer == 'none'
+        run: cmake --build build --target sage_sdk_zip -j 4
       - name: Enable native Vulkan validation
         if: matrix.id == 'linux-clang-vulkan'
         shell: bash
@@ -55,7 +63,7 @@ jobs:
         # and isolated failing children keep sanitizer diagnostics attributable.
         run: >-
           python3 tools/sage_qualify.py run --build build --out build/qualification
-          --ctest-regex 'sage_m31_test|sage_qualification_policy_test' --require-sanitizer
+          --ctest-regex 'sage_m31_test|sage_qualification_policy_test|sage_m35_test|sage_m35_prefab_test' --require-sanitizer
       - name: Preserve evidence, including failures
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4, pinned

@@ -61,7 +61,7 @@ int main() {
     auto* saves = sage_save_create(nullptr, nullptr);
     if (!scenes || !saves || sage_scenes_destroy(scenes) != SAGE_OK || sage_save_destroy(saves) != SAGE_OK) return 1;
     /* Force the host-only adapter archive into this external link. */
-    if (sage_save_file_open("/sage/nonexistent/sdk/smoke", nullptr) != nullptr) return 1;
+    if (sage_save_file_open(nullptr, nullptr) != nullptr) return 1;
 
     SagePackConfig pcfg = sage_pack_config_default();
     SagePackContext* pctx = sage_pack_context_create(&pcfg);
