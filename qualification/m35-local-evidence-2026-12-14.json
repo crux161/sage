@@ -58,5 +58,20 @@
     "Existing S3/S6 scene loading and same-build replay formats remain separate from SAGEWRL1 managed-world documents."
   ],
   "artifact_directory": "/Users/crux/.codex/worktrees/m35-scenes/sage/build/m35-evidence",
-  "artifact_index_sha256": "03e96054d8d24450cebb1212e48f6e7e854e992ffe41269a52ac67901ae2e886"
+  "artifact_index_sha256": "03e96054d8d24450cebb1212e48f6e7e854e992ffe41269a52ac67901ae2e886",
+  "follow_up": {
+    "empty_scene_guard_revision": "5331f37",
+    "native_and_sanitizer_m35_gates": "passed, including empty-world edit/unload/save/restore and six prefab integration cases",
+    "instrumented_revision": "59529edbd60917360aa1232688e4587683fc494d",
+    "ci_checkout_failure": {
+      "run_url": "https://github.com/crux161/sage/actions/runs/49353952680",
+      "reason": "Existing resources/examples/raylib gitlink had no .gitmodules URL; checkout failed before any build/test.",
+      "fix_revision": "59529ed",
+      "upstream": "https://github.com/raysan5/raylib.git",
+      "pinned_commit": "914034f1880b53e8c861a7dc68762e7655f2192d",
+      "local_fresh_checkout": "passed"
+    },
+    "artifact_directory": "/Users/crux/.codex/worktrees/m35-scenes/sage/build/m35-followup-evidence",
+    "artifact_index_sha256": "a3bcf4c94427930e9dcd920fd258cec119758f4460317aae0dd5b292fa6dbc6b"
+  }
 }

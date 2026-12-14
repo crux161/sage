@@ -4321,9 +4321,10 @@ installed, or linked into core archives.
 - [ ] Ink 3D path: `sage_material_demo --backend=ink` shows the hero as a
   large shaded sphere (seen before and after this work). Check whether this
   is the Ink tier's intended stand-in or a fallback bug.
-- [ ] The `resources/examples/raylib` gitlink has no `.gitmodules` entry.
-  Either add the submodule URL or drop the gitlink; the vendored headers do
-  not depend on it.
+- [x] Restored the `resources/examples/raylib` submodule URL during M35 CI
+  integration. The pinned `914034f1880b` commit is verified in the official
+  `raysan5/raylib` repository; fresh submodule checkout succeeds. The vendored
+  headers remain independent of this examples-only submodule.
 - [ ] Phase 2 exit: unified damped camera modes and HUD across the existing
   demos, the bust replaced by CC0 Suzanne (done), and `sage_boundary_check`
   passing (passes).
