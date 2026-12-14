@@ -1,3 +1,6 @@
 [submodule "vendor/Jolt"]
 	path = vendor/Jolt
 	url = https://github.com/jrouwe/JoltPhysics.git
+[submodule "resources/examples/raylib"]
+	path = resources/examples/raylib
+	url = https://github.com/raysan5/raylib.git
