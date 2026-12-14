@@ -4,6 +4,7 @@
 #include "sage/sage_build_info.h"
 #include "sage/sage_ecs.h"
 #include "sage/sage_gpu.h"
+#include "sage/sage_render_graph.h"
 #include "sage/sage_material.h"
 #include "sage/sage_pack.h"
 #include "sage/sage_render3d.h"
@@ -50,6 +51,8 @@ int main() {
     gcfg.budget_profile = SAGE_BUDGET_AUTHORING;
     SageGpuDevice* gpu = sage_gpu_device_create(&gcfg);
     if (!gpu) return 1;
+    auto *graph=sage_graph_create(gpu,nullptr,nullptr);
+    if(!graph || sage_graph_compile(graph)!=SAGE_OK || sage_graph_execute(graph)!=SAGE_OK || sage_graph_destroy(graph)!=SAGE_OK)return 1;
     sage_gpu_device_destroy(gpu);
 
     SagePackConfig pcfg = sage_pack_config_default();

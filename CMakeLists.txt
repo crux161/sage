@@ -175,6 +175,12 @@ target_compile_features(sage_trace PUBLIC c_std_99)
 set_target_properties(sage_trace PROPERTIES C_EXTENSIONS OFF)
 target_link_libraries(sage_trace PUBLIC sage_ecs)
 
+add_library(sage_render_graph STATIC src/sage_render_graph.c src/sage_gpu_upload.c)
+target_include_directories(sage_render_graph PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_compile_features(sage_render_graph PUBLIC c_std_99)
+set_target_properties(sage_render_graph PROPERTIES C_EXTENSIONS OFF)
+target_link_libraries(sage_render_graph PUBLIC sage_gpu sage_trace sage_platform)
+
 add_library(sage_jobs STATIC src/sage_jobs.c)
 target_include_directories(sage_jobs PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_compile_features(sage_jobs PUBLIC c_std_99)
@@ -2195,6 +2201,16 @@ if(SAGE_BUILD_TESTS)
             endif()
         endif()
 
+        add_executable(sage_m33_test tests/sage_m33_test.cpp)
+        target_compile_features(sage_m33_test PRIVATE cxx_std_17)
+        sage_apply_cxx_portability(sage_m33_test)
+        target_link_libraries(sage_m33_test PRIVATE sage_render_graph)
+        add_test(NAME sage_m33_test COMMAND sage_m33_test)
+        add_test(NAME sage_m33_vulkan_test COMMAND sage_m33_test --vulkan "${CMAKE_CURRENT_BINARY_DIR}/m33-artifacts")
+        set_tests_properties(sage_m33_test sage_m33_vulkan_test PROPERTIES TIMEOUT 120)
+        set_tests_properties(sage_m33_vulkan_test PROPERTIES SKIP_RETURN_CODE 77
+            FAIL_REGULAR_EXPRESSION "Validation Error;VUID-;SYNC-HAZARD")
+
         add_executable(sage_m31_test tests/sage_m31_test.cpp)
         target_compile_features(sage_m31_test PRIVATE cxx_std_17)
         sage_apply_cxx_portability(sage_m31_test)
@@ -2263,6 +2279,7 @@ if(SAGE_BUILD_TESTS)
         "$<TARGET_FILE:sage_ecs>"
         "$<TARGET_FILE:sage_jobs>"
         "$<TARGET_FILE:sage_trace>"
+        "$<TARGET_FILE:sage_render_graph>"
         "$<TARGET_FILE:sage_profile>"
         "$<TARGET_FILE:eshi_core>"
         "$<TARGET_FILE:sage_renderer>"
@@ -2358,7 +2375,7 @@ set(SAGE_RUNTIME_CORE_TARGETS
     sage_audio sage_platform sage_material sage_asset sage_sky sage_render3d
     sage_vehicle sage_anim sage_radio sage_rt sage_rt_metal sage_stream
     sage_ai sage_script sage_ui sage_seq sage_vfx sage_fluid sage_fluid_render sage_volume sage_flow sage_pressure sage_swe
-    sage_replay sage_player_main sage_probe sage_field sage_distance sage_trace
+    sage_replay sage_player_main sage_probe sage_field sage_distance sage_trace sage_render_graph
 )
 if(TARGET sage_waka)
     list(APPEND SAGE_RUNTIME_CORE_TARGETS sage_waka)
@@ -2474,6 +2491,8 @@ set(SAGE_PUBLIC_HEADERS
     include/sage/sage_denoise.h
     include/sage/sage_ecs.h
     include/sage/sage_gpu.h
+    include/sage/sage_gpu_ext.h
+    include/sage/sage_render_graph.h
     include/sage/sage_guid.h
     include/sage/sage_jobs.h
     include/sage/sage_material.h

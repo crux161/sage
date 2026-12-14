@@ -9,6 +9,8 @@
 #include "sage/sage_denoise.h"
 #include "sage/sage_ecs.h"
 #include "sage/sage_gpu.h"
+#include "sage/sage_gpu_ext.h"
+#include "sage/sage_render_graph.h"
 #include "sage/sage_guid.h"
 #include "sage/sage_fluid.h"
 #include "sage/sage_fluid_render.h"

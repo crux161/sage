@@ -108,6 +108,8 @@ int main(int argc, char** argv) {
     auto fn_pcreate = reinterpret_cast<PackCreateFn>(dlsym(h_pack, "sage_pack_context_create"));
     auto fn_pdestroy = reinterpret_cast<PackDestroyFn>(dlsym(h_pack, "sage_pack_context_destroy"));
     auto trace_create_symbol = dlsym(h_engine, "sage_trace_create");
+    auto graph_create_symbol=dlsym(h_engine,"sage_graph_create");
+    auto gpu_caps_symbol=dlsym(h_engine,"sage_gpu_capabilities");
     auto waka_rt_create_symbol = dlsym(h_engine, "sage_waka_create");
     auto waka_query_create_symbol = dlsym(h_waka, "waka_query_create");
     auto waka_assets_gen_symbol = dlsym(h_waka, "waka_assets_generate_digest");

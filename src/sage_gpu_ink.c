@@ -5,6 +5,7 @@
  * bring-up target (KUMO View VMO lane) and 1-LSB pixel-diff golden oracle.
  */
 #include "sage_gpu_internal.h"
+#include "sage_gpu_ext_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +24,7 @@ typedef struct InkBufSlot {
     int occupied;
     uint32_t gen;
     uint8_t* data;
-    uint64_t size;
+    uint64_t size; uint32_t usage;
 } InkBufSlot;
 
 typedef struct InkTexSlot {
@@ -33,7 +34,7 @@ typedef struct InkTexSlot {
     uint32_t height;
     SageGpuFormat format;
     uint8_t* pixels;
-    uint64_t bytes;
+    uint64_t bytes; uint32_t usage;
 } InkTexSlot;
 
 typedef struct InkSamplerSlot {
@@ -176,7 +177,7 @@ static SageResult ink_buffer_create(void* impl, const SageGpuBufferDesc* desc, S
             ink->buffers[i].gen++;
             if (ink->buffers[i].gen == 0u) ink->buffers[i].gen = 1u;
             ink->buffers[i].data = mem;
-            ink->buffers[i].size = desc->size_bytes;
+            ink->buffers[i].size = desc->size_bytes; ink->buffers[i].usage=desc->usage;
             ink->memory_used_bytes += desc->size_bytes;
             *out_buf = ink_make_handle(i, ink->buffers[i].gen);
             return SAGE_OK;
@@ -239,7 +240,7 @@ static SageResult ink_texture_create(void* impl, const SageGpuTextureDesc* desc,
             ink->textures[i].height = desc->height;
             ink->textures[i].format = desc->format;
             ink->textures[i].pixels = pixels;
-            ink->textures[i].bytes = bytes;
+            ink->textures[i].bytes = bytes; ink->textures[i].usage=desc->usage;
             ink->memory_used_bytes += bytes;
             *out_tex = ink_make_handle(i, ink->textures[i].gen);
             return SAGE_OK;
@@ -817,4 +818,43 @@ void* sage_gpu_ink_create(const SageGpuDeviceConfig* config, const SageGpuBacken
                                    : SAGE_GPU_DEFAULT_MEMORY_BUDGET_BYTES;
     *out_ops = &kInkOps;
     return ink;
+}
+
+SageResult sage_gpu_ink_ext_info(void *raw, SageGpuBuffer bh, SageGpuTexture th,
+                                 SageGpuResourceInfo *out) {
+    InkBackend *ink = (InkBackend *)raw;
+    uint32_t i = ink_idx(bh ? bh : th);
+    if (bh) {
+        if (i >= INK_MAX_BUFFERS || !ink->buffers[i].occupied || ink->buffers[i].gen != ink_gen(bh))
+            return SAGE_ERR_ARGUMENT;
+        out->size_bytes = ink->buffers[i].size;
+        out->usage = ink->buffers[i].usage;
+        out->memory = SAGE_GPU_MEMORY_HOST_VISIBLE;
+    } else {
+        if (i >= INK_MAX_TEXTURES || !ink->textures[i].occupied ||
+            ink->textures[i].gen != ink_gen(th))
+            return SAGE_ERR_ARGUMENT;
+        out->size_bytes = ink->textures[i].bytes;
+        out->usage = ink->textures[i].usage;
+        out->width = ink->textures[i].width;
+        out->height = ink->textures[i].height;
+        out->depth = out->layers = 1;
+        out->format = ink->textures[i].format;
+        out->texture = 1;
+    }
+    return SAGE_OK;
+}
+SageResult sage_gpu_ink_ext_copy(void *raw, SageGpuBuffer sh, uint64_t so, SageGpuBuffer dh,
+                                 uint64_t off, uint64_t n) {
+    InkBackend *ink = (InkBackend *)raw;
+    SageGpuResourceInfo s, d;
+    uint32_t si = ink_idx(sh), di = ink_idx(dh);
+    if (sage_gpu_ink_ext_info(raw, sh, 0, &s) != SAGE_OK ||
+        sage_gpu_ink_ext_info(raw, dh, 0, &d) != SAGE_OK || so > s.size_bytes ||
+        n > s.size_bytes - so || off > d.size_bytes || n > d.size_bytes - off ||
+        !(s.usage & SAGE_GPU_BUFFER_TRANSFER_SRC) || !(d.usage & SAGE_GPU_BUFFER_TRANSFER_DST) ||
+        (sh == dh && so < off + n && off < so + n))
+        return SAGE_ERR_ARGUMENT;
+    memcpy(ink->buffers[di].data + off, ink->buffers[si].data + so, (size_t)n);
+    return SAGE_OK;
 }

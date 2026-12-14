@@ -1,5 +1,6 @@
 /* Public C99 RHI dispatcher for sage_gpu (Vulkan 1.2 / GL 3.3 & GLES 3.1 / Ink). */
 #include "sage_gpu_internal.h"
+#include "sage_gpu_ext_internal.h"
 #include "sage/sage_trace.h"
 
 #include <stdlib.h>
@@ -12,7 +13,11 @@ struct SageGpuDevice {
     SageTraceScope trace_frame;
     SageResult injected_submit;
     uint64_t trace_gpu_serial;
+    uint64_t submitted,completed;
+    int in_frame,forbid_pipeline_compile;
 };
+
+static SageGpuBackend ext_backend(SageGpuDevice *);
 
 const char* sage_gpu_backend_name(SageGpuBackend backend) {
     switch (backend) {
@@ -132,7 +137,8 @@ void sage_gpu_device_info(const SageGpuDevice* device, SageGpuInfo* out_info) {
 }
 
 SageResult sage_gpu_device_wait_idle(SageGpuDevice* device) {
-    return device ? device->ops->wait_idle(device->impl) : SAGE_ERR_ARGUMENT;
+    if(!device || device->in_frame)return SAGE_ERR_ARGUMENT;
+    SageResult r=device->ops->wait_idle(device->impl); if(r==SAGE_OK)device->completed=device->submitted; return r;
 }
 
 SageResult sage_gpu_swapchain_resize(SageGpuDevice* device, int32_t w, int32_t h, int32_t vsync) {
@@ -256,6 +262,7 @@ void sage_gpu_sampler_destroy(SageGpuDevice* d, SageGpuSampler s) {
 
 SageResult sage_gpu_shader_create(SageGpuDevice* d, const SageGpuShaderDesc* desc, SageGpuShader* out) {
     if(!d)return SAGE_ERR_ARGUMENT;
+    if(d->in_frame && d->forbid_pipeline_compile)return SAGE_ERR_BUSY;
     SageTraceScope scope=sage_trace_begin(d->trace,SAGE_TRACE_SHADER,"shader.create.cpu",0);
     SageResult result=d->ops->shader_create(d->impl,desc,out);
     (void)sage_trace_end(&scope,result); return result;
@@ -273,12 +280,14 @@ void sage_gpu_render_pass_destroy(SageGpuDevice* d, SageGpuRenderPass p) {
 
 SageResult sage_gpu_graphics_pipeline_create(SageGpuDevice* d, const SageGpuGraphicsPipelineDesc* desc, SageGpuPipeline* out) {
     if(!d)return SAGE_ERR_ARGUMENT;
+    if(d->in_frame && d->forbid_pipeline_compile)return SAGE_ERR_BUSY;
     SageTraceScope scope=sage_trace_begin(d->trace,SAGE_TRACE_SHADER,"pipeline.graphics.create.cpu",0);
     SageResult result=d->ops->graphics_pipeline_create(d->impl,desc,out);
     (void)sage_trace_end(&scope,result); return result;
 }
 SageResult sage_gpu_compute_pipeline_create(SageGpuDevice* d, const SageGpuComputePipelineDesc* desc, SageGpuPipeline* out) {
     if(!d)return SAGE_ERR_ARGUMENT;
+    if(d->in_frame && d->forbid_pipeline_compile)return SAGE_ERR_BUSY;
     SageTraceScope scope=sage_trace_begin(d->trace,SAGE_TRACE_SHADER,"pipeline.compute.create.cpu",0);
     SageResult result=d->ops->compute_pipeline_create(d->impl,desc,out);
     (void)sage_trace_end(&scope,result); return result;
@@ -290,6 +299,7 @@ void sage_gpu_pipeline_destroy(SageGpuDevice* d, SageGpuPipeline p) {
 SageResult sage_gpu_frame_begin(SageGpuDevice* d) {
     if(!d)return SAGE_ERR_ARGUMENT;
     SageResult result=d->ops->frame_begin(d->impl);
+    if(result==SAGE_OK) { if(ext_backend(d)!=SAGE_GPU_BACKEND_GL)d->completed=d->submitted; d->in_frame=1; }
     if(result==SAGE_OK)d->trace_frame=sage_trace_begin(d->trace,SAGE_TRACE_CPU,"gpu.submit_present.cpu",0);
     return result;
 }
@@ -370,6 +380,7 @@ SageResult sage_gpu_cmd_bind_accel_struct(SageGpuDevice* d,
 SageResult sage_gpu_frame_end(SageGpuDevice* d) {
     if(!d)return SAGE_ERR_ARGUMENT;
     SageResult result=d->ops->frame_end(d->impl);
+    if(d->in_frame) { ++d->submitted; d->in_frame=0; }
     SageTraceEvent event=d->trace_frame.event;
     if(d->injected_submit!=SAGE_OK) {
         result=d->injected_submit; d->injected_submit=SAGE_OK;
@@ -429,4 +440,225 @@ SageResult sage_gpu_trace_info(const SageGpuDevice *device,SageTraceGpuInfo *out
     memset(out,0,sizeof(*out)); device->ops->get_info(device->impl,&info);
     if(info.backend!=SAGE_GPU_BACKEND_VULKAN)return SAGE_ERR_UNSUPPORTED;
     sage_gpu_vk_trace_info(device->impl,out); return SAGE_OK;
+}
+
+static SageGpuBackend ext_backend(SageGpuDevice *d) {
+    SageGpuInfo info;
+    memset(&info, 0, sizeof(info));
+    if (d)
+        d->ops->get_info(d->impl, &info);
+    return info.backend;
+}
+SageResult sage_gpu_submission_poll(SageGpuDevice *d, uint64_t serial, int32_t *done) {
+    int32_t ready = 0;
+    SageResult r = SAGE_OK;
+    if (!d || !done || serial > d->submitted)
+        return SAGE_ERR_ARGUMENT;
+    *done = 0;
+    if (ext_backend(d) == SAGE_GPU_BACKEND_VULKAN && !d->in_frame && d->submitted > d->completed) {
+        r = sage_gpu_vk_ext_poll(d->impl, &ready);
+        if (r != SAGE_OK)
+            return r;
+        if (ready)
+            d->completed = d->submitted;
+    } else if (ext_backend(d) == SAGE_GPU_BACKEND_INK)
+        d->completed = d->submitted;
+    *done = serial <= d->completed;
+    return SAGE_OK;
+}
+uint64_t sage_gpu_submission_next(const SageGpuDevice *d) { return d ? d->submitted + 1 : 0; }
+SageResult sage_gpu_pipeline_recording_policy(SageGpuDevice *d, int32_t forbid, int32_t *old) {
+    if (!d || d->in_frame)
+        return SAGE_ERR_BUSY;
+    if (old)
+        *old = d->forbid_pipeline_compile;
+    d->forbid_pipeline_compile = forbid != 0;
+    return SAGE_OK;
+}
+SageResult sage_gpu_capabilities(SageGpuDevice *d, SageGpuCapabilities *out, size_t size) {
+    uint8_t uuid[16];
+    int32_t done;
+    if (!d || !out || size < sizeof(*out))
+        return SAGE_ERR_ARGUMENT;
+    memset(out, 0, sizeof(*out));
+    out->abi_version = SAGE_GPU_EXT_ABI_VERSION;
+    if (ext_backend(d) == SAGE_GPU_BACKEND_VULKAN) {
+        SageResult r = sage_gpu_vk_ext_caps(d->impl, out, uuid);
+        if (r != SAGE_OK)
+            return r;
+    }
+    if (sage_gpu_submission_poll(d, d->submitted, &done) != SAGE_OK &&
+        ext_backend(d) == SAGE_GPU_BACKEND_VULKAN)
+        (void)sage_gpu_vk_ext_caps(d->impl, out, uuid);
+    out->submitted = d->submitted;
+    out->completed = d->completed;
+    out->frame_active = d->in_frame;
+    return SAGE_OK;
+}
+SageResult sage_gpu_resource_info(SageGpuDevice *d, SageGpuBuffer b, SageGpuTexture t,
+                                  SageGpuResourceInfo *out) {
+    if (!d || !out || (!!b == !!t))
+        return SAGE_ERR_ARGUMENT;
+    memset(out, 0, sizeof(*out));
+    if (ext_backend(d) == SAGE_GPU_BACKEND_VULKAN)
+        return sage_gpu_vk_ext_info(d->impl, b, t, out);
+    if (ext_backend(d) == SAGE_GPU_BACKEND_INK)
+        return sage_gpu_ink_ext_info(d->impl, b, t, out);
+    return SAGE_ERR_UNSUPPORTED;
+}
+SageResult sage_gpu_texture_create_ex(SageGpuDevice *d, const SageGpuTextureDescEx *desc,
+                                      SageGpuTexture *out) {
+    if (!d || !desc || !out || (uint32_t)desc->type > SAGE_GPU_TEXTURE_2D_ARRAY)
+        return SAGE_ERR_ARGUMENT;
+    *out = 0;
+    if ((desc->type == SAGE_GPU_TEXTURE_3D && desc->layers > 1) ||
+        (desc->type != SAGE_GPU_TEXTURE_3D && desc->depth > 1) ||
+        (desc->type == SAGE_GPU_TEXTURE_2D && desc->layers > 1))
+        return SAGE_ERR_ARGUMENT;
+    if (ext_backend(d) == SAGE_GPU_BACKEND_VULKAN)
+        return sage_gpu_vk_ext_texture(d->impl, desc, out);
+    if (desc->type != SAGE_GPU_TEXTURE_2D)
+        return SAGE_ERR_UNSUPPORTED;
+    return sage_gpu_texture_create(d, &desc->base, out);
+}
+SageResult sage_gpu_buffer_create_local(SageGpuDevice *d, const SageGpuBufferDesc *desc,
+                                        SageGpuBuffer *out) {
+    if (!d || !desc || !out)
+        return SAGE_ERR_ARGUMENT;
+    *out = 0;
+    if (desc->initial_data)
+        return SAGE_ERR_ARGUMENT;
+    if (ext_backend(d) == SAGE_GPU_BACKEND_VULKAN)
+        return sage_gpu_vk_ext_local(d->impl, desc, out);
+    return sage_gpu_buffer_create(d, desc, out);
+}
+SageResult sage_gpu_compute_pipeline_create_ex(SageGpuDevice *d,
+                                               const SageGpuComputePipelineDescEx *desc,
+                                               SageGpuPipeline *out) {
+    if (!d || !desc || !out)
+        return SAGE_ERR_ARGUMENT;
+    if (d->in_frame && d->forbid_pipeline_compile)
+        return SAGE_ERR_BUSY;
+    if (!desc->sampled_texture_count)
+        return sage_gpu_compute_pipeline_create(d, &desc->base, out);
+    if (ext_backend(d) != SAGE_GPU_BACKEND_VULKAN)
+        return SAGE_ERR_UNSUPPORTED;
+    SageTraceScope scope =
+        sage_trace_begin(d->trace, SAGE_TRACE_SHADER, "pipeline.compute.sampled.create.cpu", 0);
+    SageResult r = sage_gpu_vk_ext_compute(d->impl, desc, out);
+    sage_trace_end(&scope, r);
+    return r;
+}
+SageResult sage_gpu_cmd_resource_barrier(SageGpuDevice *d, const SageGpuResourceBarrier *b) {
+    SageGpuResourceInfo info;
+    if (!d || !b || !d->in_frame || (b->before | b->after) & ~SAGE_GPU_ACCESS_ALL || !b->after)
+        return SAGE_ERR_ARGUMENT;
+    SageResult r = sage_gpu_resource_info(d, b->buffer, b->texture, &info);
+    if (r != SAGE_OK)
+        return r;
+    if (ext_backend(d) == SAGE_GPU_BACKEND_VULKAN)
+        return sage_gpu_vk_ext_barrier(d->impl, b);
+    if (ext_backend(d) == SAGE_GPU_BACKEND_INK)
+        return SAGE_OK;
+    return SAGE_ERR_UNSUPPORTED;
+}
+SageResult sage_gpu_cmd_copy_buffer(SageGpuDevice *d, SageGpuBuffer src, uint64_t so,
+                                    SageGpuBuffer dst, uint64_t off, uint64_t n) {
+    if (!d || !d->in_frame || !n || ((so | off | n) & 3))
+        return SAGE_ERR_ARGUMENT;
+    if (ext_backend(d) == SAGE_GPU_BACKEND_VULKAN)
+        return sage_gpu_vk_ext_copy(d->impl, src, so, dst, off, n);
+    if (ext_backend(d) == SAGE_GPU_BACKEND_INK)
+        return sage_gpu_ink_ext_copy(d->impl, src, so, dst, off, n);
+    return SAGE_ERR_UNSUPPORTED;
+}
+SageResult sage_gpu_cmd_draw_indirect(SageGpuDevice *d, SageGpuBuffer b, uint64_t off,
+                                      int32_t indexed) {
+    if (!d || !d->in_frame || (off & 3))
+        return SAGE_ERR_ARGUMENT;
+    if (ext_backend(d) != SAGE_GPU_BACKEND_VULKAN)
+        return SAGE_ERR_UNSUPPORTED;
+    return sage_gpu_vk_ext_indirect(d->impl, b, off, indexed ? 1 : 0);
+}
+SageResult sage_gpu_cmd_dispatch_indirect(SageGpuDevice *d, SageGpuBuffer b, uint64_t off) {
+    if (!d || !d->in_frame || (off & 3))
+        return SAGE_ERR_ARGUMENT;
+    if (ext_backend(d) != SAGE_GPU_BACKEND_VULKAN)
+        return SAGE_ERR_UNSUPPORTED;
+    return sage_gpu_vk_ext_indirect(d->impl, b, off, 2);
+}
+static void ext_put64(uint8_t *p, uint64_t x) {
+    unsigned i;
+    for (i = 0; i < 8; ++i)
+        p[i] = (uint8_t)(x >> (i * 8));
+}
+static uint64_t ext_get64(const uint8_t *p) {
+    unsigned i;
+    uint64_t x = 0;
+    for (i = 0; i < 8; ++i)
+        x |= (uint64_t)p[i] << (i * 8);
+    return x;
+}
+static uint64_t ext_hash(const uint8_t *p, size_t n) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    while (n--) {
+        h ^= *p++;
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+static SageResult ext_cache_key(SageGpuDevice *d, uint8_t key[64]) {
+    SageTraceGpuInfo info;
+    SageGpuCapabilities caps;
+    uint8_t uuid[16];
+    if (!d || d->in_frame)
+        return SAGE_ERR_BUSY;
+    if (ext_backend(d) != SAGE_GPU_BACKEND_VULKAN)
+        return SAGE_ERR_UNSUPPORTED;
+    sage_gpu_trace_info(d, &info, sizeof(info));
+    sage_gpu_vk_ext_caps(d->impl, &caps, uuid);
+    memset(key, 0, 64);
+    memcpy(key, "SAGEPC1", 7);
+    ext_put64(key + 8, SAGE_GPU_EXT_ABI_VERSION);
+    ext_put64(key + 16, ((uint64_t)info.vendor_id << 32) | info.device_id);
+    ext_put64(key + 24, info.driver_version_raw);
+    memcpy(key + 32, uuid, 16);
+    return SAGE_OK;
+}
+SageResult sage_gpu_cache_export(SageGpuDevice *d, void *out, size_t cap, size_t *required) {
+    uint8_t key[64];
+    size_t n = 0;
+    SageResult r = ext_cache_key(d, key);
+    if (r != SAGE_OK)
+        return r;
+    if (!required)
+        return SAGE_ERR_ARGUMENT;
+    r = sage_gpu_pipeline_cache_save(d, NULL, 0, &n);
+    if (r != SAGE_OK)
+        return r;
+    if (n > SIZE_MAX - 64)
+        return SAGE_ERR_LIMIT;
+    *required = n + 64;
+    if (!out)
+        return SAGE_OK;
+    if (cap < n + 64)
+        return SAGE_ERR_LIMIT;
+    r = sage_gpu_pipeline_cache_save(d, (uint8_t *)out + 64, cap - 64, &n);
+    if (r != SAGE_OK)
+        return r;
+    ext_put64(key + 48, n);
+    ext_put64(key + 56, ext_hash((uint8_t *)out + 64, n));
+    memcpy(out, key, 64);
+    return SAGE_OK;
+}
+SageResult sage_gpu_cache_import(SageGpuDevice *d, const void *data, size_t n) {
+    uint8_t key[64];
+    const uint8_t *p = (const uint8_t *)data;
+    SageResult r = ext_cache_key(d, key);
+    if (r != SAGE_OK)
+        return r;
+    if (!p || n < 64 || memcmp(p, key, 48) || ext_get64(p + 48) != n - 64 ||
+        ext_get64(p + 56) != ext_hash(p + 64, n - 64))
+        return SAGE_ERR_ARGUMENT;
+    return sage_gpu_pipeline_cache_load(d, p + 64, n - 64);
 }

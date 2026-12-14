@@ -33,6 +33,8 @@ foreach(REQ_FILE
     "include/sage/sage_gpu.h"
     "include/sage/sage_pack.h"
     "include/sage/sage_trace.h"
+    "include/sage/sage_gpu_ext.h"
+    "include/sage/sage_render_graph.h"
     "share/sage/qualification/capabilities.json"
     "share/sage/qualification/ledger.schema.json"
     "lib/cmake/SAGE/SAGEConfig.cmake"
@@ -55,6 +57,10 @@ endforeach()
 
 # 2b. Parse sage-sdk.json strictly via CMake string(JSON ...) & verify every file SHA-256
 file(READ "${SDK_DIR}/sage-sdk.json" MANIFEST_JSON)
+string(JSON GRAPH_ABI GET "${MANIFEST_JSON}" "capabilities" "render_graph" "abi_version")
+if(NOT GRAPH_ABI EQUAL 1)
+    message(FATAL_ERROR "SDK render graph ABI missing or unsupported")
+endif()
 string(JSON TRACE_ABI GET "${MANIFEST_JSON}" "capabilities" "diagnostics" "trace_abi_version")
 if(NOT TRACE_ABI EQUAL 1)
     message(FATAL_ERROR "SDK diagnostics contract missing or unsupported")

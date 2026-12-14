@@ -1,0 +1,8 @@
+#version 450
+layout(local_size_x=1) in;
+layout(std430,binding=0) buffer Arguments { uint a[]; };
+void main() {
+ a[0]=3; a[1]=1; a[2]=0; a[3]=0;
+ a[4]=3; a[5]=1; a[6]=0; a[7]=0; a[8]=0;
+ a[9]=2; a[10]=2; a[11]=1;
+}

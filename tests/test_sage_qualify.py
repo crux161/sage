@@ -60,6 +60,19 @@ class EvidenceTests(unittest.TestCase):
         rows = q.qualify_features(ledger, "linux", tests, {}, {"physics_backend": "jolt"}, "abc", True)
         self.assertEqual(next(r for r in rows if r["feature"] == "sage_trace.cpu" and r["platform"] == "linux")["qualification"], "unverified")
 
+    def test_native_graph_skip_cannot_be_promoted_by_clear_fixture(self):
+        ledger, errors = q.validate_ledger(ROOT)
+        self.assertFalse(errors)
+        meta = {"physics_backend": "jolt"}
+        sessions = {"vulkan": {"status": "validated", "same_backend_replay": True}}
+        rows = q.qualify_features(ledger, "linux", {"sage_m33_vulkan_test": "unverified"}, sessions, meta, "abc", True)
+        row = next(r for r in rows if r["feature"] == "sage_render_graph.vulkan" and r["platform"] == "linux")
+        self.assertEqual(row["qualification"], "unverified")
+        rows = q.qualify_features(ledger, "linux", {"sage_m33_vulkan_test": "passed"}, {}, meta, "abc", True)
+        row = next(r for r in rows if r["feature"] == "sage_render_graph.vulkan" and r["platform"] == "linux")
+        self.assertEqual(row["qualification"], "validated")
+        self.assertFalse(row["production_qualified"])
+
     def test_skips_are_not_passing_tests(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "ctest.xml"

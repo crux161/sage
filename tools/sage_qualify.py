@@ -181,6 +181,10 @@ def qualify_features(ledger, host, tests, sessions, metadata, revision, source_c
                     selected = feature["backend"] not in ("jolt", "bullet") or feature["backend"] == metadata["physics_backend"]
                     if passed and selected:
                         state, reason = "validated", "named host tests only; no broader shipping qualification"
+                elif case == "ctest.vulkan":
+                    evidence = ["ctest:" + name for name in feature["tests"]]
+                    if evidence and all(tests.get(name) == "passed" for name in feature["tests"]):
+                        state, reason = "validated", "strict-backend native Vulkan fixture only; software Vulkan is API evidence"
                 elif case and case.startswith("session."):
                     backend = case.split(".")[1]
                     run = sessions.get(backend, {})

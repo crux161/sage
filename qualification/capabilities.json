@@ -24,6 +24,8 @@
     "include/sage/sage_denoise.h",
     "include/sage/sage_ecs.h",
     "include/sage/sage_gpu.h",
+    "include/sage/sage_gpu_ext.h",
+    "include/sage/sage_render_graph.h",
     "include/sage/sage_guid.h",
     "include/sage/sage_jobs.h",
     "include/sage/sage_material.h",
@@ -45,6 +47,7 @@
     "include/sage/sage_rt.h",
     "include/sage/sage_rt_hw.h",
     "include/sage/sage_script.h",
+    "include/sage/sage_waka.h",
     "include/sage/sage_seq.h",
     "include/sage/sage_sky.h",
     "include/sage/sage_stream.h",
@@ -1697,6 +1700,70 @@
       },
       "gaps": [
         "Kernel/roundtrip fixture scope; creator workflows and external comparison trials remain unverified."
+      ]
+    },
+    {
+      "id": "sage_render_graph.ink",
+      "owner": "sage_render_graph",
+      "implementation_state": "integrated",
+      "backend": "ink",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_render_graph.c",
+        "src/sage_gpu_upload.c",
+        "src/sage_gpu.c"
+      ],
+      "tests": [
+        "sage_m33_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "M33 mixed fixture and resource-hazard/profile-resize tests only",
+        "queues": "one graphics queue; compute/transfer preferences serialize",
+        "allocation": "object reuse and native Vulkan device-local buffer pages; image suballocation and driver-internal residency excluded"
+      },
+      "gaps": [
+        "GL graph resource metadata/barriers are unsupported",
+        "Multi-queue, native loss recovery, storage images, image suballocation and frame-thread migration of existing renderer remain open",
+        "Physical KUMO/REF_HIGH and other-API/device evidence required separately"
+      ]
+    },
+    {
+      "id": "sage_render_graph.vulkan",
+      "owner": "sage_render_graph",
+      "implementation_state": "integrated",
+      "backend": "vulkan",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_render_graph.c",
+        "src/sage_gpu_upload.c",
+        "src/sage_gpu.c"
+      ],
+      "tests": [
+        "sage_m33_vulkan_test"
+      ],
+      "native_case": "ctest.vulkan",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "M33 mixed fixture and resource-hazard/profile-resize tests only",
+        "queues": "one graphics queue; compute/transfer preferences serialize",
+        "allocation": "object reuse and native Vulkan device-local buffer pages; image suballocation and driver-internal residency excluded"
+      },
+      "gaps": [
+        "GL graph resource metadata/barriers are unsupported",
+        "Multi-queue, native loss recovery, storage images, image suballocation and frame-thread migration of existing renderer remain open",
+        "Physical KUMO/REF_HIGH and other-API/device evidence required separately"
       ]
     }
   ],

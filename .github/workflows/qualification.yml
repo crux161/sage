@@ -23,7 +23,7 @@ jobs:
           submodules: true
       - name: Linux tools and software Vulkan
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang llvm libvulkan1 mesa-vulkan-drivers
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang llvm libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
       - name: Configure
         env:
           CC: ${{ matrix.cc }}
@@ -34,6 +34,12 @@ jobs:
           -DSAGE_ENABLE_VIBRANT=OFF -DSAGE_SANITIZER=${{ matrix.sanitizer }}
       - name: Build
         run: cmake --build build -j 4
+      - name: Enable native Vulkan validation
+        if: matrix.id == 'linux-clang-vulkan'
+        shell: bash
+        run: |
+          echo 'VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation' >> "$GITHUB_ENV"
+          echo 'VK_LAYER_VALIDATE_SYNC=1' >> "$GITHUB_ENV"
       - name: Capture host qualification
         if: matrix.sanitizer == 'none'
         shell: bash

@@ -145,7 +145,7 @@ pins down concrete requirements that shape M1–M4:
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path + M20.5 Vibrant `.vbr` complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` and Vibrant HDDA cinematic rendering with the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
 | Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done** — `sage_flow` staggered-MAC incompressible reference with Chorin splitting, limited RK2/MacCormack transport, a damped-Jacobi pressure reference and PBF diagnostics. **M27 Done** (KUMO device timing open) — versioned `sage_pressure` interface shared with M26: Jacobi, red–black Gauss–Seidel, SOR with an operator-derived ω, an in-house periodic FFT solver, CG with diagonal, MIC(0) or multigrid preconditioning, and a Vulkan-compute multigrid CG (fp32 on the GPU inside double-precision refinement, 7× faster than the CPU at 128³–256³); per-island gauges, monitored budgets and explicit failure policies. AUTO uses FFT where eligible, else the GPU path for large grids when given a device, else CPU multigrid CG, by measured time to tolerance. **M28 Done** — `SAGE_FLUID_CPU_FLIP` hybrid PIC/FLIP liquid behind the existing `sage_fluid` API: tent-weight transfers on a staggered grid, `sage_pressure` projection with a free surface, documented blend (pure PIC as baseline), gravity and collision impulses applied once on the grid, RK2 advection, extrapolation, a volume-drift divergence target, mass-neutral reseeding, moving M19 SDF colliders as a cut-cell boundary with reaction impulses, shown in the M20 demo (L switches PBF/FLIP/PIC); exact mass, ≤ 0.4% volume drift over 10 s, 54% vs 0.9% vortex energy kept against PIC, 0.9 to 209 ms per frame from 4k to 262k particles. **M29 Done** — conservative tiled shallow water, M9/M12 integration and SAGESWE1 checkpoints. **M30 Done** — shared limited field sampling, versioned Perlin/curl noise and bounded Vulkan distance updates. |
-| Production capability & shipping qualification | **M31 diagnostic foundation implemented; qualification gaps open. M32 scoped implementation complete (scheduler, ECS access/commands, async streaming); M33–M60 planned** — no engine-wide parity claim |
+| Production capability & shipping qualification | **M31 diagnostic foundation implemented; qualification gaps open. M32 scoped implementation complete (scheduler, ECS access/commands, async streaming); M33 scoped graph/RHI implementation delivered; M34–M60 planned** — no engine-wide parity claim |
 
 ## RAGE feature map
 
@@ -2698,9 +2698,15 @@ These are recorded in `qualification/capabilities.json`.
 
 ### M33 — Render Graph & Production GPU Resource Management
 
-**Dependencies:** M31/M32; supports M20 and M21–M25 integration incrementally.
+**Status (2026-12-13):** scoped render-graph implementation delivered for Ink and
+native Vulkan. Existing renderer migration and additional backend/device gates
+remain explicit; this is not an engine-wide production qualification.
 
-- [ ] Declare pass reads/writes, resource lifetimes and queue ownership; derive
+**Dependencies:** M31/M32; supports M20 and M21–M25 integration incrementally.
+M32's committed scheduler/ECS work is reused. The attachment/indirect contracts
+below incorporate the existing `claude/m45-gpu-hiz-streaming-4389e3` planning work.
+
+- [x] Declare pass reads/writes, resource lifetimes and queue ownership; derive
   barriers and transient reuse with a readable graph/debug trace. Preserve
   explicit escape hatches for external SDKs with validated synchronization.
 - [ ] Capability-gated 3D/array textures, indirect work, timestamp queries,
@@ -2709,11 +2715,76 @@ These are recorded in `qualification/capabilities.json`.
 - [ ] Device-local allocation/suballocation, staging rings, deferred destruction,
   pipeline compilation/cache compatibility and device-loss handling. Preserve
   tile-local/subpass opportunities and account for real driver allocations.
+- [x] Attachment continuation for M45a-1's two-pass culling: a later raster pass
+  continues color/depth from an earlier one with `LOAD_OP_LOAD` and no clear, and
+  a compute pass (the Hi-Z depth downsample) runs between the two. The graph
+  derives the depth attachment → sampled → attachment barriers, keeps
+  cross-frame resources (previous Hi-Z pyramid, visibility state) alive, and
+  flags each `LOAD_OP_LOAD` continuation on tiled profiles in its debug trace.
+- [x] Indirect argument buffers are graph resources that compute writes and
+  draws or dispatches consume. M45a-1's `HW_RASTER`/`SW_RASTER` buffers and
+  M45a-2's compute raster, 64-bit visibility buffer and material-bin passes
+  then fit the graph without a redesign.
 
 **Exit:** mixed render/compute/upload fixtures pass validation and resource-hazard
-tests; resizing and profile changes do not leak or access retired resources.
-Publish high-water memory and CPU submission cost; asynchronous compute is enabled
-only when measured to improve the relevant workload.
+tests; resizing and profile changes do not leak or access retired resources. A
+two-raster-pass fixture with an intermediate depth-downsample pass matches its
+single-pass reference image. Publish high-water memory and CPU submission cost;
+asynchronous compute is enabled only when measured to improve the relevant
+workload.
+
+**Delivered scope:**
+
+- `sage_render_graph.h` / `sage_render_graph`: bounded C99 pass/resource tables,
+  graph-owned typed/generation-checked IDs, RAW/WAR/WAW edges, explicit
+  dependencies, stable topological scheduling and rejection of cycles, undefined
+  reads, discarded reads, stale imports, invalid usages and callback accesses to
+  undeclared graph resources. Compatible transient objects reuse physical slots
+  only across non-overlapping lifetimes. Persistent/exported lifetimes are retained.
+- Vulkan lowers resource barriers to actual buffer dependencies and image-layout
+  transitions. LOAD attachment transitions work through both the graph and legacy
+  RHI callers; depth sampling between raster passes is covered. The JSON plan
+  includes lifetimes, edges, uses, physical slots, last-frame barriers, queue
+  mapping and tiled-profile LOAD warnings. M31 traces correlate graph/pass/RHI,
+  native timestamp durations and pipeline-create CPU spans without open scopes.
+- Opt-in device-local Vulkan buffer pages suballocate aligned native memory and
+  reuse holes. Legacy mapped buffers retain their API. Logical object estimates
+  and application-owned `vkAllocateMemory` commitment/counts/peaks are separate;
+  neither is OS-wide residency or opaque driver-internal allocation accounting.
+- Bounded staging rings record aligned host-to-device copies without allocating
+  or waiting in the copy call, report capacity pressure and reclaim from native
+  submission fences. Graph-owned passes/resources defer reclamation until their
+  last submission completes. Resize/reset invalidates graph IDs, retains a
+  bounded compatible pool and supports explicit trimming; imports remain borrowed.
+  Atomic history rebinding validates ping-pong mappings and per-frame definition
+  state without recompilation or allocation.
+- Extended structs preserve the older public RHI struct layouts. Native Vulkan
+  supports sampled 3D/array creation and one-mip upload, compute samplers, indirect
+  draws/indexed draws/dispatch and whole-resource copies/barriers. Capabilities
+  gate unavailable paths; no 2D emulation is presented as 3D/array support.
+- Opt-in recording policy rejects shader/pipeline creation during graph recording.
+  Driver cache envelopes verify version, vendor/device/driver, native cache UUID,
+  size and checksum before handing data to Vulkan. Native device-loss observations
+  are sticky and stop graph execution; teardown/recreation is the recovery boundary.
+  Synthetic post-submit errors test propagation and are not labeled native loss.
+- The native fixture uses compute-written indirect arguments, early indexed/non-
+  indexed raster work, compute depth downsampling and a late LOAD continuation.
+  It compares against a one-pass reference image and checks the intermediate
+  depth values. Additional fixtures sample actual 3D/array textures, exercise
+  page-hole reuse, repeated size/profile changes, allocation failures, stale/foreign
+  IDs, read-after-discard, external acknowledgements, cache corruption, upload
+  backpressure and forbidden frame-time compilation.
+
+**Deliberate gates:** all queue preferences currently serialize on one graphics
+queue. Multi-queue/async-compute scheduling stays disabled until there is measured
+benefit. GL graph metadata/barriers, storage-image descriptors, image-memory
+suballocation, bindless/BDA and arbitrary subresource aliasing remain unsupported
+here. Existing `sage_render3d` retains its established path; migrating its full
+M21–M25 frame sequence is incremental G-track work. Legacy native destruction can
+still wait for device idle, so this is not a claim of stall-free multi-frame or
+transfer-queue streaming. Native loss/recovery fault injection, physical KUMO/
+REF_HIGH, other compiler/OS/device runs and complete driver residency accounting
+remain separate qualification gates. See [M33 usage and limits](M33_RENDER_GRAPH.md).
 
 ### M34 — Reproducible Content Builds, Reimport & Shared Caches
 

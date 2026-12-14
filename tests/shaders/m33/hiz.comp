@@ -1,0 +1,11 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform sampler2D depthImage;
+layout(std430,binding=1) buffer HiZ { float depth[]; };
+void main() {
+ ivec2 p=ivec2(gl_GlobalInvocationID.xy); if(any(greaterThanEqual(p,ivec2(16))))return;
+ ivec2 q=p*2;
+ float d=min(min(texelFetch(depthImage,q,0).r,texelFetch(depthImage,q+ivec2(1,0),0).r),
+             min(texelFetch(depthImage,q+ivec2(0,1),0).r,texelFetch(depthImage,q+ivec2(1,1),0).r));
+ depth[p.y*16+p.x]=d;
+}

@@ -8,6 +8,7 @@
  */
 #include "sage/sage_trace.h"
 #include "sage_gpu_internal.h"
+#include "sage_gpu_ext_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1221,6 +1222,7 @@ typedef struct VkBufSlot {
     VkDeviceMemory memory;
     uint64_t size;
     uint64_t alloc_size;
+    uint32_t usage,pool_page; uint64_t pool_offset;
     void* mapped;
 } VkBufSlot;
 
@@ -1234,6 +1236,7 @@ typedef struct VkTexSlot {
     uint32_t width;
     uint32_t height;
     uint32_t mip_levels;
+    uint32_t shape_depth,layers,usage; SageGpuTextureType shape_type;
     SageGpuFormat format;
     int32_t vk_format;
     int32_t current_layout;
@@ -1264,7 +1267,9 @@ typedef struct VkPassSlot {
     int has_depth;
     int is_swapchain_pass;
     int32_t color_final_layout;
+    int32_t color_final_layouts[SAGE_GPU_MAX_COLOR_ATTACHMENTS];
     int32_t depth_final_layout;
+    int color_load[SAGE_GPU_MAX_COLOR_ATTACHMENTS],depth_load;
 } VkPassSlot;
 
 typedef struct VkPipeSlot {
@@ -1309,6 +1314,7 @@ typedef struct VkExtraSwapchainSlot {
     int needs_recreate;
 } VkExtraSwapchainSlot;
 
+typedef struct VkExtPage { VkDeviceMemory memory; uint64_t size; uint32_t memory_type,refs; } VkExtPage;
 typedef struct VkBackend {
     SageGpuHostHooks host;
     void* dl_handle;
@@ -1365,6 +1371,9 @@ typedef struct VkBackend {
     int has_astc;
     int has_anisotropy;
     int has_ray_query;
+    uint64_t ext_peak,ext_allocations,ext_live_allocations;
+    int ext_device_lost,ext_device_error; uint8_t ext_uuid[16];
+    VkExtPage ext_pages[64];
     double last_gpu_time_ms;
     /* M21 timestamp queries: [0] = frame start, [1] = frame end */
     VkQueryPool ts_pool;
@@ -1613,6 +1622,8 @@ static SageResult vk_alloc_memory_flags(VkBackend* vk,
         return SAGE_ERR_NOMEM;
     }
     vk->memory_used_bytes += req->size;
+    ++vk->ext_allocations; ++vk->ext_live_allocations;
+    if(vk->memory_used_bytes>vk->ext_peak)vk->ext_peak=vk->memory_used_bytes;
     return SAGE_OK;
 }
 
@@ -1627,6 +1638,7 @@ static SageResult vk_alloc_memory(VkBackend* vk,
 static void vk_free_memory(VkBackend* vk, VkDeviceMemory mem, uint64_t alloc_size) {
     if (mem != VK_NULL_HANDLE) {
         vk->fpFreeMemory(vk->device, mem, NULL);
+        if(vk->ext_live_allocations)--vk->ext_live_allocations;
         if (vk->memory_used_bytes >= alloc_size) vk->memory_used_bytes -= alloc_size;
         else vk->memory_used_bytes = 0u;
     }
@@ -1740,6 +1752,7 @@ static void vk_transition_image_mips(VkBackend* vk,
     bar.subresourceRange.levelCount = mip_count;
     bar.subresourceRange.baseArrayLayer = 0u;
     bar.subresourceRange.layerCount = 1u;
+    { uint32_t ti; for(ti=0;ti<vk->max_textures;++ti)if(vk->textures[ti].occupied && vk->textures[ti].image==image) { bar.subresourceRange.layerCount=vk->textures[ti].layers; break; } }
     vk->fpCmdPipelineBarrier(cmd,
                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -2005,6 +2018,7 @@ static SageResult vk_buffer_create(void* impl, const SageGpuBufferDesc* desc, Sa
     }
     if (slot == vk->max_buffers) return SAGE_ERR_LIMIT;
 
+    if (desc->usage & SAGE_GPU_BUFFER_INDIRECT) usage |= 0x00000100u;
     if (desc->usage & SAGE_GPU_BUFFER_VERTEX) usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     if (desc->usage & SAGE_GPU_BUFFER_INDEX) usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
     if (desc->usage & SAGE_GPU_BUFFER_UNIFORM) usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
@@ -2050,6 +2064,7 @@ static SageResult vk_buffer_create(void* impl, const SageGpuBufferDesc* desc, Sa
     vk->buffers[slot].occupied = 1;
     vk->buffers[slot].gen++;
     if (vk->buffers[slot].gen == 0u) vk->buffers[slot].gen = 1u;
+    vk->buffers[slot].usage=desc->usage; vk->buffers[slot].pool_page=0;
     vk->buffers[slot].buffer = buf;
     vk->buffers[slot].memory = mem;
     vk->buffers[slot].size = desc->size_bytes;
@@ -2066,7 +2081,10 @@ static void vk_buffer_destroy(void* impl, SageGpuBuffer handle) {
     vk->fpDeviceWaitIdle(vk->device);
     if (b->mapped) vk->fpUnmapMemory(vk->device, b->memory);
     vk->fpDestroyBuffer(vk->device, b->buffer, NULL);
-    vk_free_memory(vk, b->memory, b->alloc_size);
+    if(b->pool_page) {
+        VkExtPage *page=&vk->ext_pages[b->pool_page-1];
+        if(--page->refs==0) { vk_free_memory(vk,page->memory,page->size); memset(page,0,sizeof(*page)); }
+    } else vk_free_memory(vk, b->memory, b->alloc_size);
     b->occupied = 0;
     b->buffer = VK_NULL_HANDLE;
     b->memory = VK_NULL_HANDLE;
@@ -2077,6 +2095,7 @@ static SageResult vk_buffer_upload(void* impl, SageGpuBuffer handle, uint64_t of
     VkBackend* vk = (VkBackend*)impl;
     VkBufSlot* b = vk_get_buf(vk, handle);
     if (!b || !data || offset > b->size || size > b->size - offset) return SAGE_ERR_ARGUMENT;
+    if(!b->mapped)return SAGE_ERR_UNSUPPORTED;
     memcpy((uint8_t*)b->mapped + offset, data, (size_t)size);
     return SAGE_OK;
 }
@@ -2085,12 +2104,13 @@ static SageResult vk_buffer_readback(void* impl, SageGpuBuffer handle, uint64_t 
     VkBackend* vk = (VkBackend*)impl;
     VkBufSlot* b = vk_get_buf(vk, handle);
     if (!b || !out_data || offset > b->size || size > b->size - offset) return SAGE_ERR_ARGUMENT;
+    if(!b->mapped)return SAGE_ERR_UNSUPPORTED;
     vk->fpDeviceWaitIdle(vk->device);
     memcpy(out_data, (const uint8_t*)b->mapped + offset, (size_t)size);
     return SAGE_OK;
 }
 
-static SageResult vk_texture_create(void* impl, const SageGpuTextureDesc* desc, SageGpuTexture* out_tex) {
+static SageResult vk_texture_create_shape(void* impl, const SageGpuTextureDesc* desc, uint32_t shape_depth,uint32_t layers,SageGpuTextureType shape_type,SageGpuTexture* out_tex) {
     VkBackend* vk = (VkBackend*)impl;
     uint32_t slot = vk->max_textures;
     uint32_t i;
@@ -2136,17 +2156,20 @@ static SageResult vk_texture_create(void* impl, const SageGpuTextureDesc* desc, 
         if (desc->usage & SAGE_GPU_TEXTURE_TRANSFER_DST) usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         if (!depth) usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     }
+    /* Stored legacy render passes end in a shader-readable layout. Their native
+     * images therefore need SAMPLED even when the public caller only reads back. */
+    if(!is_transient && (usage&(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))usage|=VK_IMAGE_USAGE_SAMPLED_BIT;
     if (usage == 0u) usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
     memset(&ici, 0, sizeof(ici));
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.imageType = shape_type==SAGE_GPU_TEXTURE_3D?2:VK_IMAGE_TYPE_2D;
     ici.format = vk_fmt;
     ici.extent.width = desc->width;
     ici.extent.height = desc->height;
-    ici.extent.depth = 1u;
+    ici.extent.depth = shape_depth;
     ici.mipLevels = desc->mip_levels ? desc->mip_levels : 1u;
-    ici.arrayLayers = 1u;
+    ici.arrayLayers = layers;
     ici.samples = VK_SAMPLE_COUNT_1_BIT;
     ici.tiling = is_linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
     ici.usage = usage;
@@ -2192,11 +2215,11 @@ static SageResult vk_texture_create(void* impl, const SageGpuTextureDesc* desc, 
     memset(&ivci, 0, sizeof(ivci));
     ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
     ivci.image = img;
-    ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ivci.viewType = shape_type==SAGE_GPU_TEXTURE_3D?2:(shape_type==SAGE_GPU_TEXTURE_2D_ARRAY?5:VK_IMAGE_VIEW_TYPE_2D);
     ivci.format = vk_fmt;
     ivci.subresourceRange.aspectMask = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     ivci.subresourceRange.levelCount = ici.mipLevels;
-    ivci.subresourceRange.layerCount = 1u;
+    ivci.subresourceRange.layerCount = layers;
     if (vk->fpCreateImageView(vk->device, &ivci, NULL, &view) != VK_SUCCESS) {
         vk->fpDestroyImage(vk->device, img, NULL);
         vk_free_memory(vk, mem, req.size);
@@ -2213,6 +2236,7 @@ static SageResult vk_texture_create(void* impl, const SageGpuTextureDesc* desc, 
     vk->textures[slot].width = desc->width;
     vk->textures[slot].height = desc->height;
     vk->textures[slot].mip_levels = ici.mipLevels;
+    vk->textures[slot].shape_type=shape_type;vk->textures[slot].shape_depth=shape_depth; vk->textures[slot].layers=layers; vk->textures[slot].usage=desc->usage;
     vk->textures[slot].format = desc->format;
     vk->textures[slot].vk_format = vk_fmt;
     vk->textures[slot].current_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -2223,6 +2247,9 @@ static SageResult vk_texture_create(void* impl, const SageGpuTextureDesc* desc, 
     return SAGE_OK;
 }
 
+static SageResult vk_texture_create(void *impl,const SageGpuTextureDesc *desc,SageGpuTexture *out) {
+    return vk_texture_create_shape(impl,desc,1,1,0,out);
+}
 static void vk_texture_destroy(void* impl, SageGpuTexture handle) {
     VkBackend* vk = (VkBackend*)impl;
     VkTexSlot* t = vk_get_tex(vk, handle);
@@ -2247,6 +2274,9 @@ static SageResult vk_texture_upload(void* impl, SageGpuTexture handle, const voi
     SageResult res;
     if (!t || !data || size == 0u || t->is_depth) return SAGE_ERR_ARGUMENT;
 
+    if((t->shape_type!=SAGE_GPU_TEXTURE_2D) && t->mip_levels>1)return SAGE_ERR_UNSUPPORTED;
+    { uint64_t required=sage_gpu_estimate_texture_bytes(t->format,t->width,t->height,1)*t->shape_depth*t->layers;
+      if(required && size<required)return SAGE_ERR_ARGUMENT; }
     res = vk_ensure_staging(vk, (uint64_t)size);
     if (res != SAGE_OK) return res;
     memcpy(vk->staging_mapped, data, size);
@@ -2257,10 +2287,10 @@ static SageResult vk_texture_upload(void* impl, SageGpuTexture handle, const voi
                              0u, t->mip_levels, t->current_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     memset(&region, 0, sizeof(region));
     region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.layerCount = 1u;
+    region.imageSubresource.layerCount = t->layers;
     region.imageExtent.width = t->width;
     region.imageExtent.height = t->height;
-    region.imageExtent.depth = 1u;
+    region.imageExtent.depth = t->shape_depth;
     vk->fpCmdCopyBufferToImage(vk->util_cmd, vk->staging_buf, t->image,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
     if (t->mip_levels > 1u && vk->fpCmdBlitImage) {
@@ -2319,6 +2349,7 @@ static SageResult vk_texture_upload_mip(void* impl,
     VkBufferImageCopy region;
     uint32_t mw, mh, m;
     SageResult res;
+    if(t && (t->shape_type!=SAGE_GPU_TEXTURE_2D))return SAGE_ERR_UNSUPPORTED;
     if (!t || !data || size == 0u || t->is_depth || mip_level >= t->mip_levels) {
         return SAGE_ERR_ARGUMENT;
     }
@@ -2367,6 +2398,7 @@ static SageResult vk_texture_readback_rgba8(void* impl, SageGpuTexture handle, u
     SageResult res;
     uint32_t y;
 
+    if(t && (t->shape_type!=SAGE_GPU_TEXTURE_2D))return SAGE_ERR_UNSUPPORTED;
     if (!t || !out_rgba || t->is_depth ||
         (t->format != SAGE_GPU_FORMAT_RGBA8_UNORM && t->format != SAGE_GPU_FORMAT_BGRA8_UNORM) ||
         stride_bytes < (int32_t)(t->width * 4u)) {
@@ -2567,7 +2599,7 @@ static SageResult vk_render_pass_create(void* impl, const SageGpuRenderPassDesc*
         atts[att_count].stencilStoreOp = 1; /* DONT_CARE */
         atts[att_count].initialLayout =
             (a->load_op == SAGE_GPU_LOAD_OP_LOAD && !a->is_swapchain)
-                ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                 : VK_IMAGE_LAYOUT_UNDEFINED;
         atts[att_count].finalLayout =
             a->is_swapchain
@@ -2596,7 +2628,7 @@ static SageResult vk_render_pass_create(void* impl, const SageGpuRenderPassDesc*
         atts[att_count].stencilStoreOp = 1;
         atts[att_count].initialLayout =
             (desc->depth_attachment.load_op == SAGE_GPU_LOAD_OP_LOAD)
-                ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
                 : VK_IMAGE_LAYOUT_UNDEFINED;
         depth_final_layout = (eff_store == SAGE_GPU_STORE_OP_STORE)
                                  ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
@@ -2721,6 +2753,11 @@ static SageResult vk_render_pass_create(void* impl, const SageGpuRenderPassDesc*
     vk->passes[slot].is_swapchain_pass = is_swapchain_pass;
     vk->passes[slot].color_final_layout = color_final_layout;
     vk->passes[slot].depth_final_layout = depth_final_layout;
+    for(i=0;i<desc->color_attachment_count;++i) {
+        vk->passes[slot].color_load[i]=desc->color_attachments[i].load_op==SAGE_GPU_LOAD_OP_LOAD;
+        vk->passes[slot].color_final_layouts[i]=atts[i].finalLayout;
+    }
+    vk->passes[slot].depth_load=desc->has_depth_attachment && desc->depth_attachment.load_op==SAGE_GPU_LOAD_OP_LOAD;
     *out_pass = vk_make_handle(slot, vk->passes[slot].gen);
     return SAGE_OK;
 }
@@ -2982,8 +3019,8 @@ static SageResult vk_graphics_pipeline_create(void* impl,
     return SAGE_OK;
 }
 
-static SageResult vk_compute_pipeline_create(void* impl,
-                                             const SageGpuComputePipelineDesc* desc,
+static SageResult vk_compute_pipeline_create_sampled(void* impl,
+                                             const SageGpuComputePipelineDesc* desc, uint32_t sampled,
                                              SageGpuPipeline* out_pipe) {
     VkBackend* vk = (VkBackend*)impl;
     VkShaderSlot* cs;
@@ -2997,7 +3034,7 @@ static SageResult vk_compute_pipeline_create(void* impl,
     VkPipelineLayoutCreateInfo plci;
     VkComputePipelineCreateInfo cpci;
 
-    uint32_t total_bindings = desc->storage_buffer_count + (desc->accel_struct_count ? 1u : 0u);
+    uint32_t total_bindings = desc?desc->storage_buffer_count + sampled + (desc->accel_struct_count ? 1u : 0u):0;
     if (!desc || !out_pipe || desc->push_constant_size > SAGE_GPU_MAX_PUSH_CONSTANT_BYTES ||
         total_bindings > SAGE_GPU_MAX_BINDINGS ||
         (desc->accel_struct_count > 0u && !vk->has_ray_query)) {
@@ -3020,6 +3057,10 @@ static SageResult vk_compute_pipeline_create(void* impl,
             bindings[bi].descriptorCount = 1u;
             bindings[bi].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
             bi++;
+        }
+        for(i=0;i<sampled;++i) {
+            bindings[bi].binding=bi; bindings[bi].descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            bindings[bi].descriptorCount=1; bindings[bi].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT; ++bi;
         }
         for (i = 0u; i < desc->storage_buffer_count; ++i) {
             bindings[bi].binding = bi;
@@ -3090,6 +3131,9 @@ static SageResult vk_compute_pipeline_create(void* impl,
     return SAGE_OK;
 }
 
+static SageResult vk_compute_pipeline_create(void *impl,const SageGpuComputePipelineDesc *desc,SageGpuPipeline *out) {
+    return vk_compute_pipeline_create_sampled(impl,desc,0,out);
+}
 static void vk_pipeline_destroy(void* impl, SageGpuPipeline handle) {
     VkBackend* vk = (VkBackend*)impl;
     VkPipeSlot* p = vk_get_pipe(vk, handle);
@@ -3248,11 +3292,12 @@ static SageResult vk_frame_begin(void* impl) {
     VkBackend* vk = (VkBackend*)impl;
     VkCommandBufferBeginInfo bi;
     if (vk->in_frame) return SAGE_ERR_BUSY;
+    if (vk->ext_device_lost || vk->ext_device_error) return SAGE_ERR_RENDER;
 
-    vk->fpWaitForFences(vk->device, 1u, &vk->fence, VK_TRUE, ~0ull);
+    { VkResult wr=vk->fpWaitForFences(vk->device,1u,&vk->fence,VK_TRUE,~0ull);
+      if(wr!=VK_SUCCESS) { if(wr==-4)vk->ext_device_lost=1; return SAGE_ERR_RENDER; } }
     vk_collect_timestamps(vk);
     if (vk->ts_valid) vk->last_gpu_time_ms = vk->ts_gpu_ms;
-    vk->fpResetFences(vk->device, 1u, &vk->fence);
     vk->fpResetDescriptorPool(vk->device, vk->desc_pool, 0u);
 
     vk->frame_has_swapchain = 0;
@@ -3388,7 +3433,10 @@ static SageResult vk_cmd_begin_render_pass(void* impl, const SageGpuRenderPassBe
             if (h <= 0) h = (int32_t)t->height;
             if (fb_w <= 0 || (int32_t)t->width < fb_w) fb_w = (int32_t)t->width;
             if (fb_h <= 0 || (int32_t)t->height < fb_h) fb_h = (int32_t)t->height;
-            t->current_layout = rp->color_final_layout;
+            if(t->shape_type!=SAGE_GPU_TEXTURE_2D)return SAGE_ERR_UNSUPPORTED;
+            if(rp->color_load[i] && t->current_layout!=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+                vk_transition_image_mips(vk,vk->cmd,t->image,VK_IMAGE_ASPECT_COLOR_BIT,0,t->mip_levels,t->current_layout,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            t->current_layout = rp->color_final_layouts[i];
             vcount++;
         }
     }
@@ -3405,6 +3453,8 @@ static SageResult vk_cmd_begin_render_pass(void* impl, const SageGpuRenderPassBe
             if (fb_w <= 0 || (int32_t)dt->width < fb_w) fb_w = (int32_t)dt->width;
             if (fb_h <= 0 || (int32_t)dt->height < fb_h) fb_h = (int32_t)dt->height;
         }
+        if(rp->depth_load && dt->current_layout!=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            vk_transition_image_mips(vk,vk->cmd,dt->image,VK_IMAGE_ASPECT_DEPTH_BIT,0,dt->mip_levels,dt->current_layout,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         dt->current_layout = rp->depth_final_layout;
         vcount++;
     }
@@ -3672,7 +3722,11 @@ static SageResult vk_frame_end(void* impl) {
             si.signalSemaphoreCount = sig_count;
             si.pSignalSemaphores = sig_sems;
         }
-        if (vk->fpQueueSubmit(vk->queue, 1u, &si, vk->fence) != VK_SUCCESS) {
+        VkResult reset_result=vk->fpResetFences(vk->device,1u,&vk->fence);
+        if(reset_result!=VK_SUCCESS) { vk->ext_device_error=1;if(reset_result==-4)vk->ext_device_lost=1;vk->in_frame=0;return SAGE_ERR_RENDER; }
+        VkResult submit_result=vk->fpQueueSubmit(vk->queue,1u,&si,vk->fence);
+        if (submit_result != VK_SUCCESS) {
+            vk->ext_device_error=1;if(submit_result==-4)vk->ext_device_lost=1;
             vk->in_frame = 0;
             return SAGE_ERR_RENDER;
         }
@@ -3715,7 +3769,8 @@ static SageResult vk_frame_end(void* impl) {
             }
         } else {
             /* Offscreen readback lane waits synchronously so caller can read pixels right after frame_end. */
-            vk->fpWaitForFences(vk->device, 1u, &vk->fence, VK_TRUE, ~0ull);
+            VkResult waited=vk->fpWaitForFences(vk->device,1u,&vk->fence,VK_TRUE,~0ull);
+            if(waited!=VK_SUCCESS) { if(waited==-4)vk->ext_device_lost=1;vk->in_frame=0;return SAGE_ERR_RENDER; }
         }
     }
     t1 = vk_now_ns();
@@ -4822,6 +4877,7 @@ void* sage_gpu_vk_create(const SageGpuDeviceConfig* config, const SageGpuBackend
         vk->ts_period_ns = (period > 0.0f && period < 1.0e6f) ? (double)period : 0.0;
         vk->ts_mask = (valid_bits >= 64u) ? ~0ull : (valid_bits > 0u ? ((1ull << valid_bits) - 1ull) : 0ull);
     }
+    memcpy(vk->ext_uuid,props.pipelineCacheUUID,16);
     snprintf(vk->device_name, sizeof(vk->device_name), "%s", props.deviceName);
     snprintf(vk->api_version, sizeof(vk->api_version), "Vulkan %u.%u.%u",
              (props.apiVersion >> 22) & 0x7Fu,
@@ -5111,4 +5167,364 @@ void sage_gpu_vk_trace_info(const void *impl,SageTraceGpuInfo *out) {
     out->timestamp_serial=vk->trace_timestamp_serial;
     out->native_gpu_duration_ns=vk->ts_valid?(uint64_t)(vk->ts_gpu_ms*1e6):0;
     out->device_type=vk->trace_device_type; out->vendor_id=vk->trace_vendor_id; out->device_id=vk->trace_device_id; out->driver_version_raw=vk->trace_driver_version;
+}
+
+/* M33 optional explicit-tier commands. Core Vulkan 1.0 entry points, resolved
+ * per-device; no public Vulkan types or bindless/mesh-shader requirement. */
+typedef VkResult (*ExtGetFenceStatus)(VkDevice, VkFence);
+typedef struct ExtBufferBarrier {
+    int32_t sType;
+    const void *pNext;
+    VkFlags srcAccessMask, dstAccessMask;
+    uint32_t srcQueueFamilyIndex, dstQueueFamilyIndex;
+    VkBuffer buffer;
+    VkDeviceSize offset, size;
+} ExtBufferBarrier;
+typedef struct ExtBufferCopy {
+    VkDeviceSize srcOffset, dstOffset, size;
+} ExtBufferCopy;
+typedef void (*ExtCopyBuffer)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const ExtBufferCopy *);
+typedef void (*ExtDrawIndirect)(VkCommandBuffer, VkBuffer, VkDeviceSize, uint32_t, uint32_t);
+typedef void (*ExtDispatchIndirect)(VkCommandBuffer, VkBuffer, VkDeviceSize);
+SageResult sage_gpu_vk_ext_poll(void *raw, int32_t *done) {
+    VkBackend *vk = (VkBackend *)raw;
+    ExtGetFenceStatus fn = (ExtGetFenceStatus)vk_resolve_dev(vk, "vkGetFenceStatus");
+    VkResult r;
+    if (!done || !fn)
+        return SAGE_ERR_UNSUPPORTED;
+    *done = 0;
+    if (vk->ext_device_lost || vk->ext_device_error)
+        return SAGE_ERR_RENDER;
+    r = fn(vk->device, vk->fence);
+    if (r == VK_SUCCESS)
+        *done = 1;
+    else if (r != 1) {
+        if (r == -4)
+            vk->ext_device_lost = 1;
+        return SAGE_ERR_RENDER;
+    }
+    return SAGE_OK;
+}
+SageResult sage_gpu_vk_ext_caps(void *raw, SageGpuCapabilities *out, uint8_t uuid[16]) {
+    VkBackend *vk = (VkBackend *)raw;
+    out->texture_3d = out->texture_arrays = 1;
+    out->indirect_draw = 1;
+    out->indirect_dispatch = vk->has_compute;
+    out->compute_sampled_textures = vk->has_compute;
+    out->native_fences = 1;
+    out->native_timestamps = vk->ts_pool != VK_NULL_HANDLE;
+    out->asynchronous_copy = 1;
+    /* Conservative core-spec minima, not extrapolated vendor limits. */
+    out->max_3d_dimension = 256;
+    out->max_array_layers = 256;
+    out->committed_bytes = vk->memory_used_bytes;
+    out->peak_committed_bytes = vk->ext_peak;
+    out->allocation_count = vk->ext_allocations;
+    out->live_allocations = vk->ext_live_allocations;
+    out->device_lost = vk->ext_device_lost;
+    out->device_error = vk->ext_device_error;
+    memcpy(uuid, vk->ext_uuid, 16);
+    return SAGE_OK;
+}
+SageResult sage_gpu_vk_ext_info(void *raw, SageGpuBuffer bh, SageGpuTexture th,
+                                SageGpuResourceInfo *out) {
+    VkBackend *vk = (VkBackend *)raw;
+    if (bh) {
+        VkBufSlot *b = vk_get_buf(vk, bh);
+        if (!b)
+            return SAGE_ERR_ARGUMENT;
+        out->size_bytes = b->size;
+        out->usage = b->usage;
+        out->memory = b->mapped ? SAGE_GPU_MEMORY_HOST_VISIBLE : SAGE_GPU_MEMORY_DEVICE_LOCAL;
+    } else {
+        VkTexSlot *t = vk_get_tex(vk, th);
+        if (!t)
+            return SAGE_ERR_ARGUMENT;
+        out->texture = 1;
+        out->size_bytes = t->alloc_size;
+        out->usage = t->usage;
+        out->width = t->width;
+        out->height = t->height;
+        out->depth = t->shape_depth;
+        out->layers = t->layers;
+        out->format = t->format;
+        out->type = t->shape_type;
+    }
+    return SAGE_OK;
+}
+SageResult sage_gpu_vk_ext_texture(void *raw, const SageGpuTextureDescEx *desc,
+                                   SageGpuTexture *out) {
+    uint32_t d = desc->depth ? desc->depth : 1, l = desc->layers ? desc->layers : 1;
+    if (l > 256 || (desc->type == SAGE_GPU_TEXTURE_3D &&
+                    (d > 256 || desc->base.width > 256 || desc->base.height > 256)))
+        return SAGE_ERR_UNSUPPORTED;
+    if (desc->type != SAGE_GPU_TEXTURE_2D &&
+        (desc->base.usage &
+         (SAGE_GPU_TEXTURE_TRANSIENT | SAGE_GPU_TEXTURE_LINEAR_HOST |
+          SAGE_GPU_TEXTURE_COLOR_ATTACHMENT | SAGE_GPU_TEXTURE_DEPTH_ATTACHMENT)))
+        return SAGE_ERR_UNSUPPORTED;
+    return vk_texture_create_shape(raw, &desc->base, d, l, desc->type, out);
+}
+SageResult sage_gpu_vk_ext_compute(void *raw, const SageGpuComputePipelineDescEx *d,
+                                   SageGpuPipeline *out) {
+    if (d->sampled_texture_count > SAGE_GPU_MAX_BINDINGS ||
+        d->base.storage_buffer_count > SAGE_GPU_MAX_BINDINGS - d->sampled_texture_count ||
+        d->base.accel_struct_count)
+        return SAGE_ERR_ARGUMENT;
+    return vk_compute_pipeline_create_sampled(raw, &d->base, d->sampled_texture_count, out);
+}
+static VkFlags ext_access(uint32_t a) {
+    VkFlags v = 0;
+    if (a & (SAGE_GPU_ACCESS_SAMPLED | SAGE_GPU_ACCESS_STORAGE_READ))
+        v |= VK_ACCESS_SHADER_READ_BIT;
+    if (a & SAGE_GPU_ACCESS_STORAGE_WRITE)
+        v |= VK_ACCESS_SHADER_WRITE_BIT;
+    if (a & SAGE_GPU_ACCESS_COLOR_READ)
+        v |= 0x80;
+    if (a & SAGE_GPU_ACCESS_COLOR_WRITE)
+        v |= 0x100;
+    if (a & SAGE_GPU_ACCESS_DEPTH_READ)
+        v |= 0x200;
+    if (a & SAGE_GPU_ACCESS_DEPTH_WRITE)
+        v |= 0x400;
+    if (a & SAGE_GPU_ACCESS_TRANSFER_READ)
+        v |= VK_ACCESS_TRANSFER_READ_BIT;
+    if (a & SAGE_GPU_ACCESS_TRANSFER_WRITE)
+        v |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (a & SAGE_GPU_ACCESS_INDIRECT)
+        v |= 1;
+    if (a & SAGE_GPU_ACCESS_INDEX)
+        v |= 2;
+    if (a & SAGE_GPU_ACCESS_VERTEX)
+        v |= 4;
+    if (a & SAGE_GPU_ACCESS_UNIFORM)
+        v |= 8;
+    if (a & SAGE_GPU_ACCESS_HOST_READ)
+        v |= VK_ACCESS_HOST_READ_BIT;
+    if (a & SAGE_GPU_ACCESS_HOST_WRITE)
+        v |= 0x4000;
+    return v;
+}
+SageResult sage_gpu_vk_ext_barrier(void *raw, const SageGpuResourceBarrier *d) {
+    VkBackend *vk = (VkBackend *)raw;
+    if (!vk->in_frame || vk->in_render_pass || vk->ext_device_lost)
+        return SAGE_ERR_BUSY;
+    if (d->buffer) {
+        VkBufSlot *b = vk_get_buf(vk, d->buffer);
+        ExtBufferBarrier bar;
+        if (!b)
+            return SAGE_ERR_ARGUMENT;
+        memset(&bar, 0, sizeof(bar));
+        bar.sType = 44;
+        bar.srcAccessMask = ext_access(d->before);
+        bar.dstAccessMask = ext_access(d->after);
+        bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex = 0xffffffffu;
+        bar.buffer = b->buffer;
+        bar.size = VK_WHOLE_SIZE;
+        vk->fpCmdPipelineBarrier(vk->cmd,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0,
+                                 0, NULL, 1, &bar, 0, NULL);
+    } else {
+        VkTexSlot *t = vk_get_tex(vk, d->texture);
+        VkImageMemoryBarrier bar;
+        int32_t layout;
+        if (!t)
+            return SAGE_ERR_ARGUMENT;
+        if (d->after & SAGE_GPU_ACCESS_TRANSFER_WRITE)
+            layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        else if (d->after & SAGE_GPU_ACCESS_TRANSFER_READ)
+            layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        else if (d->after & (SAGE_GPU_ACCESS_DEPTH_READ | SAGE_GPU_ACCESS_DEPTH_WRITE))
+            layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        else if (d->after & (SAGE_GPU_ACCESS_COLOR_READ | SAGE_GPU_ACCESS_COLOR_WRITE))
+            layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        else if (d->after & (SAGE_GPU_ACCESS_STORAGE_READ | SAGE_GPU_ACCESS_STORAGE_WRITE))
+            layout = 1; /* GENERAL */
+        else
+            layout = t->is_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                 : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        memset(&bar, 0, sizeof(bar));
+        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.oldLayout = t->current_layout;
+        bar.newLayout = layout;
+        bar.srcAccessMask =
+            t->current_layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : ext_access(d->before);
+        bar.dstAccessMask = ext_access(d->after);
+        bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex = 0xffffffffu;
+        bar.image = t->image;
+        bar.subresourceRange.aspectMask =
+            t->is_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+        bar.subresourceRange.levelCount = t->mip_levels;
+        bar.subresourceRange.layerCount = t->layers;
+        vk->fpCmdPipelineBarrier(vk->cmd,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0,
+                                 0, NULL, 0, NULL, 1, &bar);
+        t->current_layout = layout;
+    }
+    return SAGE_OK;
+}
+SageResult sage_gpu_vk_ext_copy(void *raw, SageGpuBuffer sh, uint64_t so, SageGpuBuffer dh,
+                                uint64_t off, uint64_t size) {
+    VkBackend *vk = (VkBackend *)raw;
+    VkBufSlot *s = vk_get_buf(vk, sh), *d = vk_get_buf(vk, dh);
+    ExtBufferCopy region;
+    ExtCopyBuffer fn = (ExtCopyBuffer)vk_resolve_dev(vk, "vkCmdCopyBuffer");
+    if (!s || !d || !fn || vk->in_render_pass || !vk->in_frame || so > s->size ||
+        size > s->size - so || off > d->size || size > d->size - off ||
+        !(s->usage & SAGE_GPU_BUFFER_TRANSFER_SRC) || !(d->usage & SAGE_GPU_BUFFER_TRANSFER_DST) ||
+        (sh == dh && so < off + size && off < so + size))
+        return SAGE_ERR_ARGUMENT;
+    region.srcOffset = so;
+    region.dstOffset = off;
+    region.size = size;
+    fn(vk->cmd, s->buffer, d->buffer, 1, &region);
+    return SAGE_OK;
+}
+SageResult sage_gpu_vk_ext_indirect(void *raw, SageGpuBuffer handle, uint64_t off, int32_t mode) {
+    VkBackend *vk = (VkBackend *)raw;
+    VkBufSlot *b = vk_get_buf(vk, handle);
+    uint64_t size = mode == 2 ? 12 : (mode ? 20 : 16);
+    if (!b || !(b->usage & SAGE_GPU_BUFFER_INDIRECT) || off > b->size || size > b->size - off ||
+        !vk->in_frame || !vk->bound_pipe)
+        return SAGE_ERR_ARGUMENT;
+    if (mode == 2) {
+        ExtDispatchIndirect fn = (ExtDispatchIndirect)vk_resolve_dev(vk, "vkCmdDispatchIndirect");
+        if (vk->in_render_pass || !vk->bound_pipe->is_compute || !fn)
+            return SAGE_ERR_ARGUMENT;
+        if (vk_flush_descriptors(vk) != SAGE_OK)
+            return SAGE_ERR_RENDER;
+        fn(vk->cmd, b->buffer, off);
+    } else {
+        ExtDrawIndirect fn = (ExtDrawIndirect)vk_resolve_dev(vk, mode ? "vkCmdDrawIndexedIndirect"
+                                                                      : "vkCmdDrawIndirect");
+        if (!vk->in_render_pass || vk->bound_pipe->is_compute || !fn)
+            return SAGE_ERR_ARGUMENT;
+        if (vk_flush_descriptors(vk) != SAGE_OK)
+            return SAGE_ERR_RENDER;
+        fn(vk->cmd, b->buffer, off, 1, (uint32_t)size);
+    }
+    return SAGE_OK;
+}
+/* Device-local buffer pages, first-fit by requirements alignment. Only explicit
+ * graph allocations use these pages; legacy mapped buffers retain their model. */
+SageResult sage_gpu_vk_ext_local(void *raw, const SageGpuBufferDesc *desc, SageGpuBuffer *out) {
+    VkBackend *vk = (VkBackend *)raw;
+    VkBufferCreateInfo ci;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkMemoryRequirements req, allocation;
+    VkFlags usage = 0;
+    uint32_t slot, page, free_page = 64, i;
+    int32_t mt;
+    uint64_t offset = 0;
+    SageResult r;
+    if (!desc || !out || !desc->size_bytes || desc->initial_data)
+        return SAGE_ERR_ARGUMENT;
+    if (desc->usage & SAGE_GPU_BUFFER_ACCEL_INPUT)
+        return SAGE_ERR_UNSUPPORTED;
+    for (slot = 0; slot < vk->max_buffers && vk->buffers[slot].occupied; ++slot) {
+    }
+    if (slot == vk->max_buffers)
+        return SAGE_ERR_LIMIT;
+    if (desc->usage & SAGE_GPU_BUFFER_VERTEX)
+        usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    if (desc->usage & SAGE_GPU_BUFFER_INDEX)
+        usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    if (desc->usage & SAGE_GPU_BUFFER_UNIFORM)
+        usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    if (desc->usage & SAGE_GPU_BUFFER_STORAGE)
+        usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (desc->usage & SAGE_GPU_BUFFER_INDIRECT)
+        usage |= 0x100;
+    usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    memset(&ci, 0, sizeof(ci));
+    ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    ci.size = desc->size_bytes;
+    ci.usage = usage;
+    if (vk->fpCreateBuffer(vk->device, &ci, NULL, &buffer) != VK_SUCCESS)
+        return SAGE_ERR_RENDER;
+    vk->fpGetBufferMemoryRequirements(vk->device, buffer, &req);
+    mt = find_memory_type(vk, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt < 0) {
+        vk->fpDestroyBuffer(vk->device, buffer, NULL);
+        return SAGE_ERR_UNSUPPORTED;
+    }
+    for (page = 0; page < 64; ++page) {
+        VkExtPage *p = &vk->ext_pages[page];
+        int overlap;
+        if (!p->refs) {
+            if (free_page == 64)
+                free_page = page;
+            continue;
+        }
+        if (p->memory_type != (uint32_t)mt)
+            continue;
+        offset = 0;
+        do {
+            overlap = 0;
+            if (offset > UINT64_MAX - (req.alignment - 1))
+                break;
+            offset = (offset + req.alignment - 1) & ~(req.alignment - 1);
+            for (i = 0; i < vk->max_buffers; ++i) {
+                VkBufSlot *b = &vk->buffers[i];
+                if (!b->occupied || b->pool_page != page + 1)
+                    continue;
+                if (offset < b->pool_offset + b->alloc_size && b->pool_offset < offset + req.size) {
+                    offset = b->pool_offset + b->alloc_size;
+                    overlap = 1;
+                    break;
+                }
+            }
+        } while (overlap && offset <= p->size);
+        if (!overlap && offset <= p->size && req.size <= p->size - offset)
+            break;
+    }
+    if (page == 64) {
+        VkExtPage *p;
+        if (free_page == 64) {
+            vk->fpDestroyBuffer(vk->device, buffer, NULL);
+            return SAGE_ERR_LIMIT;
+        }
+        page = free_page;
+        p = &vk->ext_pages[page];
+        allocation = req;
+        allocation.size = req.size < (1u << 20) ? (1u << 20) : req.size;
+        allocation.memoryTypeBits = 1u << (uint32_t)mt;
+        r = vk_alloc_memory(vk, &allocation, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &p->memory);
+        if (r != SAGE_OK) {
+            vk->fpDestroyBuffer(vk->device, buffer, NULL);
+            return r;
+        }
+        p->memory_type = (uint32_t)mt;
+        p->size = allocation.size;
+        offset = 0;
+    }
+    if (vk->fpBindBufferMemory(vk->device, buffer, vk->ext_pages[page].memory, offset) !=
+        VK_SUCCESS) {
+        VkExtPage *p = &vk->ext_pages[page];
+        vk->fpDestroyBuffer(vk->device, buffer, NULL);
+        if (!p->refs) {
+            vk_free_memory(vk, p->memory, p->size);
+            memset(p, 0, sizeof(*p));
+        }
+        return SAGE_ERR_RENDER;
+    }
+    {
+        VkBufSlot *b = &vk->buffers[slot];
+        b->occupied = 1;
+        if (!++b->gen)
+            ++b->gen;
+        b->buffer = buffer;
+        b->memory = vk->ext_pages[page].memory;
+        b->size = desc->size_bytes;
+        b->alloc_size = req.size;
+        b->mapped = NULL;
+        b->pool_page = page + 1;
+        b->pool_offset = offset;
+        b->usage = desc->usage;
+        ++vk->ext_pages[page].refs;
+        *out = vk_make_handle(slot, b->gen);
+    }
+    return SAGE_OK;
 }
