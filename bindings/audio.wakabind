@@ -3,7 +3,7 @@
 name = "sage.audio"
 header = "sage_waka_bindings.h"
 version = 1
-doc = "Deferred spatial audio playback and adaptive audio events."
+doc = "Deferred spatial audio playback, adaptive music transport, quantized stem fades, stingers, and mixer buses/parameters."
 
 [[fn]]
 waka = "play_at(sound: Audio, entity: Entity)"
@@ -20,3 +20,91 @@ effect = "deferred"
 doc = "Queue an adaptive audio event optionally attached to an entity."
 stability = "stable"
 capability = "audio.events"
+
+[[fn]]
+waka = "music_set_tempo(bpm: number, beats_per_bar: u32)"
+c = "sage_waka_audio_music_set_tempo"
+effect = "deferred"
+doc = "Set adaptive music transport tempo in BPM [30, 300] and beats per bar [1, 16] (sage_audio_music_set_tempo)."
+stability = "stable"
+capability = "audio.music"
+
+[[fn]]
+waka = "music_start(restart_transport: boolean)"
+c = "sage_waka_audio_music_start"
+effect = "deferred"
+doc = "Start or resume the adaptive music transport (sage_audio_music_start)."
+stability = "stable"
+capability = "audio.music"
+
+[[fn]]
+waka = "music_pause()"
+c = "sage_waka_audio_music_pause"
+effect = "deferred"
+doc = "Pause the adaptive music transport (sage_audio_music_pause)."
+stability = "stable"
+capability = "audio.music"
+
+[[fn]]
+waka = "music_bar(): u32"
+c = "sage_waka_audio_music_bar"
+effect = "read"
+doc = "Return the current zero-based musical bar index (sage_audio_music_position)."
+stability = "stable"
+capability = "audio.music"
+
+[[fn]]
+waka = "music_beat(): u32"
+c = "sage_waka_audio_music_beat"
+effect = "read"
+doc = "Return the current zero-based beat within the bar (sage_audio_music_position)."
+stability = "stable"
+capability = "audio.music"
+
+[[fn]]
+waka = "music_beat_fraction(): number"
+c = "sage_waka_audio_music_beat_fraction"
+effect = "read"
+doc = "Return the fractional position [0, 1) within the current beat (sage_audio_music_position)."
+stability = "stable"
+capability = "audio.music"
+
+[[fn]]
+waka = "stem_fade(stem: u32, gain: number, duration_seconds: number)"
+c = "sage_waka_audio_stem_fade"
+effect = "deferred"
+doc = "Fade an adaptive music stem immediately over duration_seconds (sage_audio_stem_fade)."
+stability = "stable"
+capability = "audio.stems"
+
+[[fn]]
+waka = "stem_fade_quantized(stem: u32, gain: number, duration_seconds: number, quantize: string)"
+c = "sage_waka_audio_stem_fade_quantized"
+effect = "deferred"
+doc = "Schedule a bar/beat-quantized stem fade where quantize is 'immediate', 'next_beat', or 'next_bar' (sage_audio_stem_fade_quantized)."
+stability = "stable"
+capability = "audio.stems"
+
+[[fn]]
+waka = "stinger_queue(event: u32, intensity: number, quantize: string)"
+c = "sage_waka_audio_stinger_queue"
+effect = "deferred"
+doc = "Queue a musical stinger event for 'immediate', 'next_beat', or 'next_bar' (sage_audio_stinger_queue)."
+stability = "stable"
+capability = "audio.stems"
+
+[[fn]]
+waka = "parameter_fade(parameter: u32, value: number, duration_seconds: number)"
+c = "sage_waka_audio_parameter_fade"
+effect = "deferred"
+doc = "Smoothly fade an adaptive audio parameter (sage_audio_parameter_fade)."
+stability = "stable"
+capability = "audio.parameters"
+
+[[fn]]
+waka = "bus_fade(bus: u32, gain: number, duration_seconds: number)"
+c = "sage_waka_audio_bus_fade"
+effect = "deferred"
+doc = "Smoothly fade an audio mixer bus gain (sage_audio_bus_fade)."
+stability = "stable"
+capability = "audio.buses"

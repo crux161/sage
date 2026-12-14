@@ -38,6 +38,8 @@ typedef struct WakaQueryDiagnostic {
  * Sessions are single-thread owned. Callbacks must not throw across C. */
 WAKA_API WakaQuery* waka_query_create(const WakaFileProvider*,const WakaQueryConfig*,WakaDiagnostic*);
 WAKA_API void waka_query_destroy(WakaQuery*);
+/* Register an extra @alias -> virtual_path mapping (e.g. "@pkg/@jsdotlua/shared"). */
+WAKA_API int waka_query_add_alias(WakaQuery*,const char* alias,const char* virtual_path,WakaDiagnostic*);
 /* Status: 0 success, 1 source diagnostics, 2 invalid request, 3 internal error.
  * Flags: 1 strip META, 2 strip DBUG, 4 pure-Luau package mode. */
 WAKA_API int waka_query_check(WakaQuery*,const char* entry,uint32_t flags,WakaQueryResult*,WakaDiagnostic*);

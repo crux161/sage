@@ -8,7 +8,10 @@ Scope: Parser.cpp, Parser.h and ParseOptions.h only. No lexer, AST-class,
 analyzer, compiler or runtime changes. `wakaSyntax` defaults false. Package
 mode and the existing W0 API continue to parse upstream Luau.
 
-Effect attributes retain their names in existing AstAttr nodes. sync/race/rush
+Effect attributes retain their names in existing AstAttr nodes. W7 adds
+`@migrate(old_type)` as a function attribute taking exactly one type argument
+(retained in `AstAttr.args`); the `@name` shorthand parses an optional argument
+list for it. sync/race/rush
 produce runtime calls with an ordered table of closures; branch/defer capture
 one whole block. `try call` produces a protected-call closure. Synthetic
 closures are parsed in new function/local scopes so captured locals retain

@@ -1,6 +1,8 @@
+diff --git a/Ast/include/Luau/ParseOptions.h b/Ast/include/Luau/ParseOptions.h
+index 19a0ea6..edfaf6e 100644
 --- a/Ast/include/Luau/ParseOptions.h
 +++ b/Ast/include/Luau/ParseOptions.h
-@@ -26,6 +26,7 @@
+@@ -26,6 +26,7 @@ struct FragmentParseResumeSettings
  
  struct ParseOptions
  {
@@ -8,9 +10,11 @@
      bool allowDeclarationSyntax = false;
      bool captureComments = false;
      std::optional<FragmentParseResumeSettings> parseFragment = std::nullopt;
+diff --git a/Ast/include/Luau/Parser.h b/Ast/include/Luau/Parser.h
+index 257bbb8..14dbcdf 100644
 --- a/Ast/include/Luau/Parser.h
 +++ b/Ast/include/Luau/Parser.h
-@@ -118,6 +118,10 @@
+@@ -118,6 +118,10 @@ private:
      // local namelist [`=' explist]
      // laststat ::= return [explist] | break
      AstStat* parseStat();
@@ -21,7 +25,7 @@
  
      // if exp then block {elseif exp then block} [else block] end
      AstStat* parseIf();
-@@ -496,6 +500,7 @@
+@@ -496,6 +500,7 @@ private:
      struct Function
      {
          bool vararg;
@@ -29,9 +33,11 @@
          unsigned int loopDepth;
  
          Function()
+diff --git a/Ast/src/Parser.cpp b/Ast/src/Parser.cpp
+index dd5176d..33028af 100644
 --- a/Ast/src/Parser.cpp
 +++ b/Ast/src/Parser.cpp
-@@ -444,6 +444,19 @@
+@@ -444,6 +444,19 @@ AstStatBlock* Parser::parseBlockNoScope()
  // laststat ::= return [explist] | break
  AstStat* Parser::parseStat()
  {
@@ -51,7 +57,7 @@
      // guess the type from the token type
      switch (lexer.current().type)
      {
-@@ -1093,6 +1106,15 @@
+@@ -1093,6 +1106,24 @@ std::optional<AstAttr::Type> Parser::validateAttribute(
      const AstArray<AstExpr*>& args
  )
  {
@@ -64,10 +70,44 @@
 +            report(loc, "Effect attribute '@%s' takes no arguments", attributeName);
 +        return AstAttr::Type::Unknown;
 +    }
++    if (options.wakaSyntax && !strcmp(attributeName, "migrate"))
++    {
++        for (const AstAttr* attr : attributes)
++            if (attr->name == attributeName)
++                report(loc, "Cannot duplicate attribute '@%s'", attributeName);
++        if (args.size != 1)
++            report(loc, "Attribute '@migrate' requires one old-type argument");
++        return AstAttr::Type::Unknown;
++    }
      // check if the attribute name is valid
      std::optional<AstAttr::Type> type;
      std::optional<AttributeArgumentsValidator> argsValidator;
-@@ -2589,6 +2611,7 @@
+@@ -1254,11 +1285,21 @@ void Parser::parseAttribute(TempVector<AstAttr*>& attributes)
+     Location loc = lexer.current().location;
+ 
+     const char* name = lexer.current().name;
+-    std::optional<AstAttr::Type> type = validateAttribute(loc, name, attributes, empty);
+-
+     nextLexeme();
+ 
+-    AstAttr* node = allocator.alloc<AstAttr>(loc, type.value_or(AstAttr::Type::Unknown), empty, AstName(name));
++    AstArray<AstExpr*> args = empty;
++    Location attrLoc = loc;
++    if (options.wakaSyntax && name && !strcmp(name, "migrate") && lexer.current().type == '(')
++    {
++        auto [parsedArgs, argsLocation, exprLocation] = parseCallList(nullptr, nullptr);
++        (void)exprLocation;
++        args = parsedArgs;
++        attrLoc = Location(loc.begin, argsLocation.end);
++    }
++
++    std::optional<AstAttr::Type> type = validateAttribute(loc, name, attributes, args);
++
++    AstAttr* node = allocator.alloc<AstAttr>(attrLoc, type.value_or(AstAttr::Type::Unknown), args, AstName(name));
+     attributes.push_back(node);
+     if (options.storeCstData)
+         cstNodeMap[node] = allocator.alloc<CstAttr>(/* hasAt */ true);
+@@ -2589,6 +2630,7 @@ std::pair<AstExprFunction*, AstLocal*> Parser::parseFunctionBody(
  
      Function fun;
      fun.vararg = vararg;
@@ -75,7 +115,7 @@
  
      functionStack.emplace_back(fun);
  
-@@ -3978,9 +4001,93 @@
+@@ -3978,9 +4020,93 @@ AstExpr* Parser::parseNameExpr(const char* context)
      return allocator.alloc<AstExprGlobal>(name->location, name->name);
  }
  

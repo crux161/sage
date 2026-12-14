@@ -110,6 +110,16 @@ SageResult sage_waka_load_container(SageWakaWorld* waka,
                                     char* err_buf,
                                     size_t err_cap);
 
+/* Package-mode runtime helpers for pure-Luau packages (U0/U1: react-lua, waka/react-ui). */
+SageResult sage_waka_enable_package_shims(SageWakaWorld* waka);
+SageResult sage_waka_add_module_alias(SageWakaWorld* waka, const char* alias, const char* target_path);
+SageResult sage_waka_register_module_container(SageWakaWorld* waka,
+                                               const char* module_name,
+                                               const void* container_bytes,
+                                               size_t byte_size,
+                                               char* err_buf,
+                                               size_t err_cap);
+
 /* Loads a SAGE_ASSET_SCRIPT asset directly from a mounted SageAssetManager. */
 SageResult sage_waka_load_asset(SageWakaWorld* waka,
                                 const SageAssetManager* assets,
@@ -322,6 +332,98 @@ SageResult sage_waka_restore(SageWakaWorld* waka,
                              const void* bytes,
                              size_t size);
 void sage_waka_free_buffer(const SageWakaWorld* waka, void* buf, size_t size);
+
+/* =========================================================================
+ * W7 hot reload & Tier A VM snapshots (Ω12 / Ω13)
+ * =========================================================================*/
+typedef struct SageWakaReloadReport {
+    int32_t rejected;
+    size_t added_fields;
+    size_t removed_fields;
+    size_t migrated_fields;
+    size_t affected_instances;
+    size_t cancelled_fibers;
+    size_t restarted_owners;
+    char message[128];
+} SageWakaReloadReport;
+
+SageResult sage_waka_reload(SageWakaWorld* waka,
+                            const char* module_name,
+                            const void* container_bytes,
+                            size_t byte_size,
+                            SageWakaReloadReport* out_report,
+                            char* err_buf,
+                            size_t err_cap);
+
+/* Tier A full VM snapshot/restore (captures committed pool + tick; restore resets
+ * transient fibers/groups/events for deterministic re-simulation). */
+SageResult sage_waka_vm_snapshot(SageWakaWorld* waka,
+                                 uint8_t** out_bytes,
+                                 size_t* out_size);
+SageResult sage_waka_vm_restore(SageWakaWorld* waka,
+                                const void* bytes,
+                                size_t size);
+void sage_waka_vm_free_buffer(SageWakaWorld* waka, void* buf, size_t size);
+
+/* =========================================================================
+ * W8 runtime stats & debugger hooks (Ω14) + W8b inheritance queries (DR-W-0018)
+ * =========================================================================*/
+typedef struct SageWakaStats {
+    uint64_t total_steps;
+    uint64_t total_instructions;
+    uint32_t last_step_instructions;
+    uint32_t max_instructions_per_step;
+    uint64_t native_calls;
+    uint64_t rollbacks;
+    uint64_t reloads;
+    size_t active_fibers;
+    size_t peak_fibers;
+    size_t memory_bytes;
+    size_t memory_cap;
+} SageWakaStats;
+
+SageResult sage_waka_get_stats(const SageWakaWorld* waka, SageWakaStats* out_stats);
+
+/* Returns 1 if `schema_name` equals `base_name` or descends from it (O(depth), zero alloc). */
+int32_t sage_waka_schema_is_derived_from(const SageWakaWorld* waka,
+                                         const char* schema_name,
+                                         const char* base_name);
+
+typedef enum SageWakaDebugAction {
+    SAGE_WAKA_DBG_CONTINUE = 0,
+    SAGE_WAKA_DBG_STEP_IN = 1,
+    SAGE_WAKA_DBG_STEP_OVER = 2,
+    SAGE_WAKA_DBG_STEP_OUT = 3
+} SageWakaDebugAction;
+
+typedef struct SageWakaDebugStop {
+    int32_t kind;
+    uint32_t breakpoint_id;
+    uint64_t fiber_id;
+    SageEntity owner;
+    char source_path[128];
+    int32_t line;
+    char function_name[64];
+} SageWakaDebugStop;
+
+typedef SageWakaDebugAction (*SageWakaDebugHandlerFn)(void* user_data,
+                                                      const SageWakaDebugStop* stop);
+
+SageResult sage_waka_debug_attach(SageWakaWorld* waka,
+                                  SageWakaDebugHandlerFn handler,
+                                  void* user_data);
+void sage_waka_debug_detach(SageWakaWorld* waka);
+uint32_t sage_waka_debug_add_breakpoint(SageWakaWorld* waka,
+                                        const char* source,
+                                        int32_t line,
+                                        const char* condition);
+void sage_waka_debug_clear_breakpoints(SageWakaWorld* waka);
+SageResult sage_waka_debug_eval(SageWakaWorld* waka,
+                                uint64_t fiber_id,
+                                int32_t frame_index,
+                                const char* expr,
+                                char* out_value,
+                                size_t out_cap);
 
 #ifdef __cplusplus
 } /* extern "C" */

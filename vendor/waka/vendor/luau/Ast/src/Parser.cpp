@@ -1119,6 +1119,15 @@ std::optional<AstAttr::Type> Parser::validateAttribute(
             report(loc, "Effect attribute '@%s' takes no arguments", attributeName);
         return AstAttr::Type::Unknown;
     }
+    if (options.wakaSyntax && !strcmp(attributeName, "migrate"))
+    {
+        for (const AstAttr* attr : attributes)
+            if (attr->name == attributeName)
+                report(loc, "Cannot duplicate attribute '@%s'", attributeName);
+        if (args.size != 1)
+            report(loc, "Attribute '@migrate' requires one old-type argument");
+        return AstAttr::Type::Unknown;
+    }
     // check if the attribute name is valid
     std::optional<AstAttr::Type> type;
     std::optional<AttributeArgumentsValidator> argsValidator;
@@ -1280,11 +1289,21 @@ void Parser::parseAttribute(TempVector<AstAttr*>& attributes)
     Location loc = lexer.current().location;
 
     const char* name = lexer.current().name;
-    std::optional<AstAttr::Type> type = validateAttribute(loc, name, attributes, empty);
-
     nextLexeme();
 
-    AstAttr* node = allocator.alloc<AstAttr>(loc, type.value_or(AstAttr::Type::Unknown), empty, AstName(name));
+    AstArray<AstExpr*> args = empty;
+    Location attrLoc = loc;
+    if (options.wakaSyntax && name && !strcmp(name, "migrate") && lexer.current().type == '(')
+    {
+        auto [parsedArgs, argsLocation, exprLocation] = parseCallList(nullptr, nullptr);
+        (void)exprLocation;
+        args = parsedArgs;
+        attrLoc = Location(loc.begin, argsLocation.end);
+    }
+
+    std::optional<AstAttr::Type> type = validateAttribute(loc, name, attributes, args);
+
+    AstAttr* node = allocator.alloc<AstAttr>(attrLoc, type.value_or(AstAttr::Type::Unknown), args, AstName(name));
     attributes.push_back(node);
     if (options.storeCstData)
         cstNodeMap[node] = allocator.alloc<CstAttr>(/* hasAt */ true);
@@ -4099,6 +4118,19 @@ AstStat* Parser::parseWakaComponent()
     Lexeme start = lexer.current();
     nextLexeme();
     Name compName = parseName("component name");
+    AstExpr* baseExpr = nullptr;
+    if (lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "extends" && lexer.lookahead().type == Lexeme::Name)
+    {
+        nextLexeme();
+        baseExpr = parseNameExpr("base component name");
+        while (lexer.current().type == '.')
+        {
+            Position dotPos = lexer.current().location.begin;
+            nextLexeme();
+            Name prop = parseName("base component member");
+            baseExpr = allocator.alloc<AstExprIndexName>(Location(baseExpr->location, prop.location), baseExpr, prop.name, prop.location, dotPos, '.');
+        }
+    }
     if (functionStack.size() > 1)
         report(start.location, "component declarations are only allowed at module top level");
     std::vector<AstExprTable::Item> items;
@@ -4162,8 +4194,8 @@ AstStat* Parser::parseWakaComponent()
     const char* cname = compName.name.value ? compName.name.value : "";
     auto* fieldsTable = allocator.alloc<AstExprTable>(compLoc, copy(items.data(), items.size()));
     auto* nameStr = allocator.alloc<AstExprConstantString>(compName.location, copy(cname, strlen(cname)), AstExprConstantString::QuoteStyle::QuotedSimple);
-    AstExpr* compArgs[2] = {fieldsTable, nameStr};
-    auto* compCall = wakaCall("__waka_component", compLoc, copy(compArgs, 2), false);
+    AstExpr* compArgs[3] = {fieldsTable, nameStr, baseExpr};
+    auto* compCall = wakaCall("__waka_component", compLoc, copy(compArgs, baseExpr ? 3 : 2), false);
     AstLocal* local = pushLocal(Binding(compName, nullptr, {0, 0}));
     recursionCounter = oldRecursionCount;
     return allocator.alloc<AstStatLocal>(compLoc, copy(&local, 1), copy(&compCall, 1), std::optional<Location>(compName.location));

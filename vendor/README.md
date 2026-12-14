@@ -20,7 +20,7 @@ with their code and update the revision below when refreshing a snapshot.
 | `bc7enc_rdo/` | <https://github.com/richgel999/bc7enc_rdo> | `b9438627eef73a1157e84201b6fa6eb2ffd6d9f0` | Public Domain / MIT | Host (`sage_pack`) |
 | `astc-encoder/` | <https://github.com/ARM-software/astc-encoder> | `81e5c226290870dfdb64dda428837326b7a671f8` | Apache-2.0 | Host (`sage_pack`) |
 | `vibrant/` | <https://github.com/crux161/vibrant> | `60efcbbd21765b4cec6baee5c2fa836d0ac1dd7e` (M5) | Apache-2.0 | Runtime (`.vbr` tier-3, `SAGE_ENABLE_VIBRANT`) + Host (`.vbr` cook) |
-| `waka/` | local sibling `waka/` (Luau upstream <https://github.com/luau-lang/luau>) | `ebd19fe7991e9b8bd36a213eb540c4e927158313` (Luau `0.749` `5d0e79e61d11ac01888802afabf2476d4e18a0f4`) | Apache-2.0 / MIT | Runtime (`Luau.VM`, `Luau.Common`, `waka_rt`) + Host (`libsage_waka_shared`, `fude`) |
+| `waka/` | local sibling `waka/` (Luau upstream <https://github.com/luau-lang/luau>, react-lua <https://github.com/jsdotlua/react-lua>) | Waka v1.0.0 + U0/U1/Phase3+Shell (`react-ui`, `ui-kit`, `ui-nav`, `ui-motion`, `ui-shell`, `save`, Luau `0.749` `5d0e79e61d11ac01888802afabf2476d4e18a0f4`, react-lua `v17.2.1` `2e652e7ecf269b2611f5b58642c6740fc616f858`) | Apache-2.0 / MIT | Runtime (`Luau.VM`, `Luau.Common`, `waka_rt`) + Host (`libsage_waka_shared`, `fude`, `waka-lsp`) + Pure-Luau UI & Save (`packages/{react-ui,ui-kit,ui-nav,ui-motion,ui-shell,save}`) |
 | `raylib/` | <https://github.com/raysan5/raylib> | raylib `6.5-dev` headers copied unmodified: `rcamera.h`, `raymath.h` v2.1 (`src/`), `reasings.h` and raygui `v5.1-dev` `raygui.h` (as bundled in `examples/`); `rlgl`/`rcore` deliberately excluded | zlib (raylib, raygui) / BSD-3-Clause (Robert Penner easing equations in `reasings.h`) | Examples only (`examples/raylib/common` demo harness; never core archives) |
 
 ## Notes
@@ -76,13 +76,13 @@ stays out of every runtime archive.
 
 ### Vendored-library notes
 
-- **`waka/`** snapshots Waka (`ebd19fe7991e9b8bd36a213eb540c4e927158313`, Apache-2.0)
-  together with unmodified upstream Luau `0.749` (MIT). Per `DR-W-0016`, runtime
+- **`waka/`** snapshots Waka v1.0.0 (W0–W9 incl. W7 reload/snapshots, W8 LSP/debug/stats, W8b component inheritance, Apache-2.0)
+  together with upstream Luau `0.749` (MIT) and its 3 reversible parser-only patches. Per `DR-W-0016`, runtime
   targets (`Luau.Common`, `Luau.VM`, `waka_rt`) build strictly with
   `-fno-exceptions -fno-rtti`, `LUA_USE_LONGJMP=1`, and `-ffp-contract=off`,
   allocating exclusively through `SageAllocator`. Desktop host-only targets
   (`Luau.Ast`, `Luau.Bytecode`, `Luau.Compiler`, `Luau.Config`, `Luau.Analysis`,
-  `sage_waka_shared`, `fude`) compile with `-fexceptions -fno-rtti` behind
+  `sage_waka_shared`, `fude`, `waka-lsp`) compile with `-fexceptions -fno-rtti` behind
   exception-catching C99 API boundaries and never link into shipping
   bytecode-only runtimes or cross-built targets.
 - **`Jolt/`** is tracked as a Git submodule and is SAGE's default physics backend

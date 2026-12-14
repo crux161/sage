@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Reference C99 binding contract matching bindings/sage .wakabind files.
- * SAGE Ω7 implements these adapters over sage_ecs/sage_phys/sage_audio/sage_ui. */
+ * SAGE Ω7/Ω17 implements these adapters over sage_ecs/sage_phys/sage_audio/sage_ui. */
 #ifndef SAGE_WAKA_BINDINGS_H
 #define SAGE_WAKA_BINDINGS_H
 #include "waka/bind_rt.h"
@@ -37,6 +37,17 @@ WakaBindStatus sage_waka_phys_apply_impulse(void* host, WakaEntity entity, WakaV
 
 WakaBindStatus sage_waka_audio_play_at(void* host, WakaGuid sound, WakaEntity entity);
 WakaBindStatus sage_waka_audio_post_event(void* host, const char* event_name, const WakaEntity* entity);
+WakaBindStatus sage_waka_audio_music_set_tempo(void* host, double bpm, uint32_t beats_per_bar);
+WakaBindStatus sage_waka_audio_music_start(void* host, int restart_transport);
+WakaBindStatus sage_waka_audio_music_pause(void* host);
+WakaBindStatus sage_waka_audio_music_bar(void* host, uint32_t* out_val);
+WakaBindStatus sage_waka_audio_music_beat(void* host, uint32_t* out_val);
+WakaBindStatus sage_waka_audio_music_beat_fraction(void* host, double* out_val);
+WakaBindStatus sage_waka_audio_stem_fade(void* host, uint32_t stem, double gain, double duration_seconds);
+WakaBindStatus sage_waka_audio_stem_fade_quantized(void* host, uint32_t stem, double gain, double duration_seconds, const char* quantize);
+WakaBindStatus sage_waka_audio_stinger_queue(void* host, uint32_t event, double intensity, const char* quantize);
+WakaBindStatus sage_waka_audio_parameter_fade(void* host, uint32_t parameter, double value, double duration_seconds);
+WakaBindStatus sage_waka_audio_bus_fade(void* host, uint32_t bus, double gain, double duration_seconds);
 
 WakaBindStatus sage_waka_events_post(void* host, const char* event_name, const WakaEntity* entity);
 WakaBindStatus sage_waka_events_await(void* host, const char* event_name, WakaWait* out_wait);
@@ -52,6 +63,35 @@ WakaBindStatus sage_waka_rng_range_f64(void* host, double min_val, double max_va
 WakaBindStatus sage_waka_rng_undo(void* host, uint64_t undo_token);
 
 WakaBindStatus sage_waka_ui_toast(void* host, WakaEntity who, const char* message);
+WakaBindStatus sage_waka_ui_create_panel(void* host, double x, double y, double w, double h, uint32_t* out_val);
+WakaBindStatus sage_waka_ui_create_label(void* host, double x, double y, double font_scale, const char* text, uint32_t* out_val);
+WakaBindStatus sage_waka_ui_create_progress_bar(void* host, double x, double y, double w, double h, double value, uint32_t* out_val);
+WakaBindStatus sage_waka_ui_create_button(void* host, double x, double y, double w, double h, const char* label, uint32_t* out_val);
+WakaBindStatus sage_waka_ui_create_toggle(void* host, double x, double y, double w, double h, const char* label, int checked, uint32_t* out_val);
+WakaBindStatus sage_waka_ui_create_slider(void* host, double x, double y, double w, double h, const char* label, double min_val, double max_val, double value, uint32_t* out_val);
+WakaBindStatus sage_waka_ui_remove(void* host, uint32_t id);
+WakaBindStatus sage_waka_ui_clear(void* host);
+WakaBindStatus sage_waka_ui_append_child(void* host, uint32_t parent_id, uint32_t child_id);
+WakaBindStatus sage_waka_ui_insert_before(void* host, uint32_t parent_id, uint32_t child_id, uint32_t before_id);
+WakaBindStatus sage_waka_ui_remove_child(void* host, uint32_t parent_id, uint32_t child_id);
+WakaBindStatus sage_waka_ui_set_visible(void* host, uint32_t id, int visible);
+WakaBindStatus sage_waka_ui_set_rect(void* host, uint32_t id, double x, double y, double w, double h);
+WakaBindStatus sage_waka_ui_set_text(void* host, uint32_t id, const char* text);
+WakaBindStatus sage_waka_ui_set_color(void* host, uint32_t id, uint32_t slot, double r, double g, double b, double a);
+WakaBindStatus sage_waka_ui_set_value(void* host, uint32_t id, double value);
+WakaBindStatus sage_waka_ui_get_value(void* host, uint32_t id, double* out_val);
+WakaBindStatus sage_waka_ui_set_layout(void* host, uint32_t id, const char* mode, const char* direction, const char* justify, const char* align, double gap);
+WakaBindStatus sage_waka_ui_set_sizing(void* host, uint32_t id, const char* w_mode, double w, const char* h_mode, double h, double grow, double shrink);
+WakaBindStatus sage_waka_ui_set_bounds(void* host, uint32_t id, double min_w, double max_w, double min_h, double max_h, int absolute);
+WakaBindStatus sage_waka_ui_set_padding(void* host, uint32_t id, double left, double top, double right, double bottom);
+WakaBindStatus sage_waka_ui_set_clip_scroll(void* host, uint32_t id, int clip_children, double scroll_x, double scroll_y);
+WakaBindStatus sage_waka_ui_set_focusable(void* host, uint32_t id, int focusable);
+WakaBindStatus sage_waka_ui_set_focus(void* host, uint32_t id);
+WakaBindStatus sage_waka_ui_get_focus(void* host, uint32_t* out_val);
+WakaBindStatus sage_waka_ui_event_count(void* host, uint32_t* out_val);
+WakaBindStatus sage_waka_ui_event_kind(void* host, uint32_t index, uint32_t* out_val);
+WakaBindStatus sage_waka_ui_event_widget(void* host, uint32_t index, uint32_t* out_val);
+WakaBindStatus sage_waka_ui_event_value(void* host, uint32_t index, double* out_val);
 
 WakaBindStatus sage_waka_anim_await_clip(void* host, WakaEntity entity, const char* clip, WakaWait* out_wait);
 

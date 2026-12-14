@@ -27,7 +27,7 @@
  
      if (lexer.current().type != Lexeme::Eof)
          expectAndConsumeFail(Lexeme::Eof, nullptr);
-@@ -2620,6 +2622,8 @@ std::pair<AstExprFunction*, AstLocal*> Parser::parseFunctionBody(
+@@ -2639,6 +2641,8 @@ std::pair<AstExprFunction*, AstLocal*> Parser::parseFunctionBody(
      auto [self, vars] = prepareFunctionArguments(start, hasself, args);
  
      AstStatBlock* body = parseBlock();
@@ -36,7 +36,7 @@
  
      functionStack.pop_back();
  
-@@ -4064,11 +4068,15 @@ AstExpr* Parser::parseWakaBlock()
+@@ -4083,11 +4087,15 @@ AstExpr* Parser::parseWakaBlock()
              body = allocator.alloc<AstStatBlock>(statement->location, copy({statement}));
              if (lexer.current().type == ';') nextLexeme();
          }
@@ -52,7 +52,7 @@
      if (!whole && callbacks.empty()) report(location, "Concurrency block requires at least one arm");
      const char* callee = keyword == "sync" ? "__waka_sync" : keyword == "race" ? "__waka_race" :
          keyword == "rush" ? "__waka_rush" : keyword == "branch" ? "__waka_branch" : "__waka_defer";
-@@ -4161,6 +4169,138 @@ AstStat* Parser::parseWakaComponent()
+@@ -4193,6 +4201,138 @@ AstStat* Parser::parseWakaComponent()
      return allocator.alloc<AstStatLocal>(compLoc, copy(&local, 1), copy(&compCall, 1), std::optional<Location>(compName.location));
  }
  

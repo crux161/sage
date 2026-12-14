@@ -1,0 +1,58 @@
+diff --git a/shared/src/formatProdErrorMessage.luau b/shared/src/formatProdErrorMessage.luau
+index 0a8f46b..89c034f 100644
+--- a/shared/src/formatProdErrorMessage.luau
++++ b/shared/src/formatProdErrorMessage.luau
+@@ -12,14 +12,11 @@
+ -- template literal strings. The messages will be replaced with error codes
+ -- during build.
+ 
+-local HttpService = game:GetService("HttpService")
+-
+ local function formatProdErrorMessage(code, ...)
+ 	local url = "https://reactjs.org/docs/error-decoder.html?invariant=" .. tostring(code)
+ 	local argsLength = select("#", ...)
+ 	for i = 1, argsLength, 1 do
+-		-- deviation: UrlEncode should be equivalent to encodeURIComponent
+-		url = url .. "&args[]=" .. HttpService:UrlEncode(select(i, ...))
++		url = url .. "&args[]=" .. tostring(select(i, ...))
+ 	end
+ 	return string.format(
+ 		"Minified React error #%d; visit %s for the full message or "
+diff --git a/react-reconciler/src/ReactFiberReconciler.new.luau b/react-reconciler/src/ReactFiberReconciler.new.luau
+index 87fe343..ca9e7d4 100644
+--- a/react-reconciler/src/ReactFiberReconciler.new.luau
++++ b/react-reconciler/src/ReactFiberReconciler.new.luau
+@@ -821,6 +821,6 @@ exports.injectIntoDevTools = function(devToolsConfig: DevToolsConfig): boolean
+ 	})
+ end
+ 
+-exports.robloxReactProfiling = require(script.Parent.RobloxReactProfiling)
++exports.robloxReactProfiling = require("./RobloxReactProfiling")
+ 
+ return exports
+diff --git a/react-reconciler/src/ReactFiberThrow.new.luau b/react-reconciler/src/ReactFiberThrow.new.luau
+index d711479..f7089f6 100644
+--- a/react-reconciler/src/ReactFiberThrow.new.luau
++++ b/react-reconciler/src/ReactFiberThrow.new.luau
+@@ -70,7 +70,7 @@ local CaptureUpdate = ReactUpdateQueue.CaptureUpdate
+ local ForceUpdate = ReactUpdateQueue.ForceUpdate
+ local enqueueUpdate = ReactUpdateQueue.enqueueUpdate
+ local markFailedErrorBoundaryForHotReloading = require(
+-	script.Parent["ReactFiberHotReloading.new"]
++	"./ReactFiberHotReloading.new"
+ ).markFailedErrorBoundaryForHotReloading
+ 
+ local hasSuspenseContext = ReactFiberSuspenseContext.hasSuspenseContext
+diff --git a/react-reconciler/src/ReactFiberWorkLoop.new.luau b/react-reconciler/src/ReactFiberWorkLoop.new.luau
+index b8f6bf2..0f6af0b 100644
+--- a/react-reconciler/src/ReactFiberWorkLoop.new.luau
++++ b/react-reconciler/src/ReactFiberWorkLoop.new.luau
+@@ -221,7 +221,7 @@ local resetContextDependencies =
+ 	require("./ReactFiberNewContext.new.luau").resetContextDependencies
+ 
+ -- ROBLOX deviation: RobloxReactProfiling
+-local RobloxReactProfiling = require(script.Parent.RobloxReactProfiling)
++local RobloxReactProfiling = require("./RobloxReactProfiling")
+ 
+ -- ROBLOX deviation: Pre-declare function
+ local ensureRootIsScheduled

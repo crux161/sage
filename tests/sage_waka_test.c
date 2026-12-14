@@ -597,6 +597,437 @@ static void test_mission_demo_parity(void) {
     free(bin);
 }
 
+/* =========================================================================
+ * Test 5: Expanded sage.audio adaptive music & quantized stem fade bindings
+ * =========================================================================*/
+static void test_audio_music_and_quantized_stems(void) {
+    static const char* code =
+        "--!strict\n"
+        "local sage = require(\"@sage\")\n"
+        "component MusicDirector\n"
+        "    var bar_before: number = -1\n"
+        "    var bar_after: number = -1\n"
+        "    var beat_after: number = -1\n"
+        "    var frac_after: number = -1\n"
+        "    var rolled_back: boolean = false\n"
+        "end\n"
+        "@transacts\n"
+        "function MusicDirector:start_transport()\n"
+        "    sage.audio.music_set_tempo(120, 4)\n"
+        "    sage.audio.music_start(true)\n"
+        "    self.bar_before = sage.audio.music_bar()\n"
+        "end\n"
+        "@transacts\n"
+        "function MusicDirector:queue_combat_fade()\n"
+        "    sage.audio.stem_fade_quantized(1, 0.25, 0.01, \"next_bar\")\n"
+        "    sage.audio.stinger_queue(1, 1.0, \"next_beat\")\n"
+        "    sage.audio.parameter_fade(1, 0.75, 0.05)\n"
+        "    sage.audio.bus_fade(1, 0.8, 0.05)\n"
+        "end\n"
+        "@decides @transacts\n"
+        "function MusicDirector:aborted_tempo_change()\n"
+        "    sage.audio.music_set_tempo(240, 2)\n"
+        "    sage.audio.stem_fade_quantized(1, 0.0, 0.01, \"immediate\")\n"
+        "    fail()\n"
+        "end\n"
+        "@transacts\n"
+        "function MusicDirector:try_abort()\n"
+        "    local ok = try self:aborted_tempo_change()\n"
+        "    self.rolled_back = not ok\n"
+        "end\n"
+        "@transacts\n"
+        "function MusicDirector:sample_pos()\n"
+        "    self.bar_after = sage.audio.music_bar()\n"
+        "    self.beat_after = sage.audio.music_beat()\n"
+        "    self.frac_after = sage.audio.music_beat_fraction()\n"
+        "end\n"
+        "@transacts\n"
+        "function MusicDirector:bad_quantize()\n"
+        "    sage.audio.stem_fade_quantized(1, 0.0, 0.01, \"invalid_mode\")\n"
+        "end\n"
+        "return MusicDirector\n";
+
+    size_t bin_sz = 0u;
+    uint8_t* bin = compile_waka("music_director.waka", code, NULL, &bin_sz);
+    SageAudioConfig acfg;
+    SageAudioMixer* mixer;
+    float pcm[1024];
+    float mix_buf[2048];
+    SageAudioClip clip = 0u;
+    SageAudioBus bus = 0u;
+    SageAudioParameter param = 0u;
+    SageAudioStem stem = 0u;
+    SageAudioEvent ev = 0u;
+    SageWorld* world;
+    SageWakaConfig wcfg;
+    SageWakaWorld* waka;
+    SageEntity ent;
+    char err[256] = { 0 };
+    uint32_t i, bar = 0u, beat = 0u;
+    float peak_before = 0.0f, peak_after = 0.0f;
+    double bar_before = -1.0, bar_after = -1.0, beat_after = -1.0, frac_after = -1.0;
+    int32_t rb = 0, pr = 0;
+
+    CHECK(bin != NULL);
+    if (!bin) return;
+
+    acfg = sage_audio_config_default();
+    acfg.sample_rate_hz = 48000u;
+    mixer = sage_audio_mixer_create(&acfg);
+    CHECK(mixer != NULL);
+
+    /* Constant 0.8 stereo DC clip so stem gain changes are directly measurable in peak amplitude. */
+    for (i = 0u; i < 1024u; ++i) pcm[i] = 0.8f;
+    CHECK(sage_audio_clip_register(mixer, pcm, 512u, 2u, &clip) == SAGE_OK);
+    CHECK(sage_audio_bus_create(mixer, "music", &bus) == SAGE_OK && bus == 1u);
+    CHECK(sage_audio_parameter_create(mixer, "tension", 0.0f, &param) == SAGE_OK && param == 1u);
+    CHECK(sage_audio_stem_create(mixer, "combat_stem", clip, bus, &stem) == SAGE_OK && stem == 1u);
+    CHECK(sage_audio_stem_fade(mixer, stem, 1.0f, 0.0f) == SAGE_OK);
+    CHECK(sage_audio_event_create(mixer, "stinger_hit", clip, bus, 0.0f, 1.0f, 0.5f, 1.0f, 1.0f, 4u, &ev) == SAGE_OK && ev == 1u);
+
+    world = sage_ecs_world_create(NULL);
+    wcfg = sage_waka_config_default();
+    wcfg.audio = mixer;
+    waka = sage_waka_create(world, &wcfg);
+    CHECK(waka != NULL);
+
+    ent = sage_ecs_entity_create_with_guid(world, sage_guid_from_name("audio/director", 1u));
+    CHECK(sage_waka_load_container(waka, "music", bin, bin_sz, err, sizeof(err)) == SAGE_OK);
+    CHECK(sage_waka_component_attach(waka, "MusicDirector", ent) == SAGE_OK);
+
+    /* Start adaptive music @ 120 BPM 4/4, advance into bar 0, then schedule quantized fade on next_bar. */
+    CHECK(sage_waka_component_call(waka, ent, "music", "MusicDirector", "start_transport", err, sizeof(err)) == SAGE_OK);
+    CHECK(sage_waka_field_get_f64(waka, "MusicDirector", ent, "bar_before", &bar_before, &pr) == SAGE_OK && bar_before == 0.0);
+    CHECK(sage_audio_mix(mixer, mix_buf, 1000u) == SAGE_OK);
+    CHECK(sage_waka_component_call(waka, ent, "music", "MusicDirector", "queue_combat_fade", err, sizeof(err)) == SAGE_OK);
+
+    /* Aborted transaction calling music_set_tempo(240, 2) + immediate mute must discard deferred audio calls. */
+    CHECK(sage_waka_component_call(waka, ent, "music", "MusicDirector", "try_abort", err, sizeof(err)) == SAGE_OK);
+    CHECK(sage_waka_field_get_bool(waka, "MusicDirector", ent, "rolled_back", &rb, &pr) == SAGE_OK && rb == 1);
+
+    /* Mix 0.25s (12,000 frames) — still inside bar 0, so quantized fade has NOT fired yet. */
+    for (i = 0u; i < 12u; ++i) {
+        CHECK(sage_audio_mix(mixer, mix_buf, 1000u) == SAGE_OK);
+    }
+    peak_before = fabsf(mix_buf[1998]);
+    sage_audio_music_position(mixer, &bar, &beat, NULL);
+    CHECK(bar == 0u);
+    CHECK(peak_before > 0.45f);
+
+    /* Advance past bar 1 boundary (2.0s @ 120 BPM 4/4 = 96,000 frames total + fade settle). */
+    for (i = 0u; i < 96u; ++i) {
+        CHECK(sage_audio_mix(mixer, mix_buf, 1000u) == SAGE_OK);
+    }
+    peak_after = fabsf(mix_buf[1998]);
+    CHECK(peak_after < peak_before * 0.5f); /* quantized fade to 0.25 took effect after bar boundary */
+
+    CHECK(sage_waka_component_call(waka, ent, "music", "MusicDirector", "sample_pos", err, sizeof(err)) == SAGE_OK);
+    CHECK(sage_waka_field_get_f64(waka, "MusicDirector", ent, "bar_after", &bar_after, &pr) == SAGE_OK && bar_after >= 1.0);
+    CHECK(sage_waka_field_get_f64(waka, "MusicDirector", ent, "beat_after", &beat_after, &pr) == SAGE_OK && beat_after < 4.0);
+    CHECK(sage_waka_field_get_f64(waka, "MusicDirector", ent, "frac_after", &frac_after, &pr) == SAGE_OK && frac_after >= 0.0 && frac_after < 1.0);
+
+    /* Invalid quantize mode string must be rejected by the C adapter and ignored without muting. */
+    CHECK(sage_waka_audio_stem_fade_quantized(waka, stem, 0.0, 0.01, "invalid_mode") == WAKA_BIND_ERR_ARGUMENT);
+    CHECK(sage_waka_component_call(waka, ent, "music", "MusicDirector", "bad_quantize", err, sizeof(err)) == SAGE_OK);
+    CHECK(sage_audio_mix(mixer, mix_buf, 1000u) == SAGE_OK);
+    CHECK(fabsf(mix_buf[1998]) > 0.1f); /* stem stayed at ~0.25*0.8*0.8=0.16, not muted to 0 */
+
+    sage_waka_destroy(waka);
+    sage_ecs_world_destroy(world);
+    sage_audio_mixer_destroy(mixer);
+    free(bin);
+}
+
+/* =========================================================================
+ * Test 6: W8b component inheritance (Enemy -> Guard -> Boss) + S4 parity
+ * =========================================================================*/
+static void test_w8b_inheritance_and_s4_parity(void) {
+    static const char* code =
+        "--!strict\n"
+        "component Enemy\n"
+        "    @editable @range(1, 5000) @units(\"hp\")\n"
+        "    max_hp: number = 100\n"
+        "    var hp: number = 100\n"
+        "end\n"
+        "@transacts\n"
+        "function Enemy:take_damage(amount: number)\n"
+        "    local cur: number = self.hp\n"
+        "    self.hp = math.max(0, cur - amount)\n"
+        "end\n"
+        "component Guard extends Enemy\n"
+        "    @editable\n"
+        "    max_hp: number = 150\n"
+        "    var shield: number = 25\n"
+        "end\n"
+        "@transacts\n"
+        "function Guard:take_damage(amount: number)\n"
+        "    local s: number = self.shield\n"
+        "    local blocked = math.min(s, amount)\n"
+        "    self.shield = s - blocked\n"
+        "    Enemy.take_damage(self, amount - blocked)\n"
+        "end\n"
+        "component Boss extends Guard\n"
+        "    @editable\n"
+        "    max_hp: number = 500\n"
+        "    var phase: number = 1\n"
+        "    var is_enemy_flag: boolean = false\n"
+        "end\n"
+        "@transacts\n"
+        "function Boss:hit_big()\n"
+        "    Guard.take_damage(self, 60)\n"
+        "    self.is_enemy_flag = waka.is_a(self, Enemy)\n"
+        "    if self.hp < 80 then self.phase = 2 end\n"
+        "end\n"
+        "return { Enemy = Enemy, Guard = Guard, Boss = Boss }\n";
+
+    size_t bin_sz = 0u;
+    uint8_t* bin = compile_waka("enemies.waka", code, NULL, &bin_sz);
+    SageWorld* world;
+    SageWakaWorld* waka;
+    SageEntity boss_ent;
+    char err[256] = { 0 };
+    double hp = 0.0, shield = 0.0, phase = 0.0;
+    int32_t is_e = 0, pr = 0;
+    uint8_t* s4_blob = NULL;
+    size_t s4_sz = 0u;
+    SageSchemaView view;
+
+    CHECK(bin != NULL);
+    if (!bin) return;
+
+    world = sage_ecs_world_create(NULL);
+    waka = sage_waka_create(world, NULL);
+    boss_ent = sage_ecs_entity_create_with_guid(world, sage_guid_from_name("enemies/boss", 1u));
+
+    CHECK(sage_waka_load_container(waka, "enemies", bin, bin_sz, err, sizeof(err)) == SAGE_OK);
+    CHECK(sage_waka_schema_is_derived_from(waka, "Boss", "Enemy") == 1);
+    CHECK(sage_waka_schema_is_derived_from(waka, "Boss", "Guard") == 1);
+    CHECK(sage_waka_schema_is_derived_from(waka, "Guard", "Enemy") == 1);
+    CHECK(sage_waka_schema_is_derived_from(waka, "Guard", "Boss") == 0);
+
+    CHECK(sage_waka_component_attach(waka, "Boss", boss_ent) == SAGE_OK);
+    CHECK(sage_waka_component_call(waka, boss_ent, "enemies", "Boss", "hit_big", err, sizeof(err)) == SAGE_OK);
+    CHECK(sage_waka_field_get_f64(waka, "Boss", boss_ent, "hp", &hp, &pr) == SAGE_OK && hp == 65.0);
+    CHECK(sage_waka_field_get_f64(waka, "Boss", boss_ent, "shield", &shield, &pr) == SAGE_OK && shield == 0.0);
+    CHECK(sage_waka_field_get_f64(waka, "Boss", boss_ent, "phase", &phase, &pr) == SAGE_OK && phase == 2.0);
+    CHECK(sage_waka_field_get_bool(waka, "Boss", boss_ent, "is_enemy_flag", &is_e, &pr) == SAGE_OK && is_e == 1);
+
+    /* Export flattened Boss schema to standard S4 SAGEBIN1 for zero-custom-UI inspector parity. */
+    CHECK(sage_waka_component_to_s4(waka, "Boss", boss_ent, NULL, &s4_blob, &s4_sz) == SAGE_OK && s4_blob != NULL);
+    CHECK(sage_schema_parse(s4_blob, s4_sz, &view) == SAGE_OK);
+    {
+        double s4_max_hp = 0.0, s4_hp = 0.0;
+        CHECK(sage_schema_read_f64(&view, 0u, 0u, "max_hp", &s4_max_hp) == SAGE_OK && s4_max_hp == 500.0);
+        CHECK(sage_schema_read_f64(&view, 0u, 0u, "hp", &s4_hp) == SAGE_OK && s4_hp == 65.0);
+    }
+    sage_free(NULL, s4_blob);
+
+    sage_waka_destroy(waka);
+    sage_ecs_world_destroy(world);
+    free(bin);
+}
+
+/* =========================================================================
+ * Test 7: W7 hot reload, Tier A VM snapshot/restore, and W8 stats
+ * =========================================================================*/
+static void test_w7_w8_reload_snapshot_and_stats(void) {
+    static const char* v1_code =
+        "--!strict\n"
+        "component Counter\n"
+        "    var count: number = 10\n"
+        "end\n"
+        "@transacts\n"
+        "function Counter:bump()\n"
+        "    local c: number = self.count\n"
+        "    self.count = c + 1\n"
+        "end\n"
+        "return Counter\n";
+    static const char* v2_code =
+        "--!strict\n"
+        "component Counter\n"
+        "    @editable\n"
+        "    step_size: number = 5\n"
+        "    var count: number = 10\n"
+        "end\n"
+        "@transacts\n"
+        "function Counter:bump()\n"
+        "    local c: number = self.count\n"
+        "    local s: number = self.step_size\n"
+        "    self.count = c + s\n"
+        "end\n"
+        "return Counter\n";
+
+    size_t sz1 = 0u, sz2 = 0u, snap_sz = 0u;
+    uint8_t* bin1 = compile_waka("counter.waka", v1_code, NULL, &sz1);
+    uint8_t* bin2 = compile_waka("counter.waka", v2_code, NULL, &sz2);
+    uint8_t* snap = NULL;
+    SageWorld* world;
+    SageWakaWorld* waka;
+    SageEntity ent;
+    SageWakaReloadReport rep;
+    SageWakaStats st;
+    char err[256] = { 0 };
+    double cnt = 0.0;
+    int32_t pr = 0;
+
+    CHECK(bin1 != NULL && bin2 != NULL);
+    if (!bin1 || !bin2) { free(bin1); free(bin2); return; }
+
+    world = sage_ecs_world_create(NULL);
+    waka = sage_waka_create(world, NULL);
+    ent = sage_ecs_entity_create_with_guid(world, sage_guid_from_name("counter/a", 1u));
+
+    CHECK(sage_waka_load_container(waka, "counter", bin1, sz1, err, sizeof(err)) == SAGE_OK);
+    CHECK(sage_waka_component_attach(waka, "Counter", ent) == SAGE_OK);
+    CHECK(sage_waka_component_call(waka, ent, "counter", "Counter", "bump", err, sizeof(err)) == SAGE_OK);
+    CHECK(sage_waka_field_get_f64(waka, "Counter", ent, "count", &cnt, &pr) == SAGE_OK && cnt == 11.0);
+
+    /* Hot reload v1 -> v2 (adds step_size = 5, preserves count == 11). */
+    CHECK(sage_waka_reload(waka, "counter", bin2, sz2, &rep, err, sizeof(err)) == SAGE_OK);
+    CHECK(rep.rejected == 0 && rep.added_fields == 1u);
+    CHECK(sage_waka_field_get_f64(waka, "Counter", ent, "count", &cnt, &pr) == SAGE_OK && cnt == 11.0);
+
+    /* Snapshot at count == 11, bump to 16, restore back to 11. */
+    CHECK(sage_waka_vm_snapshot(waka, &snap, &snap_sz) == SAGE_OK && snap != NULL);
+    CHECK(sage_waka_component_call(waka, ent, "counter", "Counter", "bump", err, sizeof(err)) == SAGE_OK);
+    CHECK(sage_waka_field_get_f64(waka, "Counter", ent, "count", &cnt, &pr) == SAGE_OK && cnt == 16.0);
+    CHECK(sage_waka_vm_restore(waka, snap, snap_sz) == SAGE_OK);
+    CHECK(sage_waka_field_get_f64(waka, "Counter", ent, "count", &cnt, &pr) == SAGE_OK && cnt == 11.0);
+    sage_waka_vm_free_buffer(waka, snap, snap_sz);
+
+    /* W8 runtime stats report reload count and memory usage. */
+    CHECK(sage_waka_get_stats(waka, &st) == SAGE_OK);
+    CHECK(st.reloads >= 1u && st.memory_bytes > 0u);
+
+    sage_waka_destroy(waka);
+    sage_ecs_world_destroy(world);
+    free(bin1);
+    free(bin2);
+}
+
+/* =========================================================================
+ * Test 8: Ω17 sage.ui retained tree, flexbox & zero-re-entry event pump
+ * =========================================================================*/
+static void test_o17_ui_tree_and_events(void) {
+    static const char* ui_code =
+        "--!strict\n"
+        "local sage = require(\"@sage\")\n"
+        "local M = { root = 0, btn = 0, sld = 0, clicks = 0, last_ev_widget = 0, last_slider = 0 }\n"
+        "@suspends\n"
+        "function M.build_ui()\n"
+        "    sage.ui.clear()\n"
+        "    local root = sage.ui.create_panel(20, 20, 260, 120)\n"
+        "    sage.ui.set_layout(root, \"flex\", \"column\", \"start\", \"stretch\", 8)\n"
+        "    sage.ui.set_padding(root, 10, 10, 10, 10)\n"
+        "    local btn = sage.ui.create_button(0, 0, 0, 32, \"MIXER\")\n"
+        "    local sld = sage.ui.create_slider(0, 0, 0, 28, \"DRUMS\", 0, 1, 0.25)\n"
+        "    sage.ui.append_child(root, btn)\n"
+        "    sage.ui.append_child(root, sld)\n"
+        "    M.root = root\n"
+        "    M.btn = btn\n"
+        "    M.sld = sld\n"
+        "end\n"
+        "@suspends\n"
+        "function M.listen_click()\n"
+        "    sage.events.await_event(\"ui.click\")\n"
+        "    local n = sage.ui.event_count()\n"
+        "    for i = 0, n - 1 do\n"
+        "        local k = sage.ui.event_kind(i)\n"
+        "        if k == 1 then\n"
+        "            M.clicks = M.clicks + 1\n"
+        "            M.last_ev_widget = sage.ui.event_widget(i)\n"
+        "        end\n"
+        "    end\n"
+        "end\n"
+        "@suspends\n"
+        "function M.listen_slider()\n"
+        "    sage.events.await_event(\"ui.slider\")\n"
+        "    local n = sage.ui.event_count()\n"
+        "    for i = 0, n - 1 do\n"
+        "        if sage.ui.event_kind(i) == 7 then\n"
+        "            M.last_slider = sage.ui.event_value(i)\n"
+        "        end\n"
+        "    end\n"
+        "end\n"
+        "return M\n";
+
+    /* Also verify Waka effect safety: calling write-effect sage.ui.create_panel in a pure function fails compile (W4002)! */
+    static const char* bad_pure_ui =
+        "--!strict\n"
+        "local sage = require(\"@sage\")\n"
+        "local function illegal()\n"
+        "    sage.ui.create_panel(0, 0, 10, 10)\n"
+        "end\n"
+        "return illegal\n";
+
+    size_t bad_sz = 0u;
+    uint8_t* bad_bin = compile_waka("bad_pure_ui.waka", bad_pure_ui, NULL, &bad_sz);
+    CHECK(bad_bin == NULL);
+    free(bad_bin);
+
+    size_t sz = 0u;
+    uint8_t* bin = compile_waka("ui_o17.waka", ui_code, NULL, &sz);
+    CHECK(bin != NULL);
+    if (!bin) return;
+
+    SageWorld* world = sage_ecs_world_create(NULL);
+    SageUiContext* ui = sage_ui_create(NULL);
+    SageWakaConfig cfg = sage_waka_config_default();
+    cfg.ui = ui;
+    cfg.register_fixed_system = 0;
+    SageWakaWorld* waka = sage_waka_create(world, &cfg);
+    char err[256] = { 0 };
+
+    CHECK(sage_waka_load_container(waka, "ui_o17", bin, sz, err, sizeof(err)) == SAGE_OK);
+    CHECK(sage_waka_spawn(waka, SAGE_NULL_ENTITY, "ui_o17", "build_ui", err, sizeof(err)) != 0u);
+    CHECK(sage_waka_step(waka, err, sizeof(err)) == SAGE_OK);
+
+    double root_d = 0.0, btn_d = 0.0, sld_d = 0.0;
+    CHECK(sage_waka_module_get_number(waka, "ui_o17", "root", &root_d) == SAGE_OK && root_d > 0.0);
+    CHECK(sage_waka_module_get_number(waka, "ui_o17", "btn", &btn_d) == SAGE_OK && btn_d > 0.0);
+    CHECK(sage_waka_module_get_number(waka, "ui_o17", "sld", &sld_d) == SAGE_OK && sld_d > 0.0);
+
+    /* Run sage_ui_update so flexbox places btn & sld inside root (content box x=30, y=30, w=240) */
+    sage_ui_update(ui, NULL, 640, 480, 0.016f);
+    SageUiRect btn_rect, sld_rect;
+    CHECK(sage_ui_get_computed_rect(ui, (SageUiId)btn_d, &btn_rect) == 1);
+    CHECK(sage_ui_get_computed_rect(ui, (SageUiId)sld_d, &sld_rect) == 1);
+    CHECK(fabsf(btn_rect.x - 30.0f) < 0.5f && fabsf(btn_rect.y - 30.0f) < 0.5f && fabsf(btn_rect.w - 240.0f) < 0.5f);
+    CHECK(fabsf(sld_rect.x - 30.0f) < 0.5f && fabsf(sld_rect.y - 70.0f) < 0.5f && fabsf(sld_rect.w - 240.0f) < 0.5f);
+
+    /* Spawn zero-re-entry listeners, then simulate pointer click on button + drag on slider */
+    CHECK(sage_waka_spawn(waka, SAGE_NULL_ENTITY, "ui_o17", "listen_click", err, sizeof(err)) != 0u);
+    CHECK(sage_waka_spawn(waka, SAGE_NULL_ENTITY, "ui_o17", "listen_slider", err, sizeof(err)) != 0u);
+    CHECK(sage_waka_step(waka, err, sizeof(err)) == SAGE_OK);
+
+    SageInput in;
+    sage_input_reset(&in); sage_input_begin_frame(&in);
+    sage_input_feed_mouse_motion(&in, btn_rect.x + 20.0f, btn_rect.y + 12.0f, 0.0f, 0.0f);
+    sage_input_feed_mouse_button(&in, SAGE_MOUSE_LEFT, 1);
+    sage_ui_update(ui, &in, 640, 480, 0.016f);
+    CHECK(sage_waka_step(waka, err, sizeof(err)) == SAGE_OK);
+
+    double clicks = 0.0, ev_w = 0.0;
+    CHECK(sage_waka_module_get_number(waka, "ui_o17", "clicks", &clicks) == SAGE_OK && clicks == 1.0);
+    CHECK(sage_waka_module_get_number(waka, "ui_o17", "last_ev_widget", &ev_w) == SAGE_OK && ev_w == btn_d);
+
+    /* Drag slider to 75% */
+    sage_input_reset(&in); sage_input_begin_frame(&in);
+    sage_input_feed_mouse_motion(&in, sld_rect.x + 2.0f + (sld_rect.w - 4.0f) * 0.75f, sld_rect.y + 10.0f, 0.0f, 0.0f);
+    sage_input_feed_mouse_button(&in, SAGE_MOUSE_LEFT, 1);
+    sage_ui_update(ui, &in, 640, 480, 0.016f);
+    CHECK(sage_waka_step(waka, err, sizeof(err)) == SAGE_OK);
+
+    double last_sld = 0.0;
+    CHECK(sage_waka_module_get_number(waka, "ui_o17", "last_slider", &last_sld) == SAGE_OK &&
+          fabs(last_sld - 0.75) < 0.02);
+
+    sage_waka_destroy(waka);
+    sage_ui_destroy(ui);
+    sage_ecs_world_destroy(world);
+    free(bin);
+}
+
 static char* read_text_file(const char* path) {
     FILE* f = fopen(path, "rb");
     long n;
@@ -629,10 +1060,14 @@ int main(int argc, char** argv) {
     test_concurrency_and_bindings();
     test_w6_transactions_and_door();
     test_mission_demo_parity();
+    test_audio_music_and_quantized_stems();
+    test_w8b_inheritance_and_s4_parity();
+    test_w7_w8_reload_snapshot_and_stats();
+    test_o17_ui_tree_and_events();
 
     free(g_sage_digest);
     if (failures == 0) {
-        printf("sage_waka_test: all W2/W3/W6 integration checks passed\n");
+        printf("sage_waka_test: all W2/W3/W6/W7/W8/W8b/audio/Ω17-ui integration checks passed\n");
         return 0;
     }
     fprintf(stderr, "sage_waka_test: %d check(s) failed\n", failures);

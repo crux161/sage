@@ -36,6 +36,23 @@ std::string jsonNumber(double v) {
     os << std::setprecision(15) << v;
     return os.str();
 }
+/* W7: byte offset of a 0-based line/column position within source text. */
+size_t lineColOffset(const std::string& src, Position p) {
+    size_t off = 0; unsigned line = 0;
+    while (line < p.line && off < src.size()) {
+        size_t nl = src.find('\n', off);
+        if (nl == std::string::npos) return src.size();
+        off = nl + 1; ++line;
+    }
+    return std::min(off + (size_t)p.column, src.size());
+}
+/* W7: content fingerprint of a function's source span (body + signature). */
+std::string spanHash(const std::string* src, Location loc) {
+    if (!src) return sha256Hex("");
+    size_t b = lineColOffset(*src, loc.begin), e = lineColOffset(*src, loc.end);
+    if (e < b) e = b;
+    return sha256Hex(src->substr(b, e - b));
+}
 std::string posJson(Position p) {
     return "{\"line\":" + std::to_string(p.line) + ",\"column\":" + std::to_string(p.column) + "}";
 }
@@ -154,6 +171,11 @@ struct ComponentInfo {
     std::string module, name;
     Location location;
     AstExprTable* table = nullptr;
+    AstExpr* baseExpr = nullptr;
+    Location baseLocation{};
+    const ComponentInfo* baseComp = nullptr;
+    std::string baseName;
+    std::vector<std::string> ancestors;
     std::vector<FieldMeta> fields;
     std::map<std::string, size_t> fieldIndex;
 };
@@ -461,6 +483,27 @@ struct Engine {
                         for (const auto& anchor : values(field.base, {}, 0, false))
                             if (anchor.expression == table) found.push_back(field.value);
                     }
+                    if (found.empty()) {
+                        auto cit = componentTables.find(table);
+                        const ComponentInfo* anc = (cit != componentTables.end()) ? cit->second->baseComp : nullptr;
+                        while (anc && found.empty() && !limited) {
+                            for (const auto& item : anc->table->items) {
+                                std::string itemKey;
+                                if (!item.key) itemKey = "#";
+                                else if (auto* s = item.key->as<AstExprConstantString>()) itemKey = std::string(s->value.data, s->value.size);
+                                else if (auto* n = item.key->as<AstExprConstantNumber>()) itemKey = "#" + std::to_string(n->value);
+                                else itemKey = "*";
+                                if (property == "*" || itemKey == "*" || property == itemKey) found.push_back({item.value, anc->module});
+                            }
+                            if (fieldsToo) for (const auto& field : fields) {
+                                if (limited) break;
+                                if (field.key != property && field.key != "*" && property != "*") continue;
+                                for (const auto& anchor : values(field.base, {}, 0, false))
+                                    if (anchor.expression == anc->table) found.push_back(field.value);
+                            }
+                            anc = anc->baseComp;
+                        }
+                    }
                 }
             }
             return found.empty() ? Values{v} : expand(found);
@@ -550,6 +593,10 @@ struct Engine {
         }
         ComponentInfo comp;
         comp.module = mod; comp.name = compName; comp.location = stat->location; comp.table = fieldsTable;
+        if (compCall->args.size >= 3 && compCall->args.data[2]) {
+            comp.baseExpr = compCall->args.data[2];
+            comp.baseLocation = comp.baseExpr->location;
+        }
         moduleMappings[mod].push_back({"component", "__waka_component", compName, compCall->location, 0});
         for (const auto& item : fieldsTable->items) {
             auto* keyStr = item.key ? item.key->as<AstExprConstantString>() : nullptr;
@@ -657,6 +704,148 @@ struct Engine {
             comp.fields.push_back(std::move(fm));
         }
         moduleComponents[mod].push_back(std::move(comp));
+    }
+
+    AstExprFunction* findDirectMethod(const ComponentInfo* comp, const std::string& methodName) {
+        if (!comp) return nullptr;
+        for (const auto& field : fields) {
+            if (field.key != methodName) continue;
+            auto* fn = field.value.expression ? field.value.expression->as<AstExprFunction>() : nullptr;
+            if (!fn) continue;
+            for (const auto& anchor : values(field.base, {}, 0, false))
+                if (anchor.expression == comp->table) return fn;
+        }
+        return nullptr;
+    }
+
+    void resolveComponentInheritance() {
+        std::map<AstExprTable*, ComponentInfo*> mutTables;
+        for (auto& kv : moduleComponents) {
+            for (auto& comp : kv.second) {
+                componentTables[comp.table] = &comp;
+                mutTables[comp.table] = &comp;
+            }
+        }
+        for (auto& kv : moduleComponents) {
+            for (auto& comp : kv.second) {
+                if (!comp.baseExpr) continue;
+                auto resolved = values({comp.baseExpr, comp.module});
+                ComponentInfo* base = nullptr;
+                bool ok = !resolved.empty();
+                for (const auto& target : resolved) {
+                    auto* tbl = target.expression ? target.expression->as<AstExprTable>() : nullptr;
+                    auto it = tbl ? mutTables.find(tbl) : mutTables.end();
+                    if (it == mutTables.end()) { ok = false; break; }
+                    if (!base) base = it->second;
+                    else if (base != it->second) { ok = false; break; }
+                }
+                if (!ok || !base) {
+                    error(comp.module, "W4011", "W-S8.1-3", comp.baseLocation,
+                        "Component extends target must be a Waka component");
+                } else {
+                    comp.baseComp = base;
+                }
+            }
+        }
+        std::set<ComponentInfo*> done;
+        std::function<void(ComponentInfo*)> flatten = [&](ComponentInfo* comp) {
+            if (!comp || done.count(comp)) return;
+            if (!comp->baseComp) { done.insert(comp); return; }
+            std::set<const ComponentInfo*> chain;
+            chain.insert(comp);
+            const ComponentInfo* cur = comp->baseComp;
+            size_t depth = 0;
+            while (cur) {
+                ++depth;
+                if (!chain.insert(cur).second) {
+                    error(comp->module, "W4011", "W-S8.1-3", comp->baseLocation,
+                        "Component inheritance cycle detected");
+                    comp->baseComp = nullptr;
+                    done.insert(comp);
+                    return;
+                }
+                if (depth > 16) {
+                    error(comp->module, "W4011", "W-S8.1-3", comp->baseLocation,
+                        "Component inheritance depth exceeds limit (16)");
+                    comp->baseComp = nullptr;
+                    done.insert(comp);
+                    return;
+                }
+                cur = cur->baseComp;
+            }
+            ComponentInfo* baseMut = mutTables[comp->baseComp->table];
+            flatten(baseMut);
+            if (!comp->baseComp) { done.insert(comp); return; }
+            std::vector<FieldMeta> merged = comp->baseComp->fields;
+            std::map<std::string, size_t> mergedIdx = comp->baseComp->fieldIndex;
+            for (const auto& own : comp->fields) {
+                auto it = mergedIdx.find(own.name);
+                if (it != mergedIdx.end()) {
+                    FieldMeta& bf = merged[it->second];
+                    bool compatible = (bf.schemaType == own.schemaType && bf.nullable == own.nullable &&
+                        bf.isVar == own.isVar && bf.readonly == own.readonly && bf.enumChoices == own.enumChoices);
+                    if (!compatible) {
+                        error(comp->module, "W4011", "W-S8.1-3", own.location,
+                            "Derived component field override must match base field type and kind");
+                        continue;
+                    }
+                    bf.defaultValue = own.defaultValue;
+                    bf.location = own.location;
+                    if (own.editable) bf.editable = true;
+                    if (own.hasRange) { bf.hasRange = true; bf.rangeMin = own.rangeMin; bf.rangeMax = own.rangeMax; }
+                    if (own.hasStep) { bf.hasStep = true; bf.step = own.step; }
+                    if (!own.units.empty()) bf.units = own.units;
+                    if (!own.tooltip.empty()) bf.tooltip = own.tooltip;
+                    if (!own.category.empty()) bf.category = own.category;
+                    if (!own.color.empty()) bf.color = own.color;
+                    if (!own.assetFilter.empty()) bf.assetFilter = own.assetFilter;
+                } else {
+                    mergedIdx[own.name] = merged.size();
+                    merged.push_back(own);
+                }
+            }
+            if (merged.size() > 64) {
+                error(comp->module, "W4010", "W-S8.1-2", comp->location,
+                    "Flattened component exceeds maximum of 64 fields");
+            }
+            comp->fields = std::move(merged);
+            comp->fieldIndex = std::move(mergedIdx);
+            comp->baseName = comp->baseComp->name;
+            comp->ancestors.clear();
+            comp->ancestors.push_back(comp->baseComp->name);
+            comp->ancestors.insert(comp->ancestors.end(), comp->baseComp->ancestors.begin(), comp->baseComp->ancestors.end());
+            done.insert(comp);
+        };
+        for (auto& kv : moduleComponents)
+            for (auto& comp : kv.second) flatten(&comp);
+
+        /* W-S8.1-4: check method override effect covariance. */
+        for (const auto& kv : moduleComponents) {
+            for (const auto& comp : kv.second) {
+                if (!comp.baseComp) continue;
+                for (const auto& field : fields) {
+                    auto* derivedFn = field.value.expression ? field.value.expression->as<AstExprFunction>() : nullptr;
+                    if (!derivedFn) continue;
+                    bool onComp = false;
+                    for (const auto& anchor : values(field.base, {}, 0, false))
+                        if (anchor.expression == comp.table) { onComp = true; break; }
+                    if (!onComp) continue;
+                    const ComponentInfo* anc = comp.baseComp;
+                    while (anc) {
+                        if (AstExprFunction* baseFn = findDirectMethod(anc, field.key)) {
+                            unsigned dBits = effects(derivedFn);
+                            unsigned bBits = effects(baseFn);
+                            if (dBits & ~bBits) {
+                                error(comp.module, "W4012", "W-S8.1-4", derivedFn->location,
+                                    "Overriding component method cannot require broader effects than base method");
+                            }
+                            break;
+                        }
+                        anc = anc->baseComp;
+                    }
+                }
+            }
+        }
     }
 
     void checkFunction(AstExprFunction*, const std::string&, bool);
@@ -768,7 +957,7 @@ struct TypeAttrValidator : AstVisitor {
 bool pureNative(const std::string& n) {
     static const std::set<std::string> plain = {"assert", "error", "type", "typeof", "tostring", "tonumber", "select",
         "ipairs", "pairs", "next", "rawequal", "rawget", "getmetatable", "table.concat", "table.find",
-        "table.unpack", "table.pack", "table.create", "table.clone", "table.isfrozen"};
+        "table.unpack", "table.pack", "table.create", "table.clone", "table.isfrozen", "waka.is_a"};
     return plain.count(n) || n.compare(0, 7, "string.") == 0 || (n.compare(0, 5, "math.") == 0 && n != "math.random" && n != "math.randomseed");
 }
 
@@ -1017,16 +1206,19 @@ struct Checker : AstVisitor {
             }
         }
         auto callees = e.values({n->func, module});
+        bool isTypePred = (name == "waka.is_a");
         for (size_t i = 0; i < n->args.size; ++i) {
             AstExpr* arg = n->args.data[i];
             std::pair<AstType*, std::string> expected{nullptr, module};
             bool foundParam = false, ambiguous = false;
+            bool isExplicitSelf = (i == 0 && !n->self && !callees.empty());
             auto recordParam = [&](AstType* pt, const std::string& pm) {
                 if (!foundParam) { expected = {pt, pm}; foundParam = true; }
                 else if (expected.first != pt) ambiguous = true;
             };
             for (const auto& target : callees) {
                 if (auto* f = target.expression->as<AstExprFunction>()) {
+                    if (!f->self) isExplicitSelf = false;
                     if (f->self && !n->self) {
                         if (i > 0 && i - 1 < f->args.size) recordParam(f->args.data[i - 1]->annotation, target.module);
                         else recordParam(nullptr, target.module);
@@ -1039,6 +1231,7 @@ struct Checker : AstVisitor {
                         recordParam(nullptr, target.module);
                     }
                 } else {
+                    isExplicitSelf = false;
                     auto [ft, fmod] = e.typeOf(target);
                     auto [rft, rfmod] = e.resolveType(fmod, ft);
                     if (auto* tf = rft ? rft->as<AstTypeFunction>() : nullptr) {
@@ -1053,7 +1246,8 @@ struct Checker : AstVisitor {
                 }
             }
             if (ambiguous) expected = {nullptr, module};
-            checkCallbackValue(arg, module, expected.first, expected.second);
+            if (!isExplicitSelf && !isTypePred)
+                checkCallbackValue(arg, module, expected.first, expected.second);
             bool readonly = true;
             for (const auto& target : callees) if (!pureNative(globalName(target.expression))) readonly = false;
             if (!readonly && name != "table.insert" && name != "table.remove" && name != "table.clear" && name != "rawset")
@@ -1079,8 +1273,16 @@ std::string serializeSchemas(const std::vector<ComponentInfo>& comps) {
     bool firstComp = true;
     for (const auto& c : comps) {
         if (!firstComp) out += ','; firstComp = false;
-        out += "{\"name\":" + quoted(c.name) + ",\"name_sha256\":" + quoted(sha256Hex(c.name)) +
-               ",\"line\":" + std::to_string(c.location.begin.line) + ",\"column\":" + std::to_string(c.location.begin.column) + ",\"fields\":[";
+        out += "{\"name\":" + quoted(c.name) + ",\"name_sha256\":" + quoted(sha256Hex(c.name));
+        if (!c.baseName.empty()) {
+            out += ",\"base\":" + quoted(c.baseName) + ",\"base_sha256\":" + quoted(sha256Hex(c.baseName)) + ",\"ancestors\":[";
+            for (size_t i = 0; i < c.ancestors.size(); ++i) {
+                if (i) out += ',';
+                out += quoted(c.ancestors[i]);
+            }
+            out += "]";
+        }
+        out += ",\"line\":" + std::to_string(c.location.begin.line) + ",\"column\":" + std::to_string(c.location.begin.column) + ",\"fields\":[";
         bool firstField = true;
         for (const auto& f : c.fields) {
             if (!firstField) out += ','; firstField = false;
@@ -1160,10 +1362,10 @@ std::map<std::string, Result> analyze(const std::vector<Module>& modules, const 
         if (m.packageMode) continue;
         ComponentExtractor extractor(e, m.path);
         m.root->visit(&extractor);
-        for (const auto& comp : e.moduleComponents[m.path]) e.componentTables[comp.table] = &comp;
         TypeAttrValidator tv(e, m.path);
         m.root->visit(&tv);
     }
+    e.resolveComponentInheritance();
     for (const auto& m : modules) {
         if (m.packageMode) continue;
         Checker checker(e, m.path, 0, false, 0);
@@ -1191,6 +1393,23 @@ std::map<std::string, Result> analyze(const std::vector<Module>& modules, const 
                     ",\"decides\":" + ((bits & Fail) ? "true" : "false") + "}";
         }
         item.second.effects = json + "]";
+        /* W7 FNHS: per-named-function body fingerprints for hot-reload change detection. */
+        {
+            const std::string* src = nullptr;
+            for (const auto& m : modules) if (m.path == item.first) { src = m.source; break; }
+            std::vector<std::pair<std::string, std::string>> fns;
+            for (const auto& f : e.functions)
+                if (f.second.first == item.first && !f.second.second.empty() && f.second.second[0] != '@')
+                    fns.push_back({f.second.second, spanHash(src, f.first->location)});
+            std::sort(fns.begin(), fns.end());
+            fns.erase(std::unique(fns.begin(), fns.end()), fns.end());
+            std::string fj = "["; bool fc = false;
+            for (const auto& fn : fns) {
+                if (fc) fj += ','; fc = true;
+                fj += "{\"name\":" + quoted(fn.first) + ",\"body_sha256\":" + quoted(fn.second) + "}";
+            }
+            item.second.fnhs = fj + "]";
+        }
         if (auto cit = e.moduleComponents.find(item.first); cit != e.moduleComponents.end()) {
             item.second.schemas = serializeSchemas(cit->second);
             item.second.metadata = serializeMeta(cit->second);

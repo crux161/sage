@@ -19,7 +19,7 @@
          if (block && (name == "sync" || name == "race" || name == "rush" || name == "branch" || name == "defer"))
          {
              AstExpr* call = parseWakaBlock();
-@@ -3550,7 +3552,7 @@ AstTypeOrPack Parser::parseSimpleType(bool allowPack, bool inDeclarationContext)
+@@ -3569,7 +3571,7 @@ AstTypeOrPack Parser::parseSimpleType(bool allowPack, bool inDeclarationContext)
  
      if (lexer.current().type == Lexeme::Attribute || lexer.current().type == Lexeme::AttributeOpen)
      {
@@ -28,7 +28,7 @@
          {
              return {reportTypeError(start, {}, "attributes are not allowed in declaration context")};
          }
-@@ -4082,6 +4084,83 @@ AstExpr* Parser::parseWakaBlock()
+@@ -4101,6 +4103,96 @@ AstExpr* Parser::parseWakaBlock()
      return wakaCall(callee, location, copy({argument}), vararg);
  }
  
@@ -39,6 +39,19 @@
 +    Lexeme start = lexer.current();
 +    nextLexeme();
 +    Name compName = parseName("component name");
++    AstExpr* baseExpr = nullptr;
++    if (lexer.current().type == Lexeme::Name && AstName(lexer.current().name) == "extends" && lexer.lookahead().type == Lexeme::Name)
++    {
++        nextLexeme();
++        baseExpr = parseNameExpr("base component name");
++        while (lexer.current().type == '.')
++        {
++            Position dotPos = lexer.current().location.begin;
++            nextLexeme();
++            Name prop = parseName("base component member");
++            baseExpr = allocator.alloc<AstExprIndexName>(Location(baseExpr->location, prop.location), baseExpr, prop.name, prop.location, dotPos, '.');
++        }
++    }
 +    if (functionStack.size() > 1)
 +        report(start.location, "component declarations are only allowed at module top level");
 +    std::vector<AstExprTable::Item> items;
@@ -102,8 +115,8 @@
 +    const char* cname = compName.name.value ? compName.name.value : "";
 +    auto* fieldsTable = allocator.alloc<AstExprTable>(compLoc, copy(items.data(), items.size()));
 +    auto* nameStr = allocator.alloc<AstExprConstantString>(compName.location, copy(cname, strlen(cname)), AstExprConstantString::QuoteStyle::QuotedSimple);
-+    AstExpr* compArgs[2] = {fieldsTable, nameStr};
-+    auto* compCall = wakaCall("__waka_component", compLoc, copy(compArgs, 2), false);
++    AstExpr* compArgs[3] = {fieldsTable, nameStr, baseExpr};
++    auto* compCall = wakaCall("__waka_component", compLoc, copy(compArgs, baseExpr ? 3 : 2), false);
 +    AstLocal* local = pushLocal(Binding(compName, nullptr, {0, 0}));
 +    recursionCounter = oldRecursionCount;
 +    return allocator.alloc<AstStatLocal>(compLoc, copy(&local, 1), copy(&compCall, 1), std::optional<Location>(compName.location));

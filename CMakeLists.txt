@@ -620,6 +620,7 @@ if(NOT CMAKE_CROSSCOMPILING)
             -Wl,-exported_symbol,_waka_host_analyze
             -Wl,-exported_symbol,_waka_host_free
             -Wl,-exported_symbol,_waka_query_create
+            -Wl,-exported_symbol,_waka_query_add_alias
             -Wl,-exported_symbol,_waka_query_destroy
             -Wl,-exported_symbol,_waka_query_check
             -Wl,-exported_symbol,_waka_query_build
@@ -646,6 +647,18 @@ if(NOT CMAKE_CROSSCOMPILING)
         target_compile_options(fude PRIVATE -fexceptions -fno-rtti -ffp-contract=off)
     endif()
     target_link_libraries(fude PRIVATE sage_waka_shared waka_rt)
+
+    add_executable(waka-lsp vendor/waka/tools/waka_lsp.cpp)
+    set_target_properties(waka-lsp PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+        INSTALL_RPATH "@executable_path/../lib"
+    )
+    if(NOT MSVC)
+        target_compile_options(waka-lsp PRIVATE -fexceptions -fno-rtti -ffp-contract=off)
+    endif()
+    target_link_libraries(waka-lsp PRIVATE sage_waka_shared waka_rt)
 endif()
 
 add_library(sage_ui STATIC src/sage_ui.c)
@@ -1984,6 +1997,11 @@ if(SAGE_BUILD_TESTS)
     target_link_libraries(sage_m11_test PRIVATE sage_seq sage_ui sage_script sage_sky sage_audio sage_asset sage_ecs)
     add_test(NAME sage_m11_test COMMAND sage_m11_test)
 
+    add_executable(sage_ui_o17_test tests/sage_ui_o17_test.c)
+    target_compile_features(sage_ui_o17_test PRIVATE c_std_99)
+    target_link_libraries(sage_ui_o17_test PRIVATE sage_ui)
+    add_test(NAME sage_ui_o17_test COMMAND sage_ui_o17_test)
+
     if(TARGET sage_waka AND TARGET sage_waka_shared)
         add_executable(sage_waka_test tests/sage_waka_test.c)
         target_compile_features(sage_waka_test PRIVATE c_std_99)
@@ -1995,6 +2013,31 @@ if(SAGE_BUILD_TESTS)
         target_link_libraries(sage_waka_test PRIVATE sage_waka sage_waka_shared sage_phys sage_ecs sage_platform)
         add_dependencies(sage_waka_test sage_waka_digests)
         add_test(NAME sage_waka_test COMMAND sage_waka_test "${SAGE_WAKA_GEN_DIGEST}")
+
+        add_executable(sage_react_ui_test tests/sage_react_ui_test.cpp)
+        target_compile_features(sage_react_ui_test PRIVATE cxx_std_17)
+        target_include_directories(sage_react_ui_test PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka/include
+        )
+        target_compile_definitions(sage_react_ui_test PRIVATE
+            SAGE_WAKA_VENDOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka"
+        )
+        target_link_libraries(sage_react_ui_test PRIVATE sage_waka sage_waka_shared sage_ui sage_ecs sage_platform)
+        add_dependencies(sage_react_ui_test sage_waka_digests)
+        add_test(NAME sage_react_ui_test COMMAND sage_react_ui_test "${SAGE_WAKA_GEN_DIGEST}")
+
+        add_executable(sage_vault_l4_ui_test tests/sage_vault_l4_ui_test.cpp)
+        target_compile_features(sage_vault_l4_ui_test PRIVATE cxx_std_17)
+        target_include_directories(sage_vault_l4_ui_test PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka/include
+        )
+        target_compile_definitions(sage_vault_l4_ui_test PRIVATE
+            SAGE_WAKA_VENDOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka"
+        )
+        target_link_libraries(sage_vault_l4_ui_test PRIVATE sage_waka sage_waka_shared sage_ui sage_audio sage_ecs sage_platform)
+        add_dependencies(sage_vault_l4_ui_test sage_waka_digests)
+        add_test(NAME sage_vault_l4_ui_test COMMAND sage_vault_l4_ui_test "${SAGE_WAKA_GEN_DIGEST}")
+        set_tests_properties(sage_vault_l4_ui_test PROPERTIES SKIP_RETURN_CODE 77)
     endif()
 
     add_executable(sage_vfx_test tests/sage_vfx_test.c)
@@ -2370,6 +2413,7 @@ if(TARGET sage_pack)
 endif()
 set(SAGE_SDK_WAKA_DYLIB_REL "")
 set(SAGE_SDK_FUDE_CLI_REL "")
+set(SAGE_SDK_WAKA_LSP_CLI_REL "")
 if(TARGET sage_waka_shared)
     set(SAGE_SDK_HAS_WAKA_BOOL "true")
 else()
@@ -2517,6 +2561,9 @@ if(NOT CMAKE_CROSSCOMPILING)
     set(SAGE_SDK_AUTHOR_DYLIB_REL "lib/${CMAKE_SHARED_LIBRARY_PREFIX}sage_author_shared${CMAKE_SHARED_LIBRARY_SUFFIX}")
     set(SAGE_SDK_WAKA_DYLIB_REL "lib/${CMAKE_SHARED_LIBRARY_PREFIX}sage_waka_shared${CMAKE_SHARED_LIBRARY_SUFFIX}")
     set(SAGE_SDK_FUDE_CLI_REL "bin/fude${CMAKE_EXECUTABLE_SUFFIX}")
+    if(TARGET waka-lsp)
+        set(SAGE_SDK_WAKA_LSP_CLI_REL "bin/waka-lsp${CMAKE_EXECUTABLE_SUFFIX}")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -2639,6 +2686,9 @@ endif()
 if(TARGET fude)
     install(TARGETS fude RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
+if(TARGET waka-lsp)
+    install(TARGETS waka-lsp RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
 if(TARGET sage_waka_digests)
     install(FILES
         "${SAGE_WAKA_GEN_DIGEST}"
@@ -2714,6 +2764,7 @@ add_custom_target(sage_sdk_zip
         $<$<TARGET_EXISTS:sage_author_shared>:sage_author_shared>
         $<$<TARGET_EXISTS:sage_waka_shared>:sage_waka_shared>
         $<$<TARGET_EXISTS:fude>:fude>
+        $<$<TARGET_EXISTS:waka-lsp>:waka-lsp>
         $<$<TARGET_EXISTS:sage_waka_digests>:sage_waka_digests>
     COMMENT "Packaging versioned SAGE SDK pack: ${SAGE_SDK_ZIP_FILE}"
 )

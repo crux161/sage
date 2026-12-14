@@ -252,6 +252,7 @@ static void finalize_schema_layout(WakaComponentSchema* sc) {
     uint32_t off = 8u;
     uint64_t sig = UINT64_C(0x57414B415343484D);
     sc->name_hash = fnv1a_64(sc->name, strlen(sc->name));
+    sc->base_name_hash = sc->base_name[0] ? fnv1a_64(sc->base_name, strlen(sc->base_name)) : 0u;
     sig ^= sc->name_hash;
     for (uint32_t i = 0; i < sc->field_count; ++i) {
         WakaComponentFieldDesc* f = &sc->fields[i];
@@ -386,7 +387,7 @@ int waka_pool_register_container(WakaComponentPool* pool, const void* container,
     const unsigned char* b = (const unsigned char*)container;
     if (memcmp(b, "SAGEWAK1", 8) != 0) return -1;
     uint32_t count = read_le32(b + 12);
-    if (count < 5u || count > 7u || size < 16u + 24u * count) return -1;
+    if (count < 5u || count > 8u || size < 16u + 24u * count) return -1;
     const char* schm = NULL; size_t schm_len = 0;
     const char* meta = NULL; size_t meta_len = 0;
     for (uint32_t i = 0; i < count; ++i) {
@@ -411,7 +412,21 @@ int waka_pool_register_container(WakaComponentPool* pool, const void* container,
                 char key[32] = {0};
                 if (!jstr(&c, key, sizeof(key)) || !jmatch(&c, ':')) return -1;
                 if (strcmp(key, "name") == 0) { if (!jstr(&c, sc.name, sizeof(sc.name))) return -1; }
-                else if (strcmp(key, "fields") == 0) {
+                else if (strcmp(key, "base") == 0) { if (!jstr(&c, sc.base_name, sizeof(sc.base_name))) return -1; }
+                else if (strcmp(key, "ancestors") == 0) {
+                    if (!jmatch(&c, '[')) return -1;
+                    if (!jmatch(&c, ']')) {
+                        do {
+                            char an[64] = {0};
+                            if (!jstr(&c, an, sizeof(an))) return -1;
+                            if (sc.ancestor_count < WAKA_MAX_COMPONENT_ANCESTORS) {
+                                snprintf(sc.ancestors[sc.ancestor_count], sizeof(sc.ancestors[0]), "%s", an);
+                                sc.ancestor_count++;
+                            }
+                        } while (jmatch(&c, ','));
+                        if (!jmatch(&c, ']')) return -1;
+                    }
+                } else if (strcmp(key, "fields") == 0) {
                     if (!jmatch(&c, '[')) return -1;
                     if (!jmatch(&c, ']')) {
                         do {
@@ -498,6 +513,21 @@ int waka_pool_find_field(const WakaComponentSchema* sc, const char* name) {
     for (uint32_t i = 0; i < sc->field_count; ++i)
         if (sc->fields[i].name[0] == c0 && strcmp(sc->fields[i].name, name) == 0) return (int)i;
     return -1;
+}
+
+int waka_pool_is_derived_from(const WakaComponentPool* pool, WakaSchemaId id, const char* base_name) {
+    if (!pool || !base_name || !base_name[0]) return 0;
+    const WakaComponentSchema* sc = waka_pool_get_schema(pool, id);
+    if (!sc) return 0;
+    if (strcmp(sc->name, base_name) == 0) return 1;
+    for (uint32_t i = 0; i < sc->ancestor_count; ++i)
+        if (strcmp(sc->ancestors[i], base_name) == 0) return 1;
+    const WakaComponentSchema* cur = sc;
+    for (uint32_t hop = 0; hop < WAKA_MAX_COMPONENT_ANCESTORS && cur && cur->base_name[0]; ++hop) {
+        if (strcmp(cur->base_name, base_name) == 0) return 1;
+        cur = waka_pool_find_schema(pool, cur->base_name);
+    }
+    return 0;
 }
 
 static WakaSchemaPool* get_sp(WakaComponentPool* p, WakaSchemaId id) {
@@ -888,6 +918,130 @@ int waka_pool_restore_field(WakaComponentPool* p, WakaSchemaId s, WakaOwnerId o,
     if (!sz) return 1;
     set_present(row, fi, present);
     memcpy(row + f->offset, bytes, sz);
+    return 0;
+}
+
+/* ---------- W7.1 hot-reload schema migration (SEED §10) ---------- */
+
+static void init_field_default(WakaComponentPool* p, unsigned char* row, const WakaComponentFieldDesc* f, uint32_t fi, uint64_t* mask) {
+    if (!f->default_present && f->nullable) {
+        if (f->type == WAKA_FIELD_STR) { uint32_t no = WAKA_SCHEMA_NO_STRING; memcpy(row + f->offset, &no, 4u); }
+        return;
+    }
+    *mask |= UINT64_C(1) << fi;
+    if (f->type == WAKA_FIELD_F64) memcpy(row + f->offset, &f->default_f64, 8u);
+    else if (f->type == WAKA_FIELD_BOOL) { uint32_t b = f->default_bool ? 1u : 0u; memcpy(row + f->offset, &b, 4u); }
+    else if (f->type == WAKA_FIELD_ENUM_U32 || f->type == WAKA_FIELD_U32 || f->type == WAKA_FIELD_FLAGS_U32)
+        memcpy(row + f->offset, &f->default_u32, 4u);
+    else if (f->type == WAKA_FIELD_STR) { uint32_t off = pool_intern_str(p, f->default_str); memcpy(row + f->offset, &off, 4u); }
+    else if (f->type == WAKA_FIELD_GUID || f->type == WAKA_FIELD_ASSET_REF) memcpy(row + f->offset, &f->default_guid, 16u);
+}
+
+int waka_pool_migrate_schema(WakaComponentPool* pool, const void* new_container, size_t new_size,
+    const char* schema_name, WakaMigrateFieldCb cb, void* user, WakaMigrationReport* report) {
+    if (report) memset(report, 0, sizeof(*report));
+    if (!pool || !new_container || !schema_name) return 1;
+    const WakaComponentSchema* old_sc = waka_pool_find_schema(pool, schema_name);
+    if (!old_sc) return 1;
+    WakaSchemaPool* sp = get_sp(pool, old_sc->id);
+    if (!sp) return 1;
+
+    WakaSchemaId saved_id = old_sc->id;
+    /* Parse the new layout by registering the new container into a scratch pool. */
+    WakaComponentPool* tmp = waka_pool_create(&pool->host, pool->cap);
+    if (!tmp) return 1;
+    if (waka_pool_register_container(tmp, new_container, new_size) < 0) { waka_pool_destroy(tmp); return 1; }
+    const WakaComponentSchema* new_sc = waka_pool_find_schema(tmp, schema_name);
+    if (!new_sc) { waka_pool_destroy(tmp); return 1; }
+    if (new_sc->layout_sig == old_sc->layout_sig && new_sc->stride == old_sc->stride) {
+        sp->schema = *new_sc; sp->schema.id = saved_id; /* refresh META hints only */
+        waka_pool_destroy(tmp);
+        return 0;
+    }
+
+    /* Map each new field to its old index (-1 = added); detect type changes. */
+    int old_idx[WAKA_MAX_COMPONENT_FIELDS];
+    int type_chg[WAKA_MAX_COMPONENT_FIELDS];
+    size_t added = 0, migrated = 0;
+    for (uint32_t ni = 0; ni < new_sc->field_count; ++ni) {
+        int oi = waka_pool_find_field(old_sc, new_sc->fields[ni].name);
+        old_idx[ni] = oi;
+        type_chg[ni] = (oi >= 0 && old_sc->fields[oi].type != new_sc->fields[ni].type) ? 1 : 0;
+        if (oi < 0) added++;
+        if (type_chg[ni]) migrated++;
+    }
+    size_t removed = 0;
+    for (uint32_t oi = 0; oi < old_sc->field_count; ++oi) {
+        if (waka_pool_find_field(new_sc, old_sc->fields[oi].name) < 0) removed++;
+    }
+    if (migrated && !cb) { waka_pool_destroy(tmp); return 1; }
+
+    size_t count = sp->count;
+    size_t cap = sp->cap;
+    uint32_t new_stride = new_sc->stride;
+    unsigned char* nd = cap ? (unsigned char*)pool_alloc(pool, cap * new_stride) : NULL;
+    if (cap && !nd) { waka_pool_destroy(tmp); return 1; }
+    if (nd) memset(nd, 0, cap * new_stride);
+
+    for (size_t k = 0; k < count; ++k) {
+        const unsigned char* orow = sp->data + k * old_sc->stride;
+        unsigned char* nrow = nd + k * new_stride;
+        uint64_t old_mask = 0; memcpy(&old_mask, orow, 8u);
+        uint64_t new_mask = 0;
+        WakaOwnerId owner = sp->slots[k].owner;
+        for (uint32_t ni = 0; ni < new_sc->field_count; ++ni) {
+            const WakaComponentFieldDesc* nf = &new_sc->fields[ni];
+            int oi = old_idx[ni];
+            if (oi < 0) { init_field_default(pool, nrow, nf, ni, &new_mask); continue; }
+            const WakaComponentFieldDesc* of = &old_sc->fields[oi];
+            int opresent = (int)((old_mask >> oi) & 1u);
+            if (!type_chg[ni]) {
+                memcpy(nrow + nf->offset, orow + of->offset, waka_schema_field_size(nf->type));
+                if (opresent) new_mask |= UINT64_C(1) << ni;
+            } else {
+                int npresent = 0;
+                if (cb(user, owner, nf->name, of->type, orow + of->offset, opresent,
+                       nf->type, nrow + nf->offset, &npresent) != 0) {
+                    if (nd) pool_free(pool, nd, cap * new_stride);
+                    waka_pool_destroy(tmp);
+                    return 1;
+                }
+                if (npresent) new_mask |= UINT64_C(1) << ni;
+            }
+        }
+        memcpy(nrow, &new_mask, 8u);
+    }
+
+    /* Commit the evolved layout. Slots/index/count are preserved (same owners). */
+    if (sp->data) pool_free(pool, sp->data, sp->cap * old_sc->stride);
+    sp->data = nd;
+    sp->schema = *new_sc;
+    sp->schema.id = saved_id;
+    if (report) {
+        report->added_fields = added;
+        report->removed_fields = removed;
+        report->migrated_fields = migrated;
+        report->affected_instances = removed ? count : 0u;
+    }
+    waka_pool_destroy(tmp);
+    return 0;
+}
+
+uint32_t waka_pool_intern_string(WakaComponentPool* pool, const char* s) {
+    if (!pool) return WAKA_SCHEMA_NO_STRING;
+    return pool_intern_str(pool, s);
+}
+
+const char* waka_pool_str_at(const WakaComponentPool* pool, uint32_t offset) {
+    if (!pool || offset >= pool->str_size) return NULL;
+    return pool->strs + offset;
+}
+
+int waka_pool_instance_at(const WakaComponentPool* pool, WakaSchemaId s, size_t index, WakaOwnerId* owner, WakaGuid* guid) {
+    const WakaSchemaPool* sp = get_sp_const(pool, s);
+    if (!sp || index >= sp->count) return 1;
+    if (owner) *owner = sp->slots[index].owner;
+    if (guid) *guid = sp->slots[index].guid;
     return 0;
 }
 

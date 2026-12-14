@@ -3,7 +3,7 @@
 name = "sage.ui"
 header = "sage_waka_bindings.h"
 version = 1
-doc = "Demo HUD notifications."
+doc = "Retained Ω17 HUD/UI widget tree, C99 flexbox layout, clipping/scrolling, focus, queued tick events, and toasts."
 
 [[fn]]
 waka = "toast(who: Entity, message: string)"
@@ -12,3 +12,235 @@ effect = "deferred"
 doc = "Queue a HUD toast notification for the target entity."
 stability = "preview"
 capability = "ui.toast"
+
+[[fn]]
+waka = "create_panel(x: number, y: number, w: number, h: number): u32"
+c = "sage_waka_ui_create_panel"
+effect = "write"
+doc = "Create a retained panel widget and return its SageUiId (0 if full or no UI context)."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "create_label(x: number, y: number, font_scale: number, text: string): u32"
+c = "sage_waka_ui_create_label"
+effect = "write"
+doc = "Create a retained SDF label widget and return its SageUiId."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "create_progress_bar(x: number, y: number, w: number, h: number, value: number): u32"
+c = "sage_waka_ui_create_progress_bar"
+effect = "write"
+doc = "Create a retained progress bar widget with value in [0, 1] and return its SageUiId."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "create_button(x: number, y: number, w: number, h: number, label: string): u32"
+c = "sage_waka_ui_create_button"
+effect = "write"
+doc = "Create a retained focusable button widget and return its SageUiId."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "create_toggle(x: number, y: number, w: number, h: number, label: string, checked: boolean): u32"
+c = "sage_waka_ui_create_toggle"
+effect = "write"
+doc = "Create a retained focusable toggle checkbox widget and return its SageUiId."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "create_slider(x: number, y: number, w: number, h: number, label: string, min_val: number, max_val: number, value: number): u32"
+c = "sage_waka_ui_create_slider"
+effect = "write"
+doc = "Create a retained focusable slider widget and return its SageUiId."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "remove(id: u32)"
+c = "sage_waka_ui_remove"
+effect = "write"
+doc = "Remove a widget and recursively destroy any descendants."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "clear()"
+c = "sage_waka_ui_clear"
+effect = "write"
+doc = "Clear all retained widgets, focus, drag state, and pending UI events."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "append_child(parent_id: u32, child_id: u32)"
+c = "sage_waka_ui_append_child"
+effect = "write"
+doc = "Append child_id to parent_id (parent_id = 0 attaches to root)."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "insert_before(parent_id: u32, child_id: u32, before_id: u32)"
+c = "sage_waka_ui_insert_before"
+effect = "write"
+doc = "Insert child_id under parent_id before sibling before_id (before_id = 0 appends)."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "remove_child(parent_id: u32, child_id: u32)"
+c = "sage_waka_ui_remove_child"
+effect = "write"
+doc = "Detach child_id from parent_id without destroying it."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "set_visible(id: u32, visible: boolean)"
+c = "sage_waka_ui_set_visible"
+effect = "write"
+doc = "Show or hide a retained widget and its subtree."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "set_rect(id: u32, x: number, y: number, w: number, h: number)"
+c = "sage_waka_ui_set_rect"
+effect = "write"
+doc = "Set a widget's manual/base position and size in pixels."
+stability = "preview"
+capability = "ui.layout"
+
+[[fn]]
+waka = "set_text(id: u32, text: string)"
+c = "sage_waka_ui_set_text"
+effect = "write"
+doc = "Update a widget's text or label string."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "set_color(id: u32, slot: u32, r: number, g: number, b: number, a: number)"
+c = "sage_waka_ui_set_color"
+effect = "write"
+doc = "Set widget primary color (slot = 0) or secondary/fill/hover/border color (slot = 1)."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "set_value(id: u32, value: number)"
+c = "sage_waka_ui_set_value"
+effect = "write"
+doc = "Set widget scalar value (slider value, progress [0,1], toggle 0/1, or label scale)."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "get_value(id: u32): number"
+c = "sage_waka_ui_get_value"
+effect = "read"
+doc = "Read widget scalar value (slider, progress, toggle, or label scale)."
+stability = "preview"
+capability = "ui.tree"
+
+[[fn]]
+waka = "set_layout(id: u32, mode: string, direction: string, justify: string, align: string, gap: number)"
+c = "sage_waka_ui_set_layout"
+effect = "write"
+doc = "Configure flexbox container mode ('manual'|'flex'), direction ('row'|'column'), justify, align, and gap."
+stability = "preview"
+capability = "ui.layout"
+
+[[fn]]
+waka = "set_sizing(id: u32, w_mode: string, w: number, h_mode: string, h: number, grow: number, shrink: number)"
+c = "sage_waka_ui_set_sizing"
+effect = "write"
+doc = "Configure widget sizing modes ('fixed'|'fit'|'grow'|'percent'), dimensions, flex_grow, and flex_shrink."
+stability = "preview"
+capability = "ui.layout"
+
+[[fn]]
+waka = "set_bounds(id: u32, min_w: number, max_w: number, min_h: number, max_h: number, absolute: boolean)"
+c = "sage_waka_ui_set_bounds"
+effect = "write"
+doc = "Configure widget min/max pixel bounds (0 = unbounded) and out-of-flow absolute positioning."
+stability = "preview"
+capability = "ui.layout"
+
+[[fn]]
+waka = "set_padding(id: u32, left: number, top: number, right: number, bottom: number)"
+c = "sage_waka_ui_set_padding"
+effect = "write"
+doc = "Set container inner padding in pixels."
+stability = "preview"
+capability = "ui.layout"
+
+[[fn]]
+waka = "set_clip_scroll(id: u32, clip_children: boolean, scroll_x: number, scroll_y: number)"
+c = "sage_waka_ui_set_clip_scroll"
+effect = "write"
+doc = "Enable/disable child clipping and set container scroll offsets in pixels."
+stability = "preview"
+capability = "ui.layout"
+
+[[fn]]
+waka = "set_focusable(id: u32, focusable: boolean)"
+c = "sage_waka_ui_set_focusable"
+effect = "write"
+doc = "Set whether a widget participates in keyboard/gamepad focus navigation."
+stability = "preview"
+capability = "ui.focus"
+
+[[fn]]
+waka = "set_focus(id: u32)"
+c = "sage_waka_ui_set_focus"
+effect = "write"
+doc = "Set active keyboard/gamepad UI focus (0 clears focus)."
+stability = "preview"
+capability = "ui.focus"
+
+[[fn]]
+waka = "get_focus(): u32"
+c = "sage_waka_ui_get_focus"
+effect = "read"
+doc = "Return the currently focused SageUiId (0 if none)."
+stability = "preview"
+capability = "ui.focus"
+
+[[fn]]
+waka = "event_count(): u32"
+c = "sage_waka_ui_event_count"
+effect = "read"
+doc = "Return the number of queued UI events drained at the start of the current fixed tick."
+stability = "preview"
+capability = "ui.events"
+
+[[fn]]
+waka = "event_kind(index: u32): u32"
+c = "sage_waka_ui_event_kind"
+effect = "read"
+doc = "Return SageUiEventKind (1=click, 2=hover_enter, 3=hover_exit, 4=focus_gain, 5=focus_loss, 6=toggle, 7=slider, 8=scroll) for tick event index."
+stability = "preview"
+capability = "ui.events"
+
+[[fn]]
+waka = "event_widget(index: u32): u32"
+c = "sage_waka_ui_event_widget"
+effect = "read"
+doc = "Return the SageUiId for tick UI event index."
+stability = "preview"
+capability = "ui.events"
+
+[[fn]]
+waka = "event_value(index: u32): number"
+c = "sage_waka_ui_event_value"
+effect = "read"
+doc = "Return the numeric payload (slider value, scroll_y, or toggle 0/1) for tick UI event index."
+stability = "preview"
+capability = "ui.events"

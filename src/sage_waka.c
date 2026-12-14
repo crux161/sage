@@ -75,6 +75,8 @@ struct SageWakaWorld {
     SageProfiler* profiler;
     SageAllocator allocator;
     SageWakaCallbacks callbacks;
+    SageWakaDebugHandlerFn debug_handler;
+    void* debug_user;
 
     WakaHostOps host_ops;
     WakaWaitOps wait_ops;
@@ -112,6 +114,10 @@ struct SageWakaWorld {
 
     /* Scratch space for binding thunk struct returns (zero heap per call). */
     double bind_scratch[32];
+
+    /* Per-tick drained sage_ui events (Ω17 zero-re-entry FIFO snapshot). */
+    SageUiEvent tick_ui_events[SAGE_UI_DEFAULT_MAX_EVENTS];
+    uint32_t tick_ui_event_count;
 };
 
 /* =========================================================================
@@ -590,6 +596,14 @@ WakaBindStatus sage_waka_phys_apply_impulse(void* host, WakaEntity entity, WakaV
     return WAKA_BIND_OK;
 }
 
+static int sw_parse_audio_quantize(const char* q, SageAudioQuantize* out_q) {
+    if (!q || !out_q) return 0;
+    if (strcmp(q, "immediate") == 0) { *out_q = SAGE_AUDIO_QUANTIZE_IMMEDIATE; return 1; }
+    if (strcmp(q, "next_beat") == 0) { *out_q = SAGE_AUDIO_QUANTIZE_NEXT_BEAT; return 1; }
+    if (strcmp(q, "next_bar") == 0) { *out_q = SAGE_AUDIO_QUANTIZE_NEXT_BAR; return 1; }
+    return 0;
+}
+
 WakaBindStatus sage_waka_audio_play_at(void* host, WakaGuid sound, WakaEntity entity) {
     SageWakaWorld* w = (SageWakaWorld*)host;
     SageGuid g;
@@ -608,6 +622,132 @@ WakaBindStatus sage_waka_audio_post_event(void* host, const char* event_name, co
     if (!w || !event_name) return WAKA_BIND_ERR_ARGUMENT;
     if (w->callbacks.on_audio) {
         w->callbacks.on_audio(SAGE_GUID_NULL, ent, event_name, w->callbacks.user_data);
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_audio_music_set_tempo(void* host, double bpm, uint32_t beats_per_bar) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !isfinite(bpm) || bpm < 30.0 || bpm > 300.0 ||
+        beats_per_bar == 0u || beats_per_bar > 16u) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (w->audio) {
+        SageResult r = sage_audio_music_set_tempo(w->audio, (float)bpm, beats_per_bar);
+        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_audio_music_start(void* host, int restart_transport) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->audio) {
+        SageResult r = sage_audio_music_start(w->audio, restart_transport ? 1 : 0);
+        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_audio_music_pause(void* host) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->audio) {
+        SageResult r = sage_audio_music_pause(w->audio);
+        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_audio_music_bar(void* host, uint32_t* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    uint32_t bar = 0u;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->audio) sage_audio_music_position(w->audio, &bar, NULL, NULL);
+    *out_val = bar;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_audio_music_beat(void* host, uint32_t* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    uint32_t beat = 0u;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->audio) sage_audio_music_position(w->audio, NULL, &beat, NULL);
+    *out_val = beat;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_audio_music_beat_fraction(void* host, double* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    float frac = 0.0f;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->audio) sage_audio_music_position(w->audio, NULL, NULL, &frac);
+    *out_val = (double)frac;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_audio_stem_fade(void* host, uint32_t stem, double gain, double duration_seconds) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !isfinite(gain) || gain < 0.0 || !isfinite(duration_seconds) || duration_seconds < 0.0) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (w->audio) {
+        SageResult r = sage_audio_stem_fade(w->audio, (SageAudioStem)stem, (float)gain, (float)duration_seconds);
+        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_audio_stem_fade_quantized(void* host, uint32_t stem, double gain,
+                                                   double duration_seconds, const char* quantize) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageAudioQuantize q = SAGE_AUDIO_QUANTIZE_IMMEDIATE;
+    if (!w || !isfinite(gain) || gain < 0.0 || !isfinite(duration_seconds) || duration_seconds < 0.0 ||
+        !sw_parse_audio_quantize(quantize, &q)) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (w->audio) {
+        SageResult r = sage_audio_stem_fade_quantized(w->audio, (SageAudioStem)stem,
+                                                      (float)gain, (float)duration_seconds, q);
+        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_audio_stinger_queue(void* host, uint32_t event, double intensity, const char* quantize) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageAudioQuantize q = SAGE_AUDIO_QUANTIZE_IMMEDIATE;
+    if (!w || !isfinite(intensity) || intensity < 0.0 || !sw_parse_audio_quantize(quantize, &q)) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (w->audio) {
+        SageResult r = sage_audio_stinger_queue(w->audio, (SageAudioEvent)event, (float)intensity, q);
+        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_audio_parameter_fade(void* host, uint32_t parameter, double value, double duration_seconds) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !isfinite(value) || !isfinite(duration_seconds) || duration_seconds < 0.0) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (w->audio) {
+        SageResult r = sage_audio_parameter_fade(w->audio, (SageAudioParameter)parameter,
+                                                 (float)value, (float)duration_seconds);
+        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_audio_bus_fade(void* host, uint32_t bus, double gain, double duration_seconds) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !isfinite(gain) || gain < 0.0 || !isfinite(duration_seconds) || duration_seconds < 0.0) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (w->audio) {
+        SageResult r = sage_audio_bus_fade(w->audio, (SageAudioBus)bus, (float)gain, (float)duration_seconds);
+        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
     }
     return WAKA_BIND_OK;
 }
@@ -708,6 +848,48 @@ WakaBindStatus sage_waka_rng_undo(void* host, uint64_t undo_token) {
     return WAKA_BIND_OK;
 }
 
+static int sw_parse_ui_layout_mode(const char* s, SageUiLayoutMode* out) {
+    if (!s || !out) return 0;
+    if (strcmp(s, "manual") == 0) { *out = SAGE_UI_LAYOUT_MANUAL; return 1; }
+    if (strcmp(s, "flex") == 0) { *out = SAGE_UI_LAYOUT_FLEX; return 1; }
+    return 0;
+}
+
+static int sw_parse_ui_direction(const char* s, SageUiFlexDir* out) {
+    if (!s || !out) return 0;
+    if (strcmp(s, "row") == 0) { *out = SAGE_UI_FLEX_ROW; return 1; }
+    if (strcmp(s, "column") == 0 || strcmp(s, "col") == 0) { *out = SAGE_UI_FLEX_COLUMN; return 1; }
+    return 0;
+}
+
+static int sw_parse_ui_justify(const char* s, SageUiJustify* out) {
+    if (!s || !out) return 0;
+    if (strcmp(s, "start") == 0) { *out = SAGE_UI_JUSTIFY_START; return 1; }
+    if (strcmp(s, "center") == 0) { *out = SAGE_UI_JUSTIFY_CENTER; return 1; }
+    if (strcmp(s, "end") == 0) { *out = SAGE_UI_JUSTIFY_END; return 1; }
+    if (strcmp(s, "space_between") == 0) { *out = SAGE_UI_JUSTIFY_SPACE_BETWEEN; return 1; }
+    if (strcmp(s, "space_around") == 0) { *out = SAGE_UI_JUSTIFY_SPACE_AROUND; return 1; }
+    return 0;
+}
+
+static int sw_parse_ui_align(const char* s, SageUiAlign* out) {
+    if (!s || !out) return 0;
+    if (strcmp(s, "start") == 0) { *out = SAGE_UI_ALIGN_START; return 1; }
+    if (strcmp(s, "center") == 0) { *out = SAGE_UI_ALIGN_CENTER; return 1; }
+    if (strcmp(s, "end") == 0) { *out = SAGE_UI_ALIGN_END; return 1; }
+    if (strcmp(s, "stretch") == 0) { *out = SAGE_UI_ALIGN_STRETCH; return 1; }
+    return 0;
+}
+
+static int sw_parse_ui_size_mode(const char* s, SageUiSizeMode* out) {
+    if (!s || !out) return 0;
+    if (strcmp(s, "fixed") == 0) { *out = SAGE_UI_SIZE_FIXED; return 1; }
+    if (strcmp(s, "fit") == 0) { *out = SAGE_UI_SIZE_FIT; return 1; }
+    if (strcmp(s, "grow") == 0) { *out = SAGE_UI_SIZE_GROW; return 1; }
+    if (strcmp(s, "percent") == 0) { *out = SAGE_UI_SIZE_PERCENT; return 1; }
+    return 0;
+}
+
 WakaBindStatus sage_waka_ui_toast(void* host, WakaEntity who, const char* message) {
     SageWakaWorld* w = (SageWakaWorld*)host;
     if (!w || !message) return WAKA_BIND_ERR_ARGUMENT;
@@ -715,6 +897,326 @@ WakaBindStatus sage_waka_ui_toast(void* host, WakaEntity who, const char* messag
     if (w->callbacks.on_toast) {
         w->callbacks.on_toast((SageEntity)who, message, w->callbacks.user_data);
     }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_create_panel(void* host, double x, double y, double width, double height, uint32_t* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val || !isfinite(x) || !isfinite(y) || !isfinite(width) || !isfinite(height)) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (!w->ui) { *out_val = 0u; return WAKA_BIND_OK; }
+    SageUiRect r = { (float)x, (float)y, (float)width, (float)height };
+    const float bg[4] = { 0.08f, 0.10f, 0.14f, 0.88f };
+    const float bdr[4] = { 0.30f, 0.36f, 0.45f, 0.80f };
+    *out_val = (uint32_t)sage_ui_add_panel(w->ui, r, bg, bdr);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_create_label(void* host, double x, double y, double font_scale, const char* text, uint32_t* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val || !text || !isfinite(x) || !isfinite(y) || !isfinite(font_scale)) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (!w->ui) { *out_val = 0u; return WAKA_BIND_OK; }
+    const float fg[4] = { 0.96f, 0.97f, 1.0f, 1.0f };
+    *out_val = (uint32_t)sage_ui_add_label(w->ui, (float)x, (float)y, (float)font_scale, text, fg);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_create_progress_bar(void* host, double x, double y, double width, double height, double value, uint32_t* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val || !isfinite(x) || !isfinite(y) || !isfinite(width) || !isfinite(height) || !isfinite(value)) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (!w->ui) { *out_val = 0u; return WAKA_BIND_OK; }
+    SageUiRect r = { (float)x, (float)y, (float)width, (float)height };
+    const float bg[4] = { 0.10f, 0.12f, 0.16f, 0.90f };
+    const float fill[4] = { 0.24f, 0.78f, 0.46f, 1.0f };
+    *out_val = (uint32_t)sage_ui_add_progress_bar(w->ui, r, (float)value, bg, fill);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_create_button(void* host, double x, double y, double width, double height, const char* label, uint32_t* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val || !label || !isfinite(x) || !isfinite(y) || !isfinite(width) || !isfinite(height)) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (!w->ui) { *out_val = 0u; return WAKA_BIND_OK; }
+    SageUiRect r = { (float)x, (float)y, (float)width, (float)height };
+    const float bg[4] = { 0.16f, 0.22f, 0.30f, 0.94f };
+    const float hov[4] = { 0.24f, 0.34f, 0.48f, 0.98f };
+    *out_val = (uint32_t)sage_ui_add_button(w->ui, r, label, bg, hov);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_create_toggle(void* host, double x, double y, double width, double height, const char* label, int checked, uint32_t* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val || !label || !isfinite(x) || !isfinite(y) || !isfinite(width) || !isfinite(height)) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (!w->ui) { *out_val = 0u; return WAKA_BIND_OK; }
+    SageUiRect r = { (float)x, (float)y, (float)width, (float)height };
+    *out_val = (uint32_t)sage_ui_add_toggle(w->ui, r, label, checked ? 1 : 0, NULL, NULL);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_create_slider(void* host, double x, double y, double width, double height, const char* label, double min_val, double max_val, double value, uint32_t* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val || !label || !isfinite(x) || !isfinite(y) || !isfinite(width) || !isfinite(height) ||
+        !isfinite(min_val) || !isfinite(max_val) || !isfinite(value)) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (!w->ui) { *out_val = 0u; return WAKA_BIND_OK; }
+    SageUiRect r = { (float)x, (float)y, (float)width, (float)height };
+    *out_val = (uint32_t)sage_ui_add_slider(w->ui, r, label, (float)min_val, (float)max_val, (float)value, NULL, NULL);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_remove(void* host, uint32_t id) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->ui && id != 0u) sage_ui_remove(w->ui, (SageUiId)id);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_clear(void* host) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->ui) sage_ui_clear(w->ui);
+    w->tick_ui_event_count = 0u;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_append_child(void* host, uint32_t parent_id, uint32_t child_id) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || child_id == 0u) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->ui) {
+        if (sage_ui_append_child(w->ui, (SageUiId)parent_id, (SageUiId)child_id) != SAGE_OK) {
+            return WAKA_BIND_ERR_ARGUMENT;
+        }
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_insert_before(void* host, uint32_t parent_id, uint32_t child_id, uint32_t before_id) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || child_id == 0u) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->ui) {
+        if (sage_ui_insert_before(w->ui, (SageUiId)parent_id, (SageUiId)child_id, (SageUiId)before_id) != SAGE_OK) {
+            return WAKA_BIND_ERR_ARGUMENT;
+        }
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_remove_child(void* host, uint32_t parent_id, uint32_t child_id) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || child_id == 0u) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->ui) {
+        if (sage_ui_remove_child(w->ui, (SageUiId)parent_id, (SageUiId)child_id) != SAGE_OK) {
+            return WAKA_BIND_ERR_ARGUMENT;
+        }
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_set_visible(void* host, uint32_t id, int visible) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->ui && id != 0u) sage_ui_set_visible(w->ui, (SageUiId)id, visible ? 1 : 0);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_set_rect(void* host, uint32_t id, double x, double y, double width, double height) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !isfinite(x) || !isfinite(y) || !isfinite(width) || !isfinite(height)) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->ui && id != 0u) {
+        SageUiRect r = { (float)x, (float)y, (float)width, (float)height };
+        sage_ui_set_rect(w->ui, (SageUiId)id, r);
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_set_text(void* host, uint32_t id, const char* text) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !text) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->ui && id != 0u) sage_ui_set_text(w->ui, (SageUiId)id, text);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_set_color(void* host, uint32_t id, uint32_t slot, double r, double g, double b, double a) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || slot > 1u || !isfinite(r) || !isfinite(g) || !isfinite(b) || !isfinite(a)) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (w->ui && id != 0u) {
+        float rgba[4] = { (float)r, (float)g, (float)b, (float)a };
+        if (slot == 0u) sage_ui_set_color(w->ui, (SageUiId)id, rgba);
+        else sage_ui_set_color2(w->ui, (SageUiId)id, rgba);
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_set_value(void* host, uint32_t id, double value) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !isfinite(value)) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->ui && id != 0u) sage_ui_set_value(w->ui, (SageUiId)id, (float)value);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_get_value(void* host, uint32_t id, double* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    *out_val = (w->ui && id != 0u) ? (double)sage_ui_get_value(w->ui, (SageUiId)id) : 0.0;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_set_layout(void* host, uint32_t id, const char* mode, const char* direction, const char* justify, const char* align, double gap) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageUiLayoutMode lm;
+    SageUiFlexDir dir;
+    SageUiJustify jst;
+    SageUiAlign aln;
+    if (!w || !isfinite(gap) || gap < 0.0 ||
+        !sw_parse_ui_layout_mode(mode, &lm) ||
+        !sw_parse_ui_direction(direction, &dir) ||
+        !sw_parse_ui_justify(justify, &jst) ||
+        !sw_parse_ui_align(align, &aln)) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (w->ui && id != 0u) {
+        SageUiLayout l;
+        if (!sage_ui_get_layout(w->ui, (SageUiId)id, &l)) l = sage_ui_layout_default();
+        l.mode = lm;
+        l.direction = dir;
+        l.justify_content = jst;
+        l.align_items = aln;
+        l.gap = (float)gap;
+        sage_ui_set_layout(w->ui, (SageUiId)id, &l);
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_set_sizing(void* host, uint32_t id, const char* w_mode, double width, const char* h_mode, double height, double grow, double shrink) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageUiSizeMode wm, hm;
+    if (!w || !isfinite(width) || !isfinite(height) || !isfinite(grow) || !isfinite(shrink) ||
+        width < 0.0 || height < 0.0 || grow < 0.0 || shrink < 0.0 ||
+        !sw_parse_ui_size_mode(w_mode, &wm) || !sw_parse_ui_size_mode(h_mode, &hm)) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (w->ui && id != 0u) {
+        SageUiLayout l;
+        if (!sage_ui_get_layout(w->ui, (SageUiId)id, &l)) l = sage_ui_layout_default();
+        l.width_mode = wm;
+        l.width = (float)width;
+        l.height_mode = hm;
+        l.height = (float)height;
+        l.flex_grow = (float)grow;
+        l.flex_shrink = (float)shrink;
+        sage_ui_set_layout(w->ui, (SageUiId)id, &l);
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_set_bounds(void* host, uint32_t id, double min_w, double max_w, double min_h, double max_h, int absolute) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !isfinite(min_w) || !isfinite(max_w) || !isfinite(min_h) || !isfinite(max_h) ||
+        min_w < 0.0 || max_w < 0.0 || min_h < 0.0 || max_h < 0.0) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (w->ui && id != 0u) {
+        SageUiLayout l;
+        if (!sage_ui_get_layout(w->ui, (SageUiId)id, &l)) l = sage_ui_layout_default();
+        l.min_width = (float)min_w;
+        l.max_width = (float)max_w;
+        l.min_height = (float)min_h;
+        l.max_height = (float)max_h;
+        l.position = absolute ? SAGE_UI_POS_ABSOLUTE : SAGE_UI_POS_RELATIVE;
+        sage_ui_set_layout(w->ui, (SageUiId)id, &l);
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_set_padding(void* host, uint32_t id, double left, double top, double right, double bottom) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !isfinite(left) || !isfinite(top) || !isfinite(right) || !isfinite(bottom) ||
+        left < 0.0 || top < 0.0 || right < 0.0 || bottom < 0.0) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (w->ui && id != 0u) {
+        SageUiLayout l;
+        if (!sage_ui_get_layout(w->ui, (SageUiId)id, &l)) l = sage_ui_layout_default();
+        l.pad_left = (float)left;
+        l.pad_top = (float)top;
+        l.pad_right = (float)right;
+        l.pad_bottom = (float)bottom;
+        sage_ui_set_layout(w->ui, (SageUiId)id, &l);
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_set_clip_scroll(void* host, uint32_t id, int clip_children, double scroll_x, double scroll_y) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !isfinite(scroll_x) || !isfinite(scroll_y)) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->ui && id != 0u) {
+        SageUiLayout l;
+        if (!sage_ui_get_layout(w->ui, (SageUiId)id, &l)) l = sage_ui_layout_default();
+        l.clip_children = clip_children ? 1 : 0;
+        l.scroll_x = scroll_x > 0.0 ? (float)scroll_x : 0.0f;
+        l.scroll_y = scroll_y > 0.0 ? (float)scroll_y : 0.0f;
+        sage_ui_set_layout(w->ui, (SageUiId)id, &l);
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_set_focusable(void* host, uint32_t id, int focusable) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->ui && id != 0u) sage_ui_set_focusable(w->ui, (SageUiId)id, focusable ? 1 : 0);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_set_focus(void* host, uint32_t id) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->ui) sage_ui_set_focus(w->ui, (SageUiId)id);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_get_focus(void* host, uint32_t* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    *out_val = w->ui ? (uint32_t)sage_ui_get_focus(w->ui) : 0u;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_event_count(void* host, uint32_t* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    *out_val = w->tick_ui_event_count;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_event_kind(void* host, uint32_t index, uint32_t* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    *out_val = (index < w->tick_ui_event_count) ? (uint32_t)w->tick_ui_events[index].kind : 0u;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_event_widget(void* host, uint32_t index, uint32_t* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    *out_val = (index < w->tick_ui_event_count) ? (uint32_t)w->tick_ui_events[index].widget_id : 0u;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_event_value(void* host, uint32_t index, double* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    *out_val = (index < w->tick_ui_event_count) ? (double)w->tick_ui_events[index].value : 0.0;
     return WAKA_BIND_OK;
 }
 
@@ -962,7 +1464,7 @@ static void sw_hash_effx_deps(const unsigned char* b, size_t sz,
     *has_deps = 0;
     if (!b || sz < 16u || memcmp(b, "SAGEWAK1", 8) != 0) return;
     count = sw_le32(b + 12u);
-    if (count > 7u || sz < 16u + (size_t)count * 24u) return;
+    if (count > 8u || sz < 16u + (size_t)count * 24u) return;
     for (i = 0u; i < count; ++i) {
         const unsigned char* e = b + 16u + (size_t)i * 24u;
         uint64_t off = sw_le64(e + 8u);
@@ -1006,6 +1508,46 @@ SageResult sage_waka_load_container(SageWakaWorld* w,
         return SAGE_ERR_ARGUMENT;
     }
     w->last_result = SAGE_OK;
+    return SAGE_OK;
+}
+
+SageResult sage_waka_enable_package_shims(SageWakaWorld* w) {
+    if (!w || !w->vm) return SAGE_ERR_ARGUMENT;
+    return waka_vm_install_package_shims(w->vm) == 0 ? SAGE_OK : SAGE_ERR_ARGUMENT;
+}
+
+SageResult sage_waka_add_module_alias(SageWakaWorld* w, const char* alias, const char* target_path) {
+    if (!w || !w->vm || !alias || !target_path) return SAGE_ERR_ARGUMENT;
+    return waka_vm_add_module_alias(w->vm, alias, target_path) == 0 ? SAGE_OK : SAGE_ERR_ARGUMENT;
+}
+
+SageResult sage_waka_register_module_container(SageWakaWorld* w,
+                                               const char* module_name,
+                                               const void* container_bytes,
+                                               size_t byte_size,
+                                               char* err_buf,
+                                               size_t err_cap) {
+    WakaContainerPolicy pol;
+    unsigned char effx_sha[32], deps_sha[32];
+    int has_effx = 0, has_deps = 0;
+    int rc;
+    if (!w || !w->vm || !module_name || !container_bytes || byte_size == 0u) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    sw_hash_effx_deps((const unsigned char*)container_bytes, byte_size,
+                      effx_sha, &has_effx, deps_sha, &has_deps);
+    memset(&pol, 0, sizeof(pol));
+    pol.abi_version = WAKA_ABI_VERSION;
+    pol.bytecode_min = 3u;
+    pol.bytecode_max = 14u;
+    pol.effects_sha256 = has_effx ? effx_sha : NULL;
+    pol.dependencies_sha256 = has_deps ? deps_sha : NULL;
+    rc = waka_vm_register_module_container(w->vm, module_name, container_bytes, byte_size, &pol, err_buf, err_cap);
+    if (rc != 0) {
+        w->last_result = SAGE_ERR_ARGUMENT;
+        if (err_buf && err_cap > 0u) copy_str(w->last_error, sizeof(w->last_error), err_buf);
+        return SAGE_ERR_ARGUMENT;
+    }
     return SAGE_OK;
 }
 
@@ -1061,11 +1603,41 @@ SageResult sage_waka_register_fixed(SageWakaWorld* w,
         ? SAGE_OK : SAGE_ERR_ARGUMENT;
 }
 
+static const char* sw_ui_event_name(SageUiEventKind kind) {
+    switch (kind) {
+        case SAGE_UI_EVENT_CLICK:         return "ui.click";
+        case SAGE_UI_EVENT_HOVER_ENTER:   return "ui.hover_enter";
+        case SAGE_UI_EVENT_HOVER_EXIT:    return "ui.hover_exit";
+        case SAGE_UI_EVENT_FOCUS_GAIN:    return "ui.focus";
+        case SAGE_UI_EVENT_FOCUS_LOSS:    return "ui.blur";
+        case SAGE_UI_EVENT_TOGGLE_CHANGE: return "ui.toggle";
+        case SAGE_UI_EVENT_SLIDER_CHANGE: return "ui.slider";
+        case SAGE_UI_EVENT_SCROLL:        return "ui.scroll";
+        default:                          return NULL;
+    }
+}
+
 SageResult sage_waka_step(SageWakaWorld* w, char* err_buf, size_t err_cap) {
     int rc;
     char local_err[256];
     local_err[0] = '\0';
     if (!w || !w->vm) return SAGE_ERR_ARGUMENT;
+
+    /* Ω17 zero-re-entry UI event pump: drain queued sage_ui events at tick start */
+    w->tick_ui_event_count = 0u;
+    if (w->ui) {
+        SageUiEvent ev;
+        while (sage_ui_poll_event(w->ui, &ev)) {
+            const char* ev_name = sw_ui_event_name(ev.kind);
+            if (w->tick_ui_event_count < SAGE_UI_DEFAULT_MAX_EVENTS) {
+                w->tick_ui_events[w->tick_ui_event_count++] = ev;
+            }
+            if (ev_name) {
+                (void)sage_waka_post_event(w, ev_name, (SageEntity)ev.widget_id);
+            }
+        }
+    }
+
     w->ticks++;
     rc = waka_vm_step(w->vm, local_err, sizeof(local_err));
     if (rc != 0) {
@@ -1916,4 +2488,168 @@ SageResult sage_waka_restore(SageWakaWorld* w, const void* bytes, size_t size) {
 void sage_waka_free_buffer(const SageWakaWorld* w, void* buf, size_t size) {
     if (!w || !w->vm || !buf) return;
     waka_pool_free_buffer(waka_vm_pool(w->vm), buf, size);
+}
+
+/* =========================================================================
+ * W7 hot reload & Tier A VM snapshots (Ω12 / Ω13)
+ * =========================================================================*/
+SageResult sage_waka_reload(SageWakaWorld* w,
+                            const char* module_name,
+                            const void* container_bytes,
+                            size_t byte_size,
+                            SageWakaReloadReport* out_report,
+                            char* err_buf,
+                            size_t err_cap) {
+    WakaContainerPolicy pol;
+    WakaReloadReport rep;
+    unsigned char effx_sha[32], deps_sha[32];
+    int has_effx = 0, has_deps = 0;
+    int rc;
+    if (out_report) memset(out_report, 0, sizeof(*out_report));
+    if (!w || !w->vm || !module_name || !container_bytes || byte_size == 0u) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    sw_hash_effx_deps((const unsigned char*)container_bytes, byte_size,
+                      effx_sha, &has_effx, deps_sha, &has_deps);
+    memset(&pol, 0, sizeof(pol));
+    pol.abi_version = WAKA_ABI_VERSION;
+    pol.bytecode_min = 3u;
+    pol.bytecode_max = 14u;
+    pol.effects_sha256 = has_effx ? effx_sha : NULL;
+    pol.dependencies_sha256 = has_deps ? deps_sha : NULL;
+    memset(&rep, 0, sizeof(rep));
+    rc = waka_vm_reload(w->vm, module_name, container_bytes, byte_size, &pol, &rep, err_buf, err_cap);
+    if (out_report) {
+        out_report->rejected = rep.rejected;
+        out_report->added_fields = rep.added_fields;
+        out_report->removed_fields = rep.removed_fields;
+        out_report->migrated_fields = rep.migrated_fields;
+        out_report->affected_instances = rep.affected_instances;
+        out_report->cancelled_fibers = rep.cancelled_fibers;
+        out_report->restarted_owners = rep.restarted_owners;
+        copy_str(out_report->message, sizeof(out_report->message), rep.message);
+    }
+    if (rc != 0) {
+        w->last_result = SAGE_ERR_ARGUMENT;
+        if (err_buf && err_cap > 0u) copy_str(w->last_error, sizeof(w->last_error), err_buf);
+        return SAGE_ERR_ARGUMENT;
+    }
+    w->last_result = SAGE_OK;
+    return SAGE_OK;
+}
+
+SageResult sage_waka_vm_snapshot(SageWakaWorld* w, uint8_t** out_bytes, size_t* out_size) {
+    unsigned char* buf = NULL;
+    size_t sz = 0u;
+    if (!w || !w->vm || !out_bytes || !out_size) return SAGE_ERR_ARGUMENT;
+    if (w->tx_depth != 0u || w->undo_count != 0u) return SAGE_ERR_BUSY;
+    if (waka_vm_snapshot(w->vm, &buf, &sz) != 0) return SAGE_ERR_BUSY;
+    *out_bytes = (uint8_t*)buf;
+    *out_size = sz;
+    return SAGE_OK;
+}
+
+SageResult sage_waka_vm_restore(SageWakaWorld* w, const void* bytes, size_t size) {
+    if (!w || !w->vm || !bytes || size == 0u) return SAGE_ERR_ARGUMENT;
+    w->tx_depth = 0u;
+    w->undo_count = 0u;
+    return waka_vm_restore(w->vm, bytes, size) == 0 ? SAGE_OK : SAGE_ERR_ARGUMENT;
+}
+
+void sage_waka_vm_free_buffer(SageWakaWorld* w, void* buf, size_t size) {
+    if (!w || !w->vm || !buf) return;
+    waka_vm_free_buffer(w->vm, buf, size);
+}
+
+/* =========================================================================
+ * W8 runtime stats & debugger hooks (Ω14) + W8b inheritance queries (DR-W-0018)
+ * =========================================================================*/
+SageResult sage_waka_get_stats(const SageWakaWorld* w, SageWakaStats* out_stats) {
+    WakaVmStats st;
+    if (!w || !w->vm || !out_stats) return SAGE_ERR_ARGUMENT;
+    memset(&st, 0, sizeof(st));
+    st.abi_version = WAKA_ABI_VERSION;
+    st.struct_size = (uint32_t)sizeof(st);
+    if (waka_vm_get_stats(w->vm, &st) != 0) return SAGE_ERR_ARGUMENT;
+    out_stats->total_steps = st.total_steps;
+    out_stats->total_instructions = st.total_instructions;
+    out_stats->last_step_instructions = st.last_step_instructions;
+    out_stats->max_instructions_per_step = st.max_instructions_per_step;
+    out_stats->native_calls = st.native_calls;
+    out_stats->rollbacks = st.rollbacks;
+    out_stats->reloads = st.reloads;
+    out_stats->active_fibers = st.active_fibers;
+    out_stats->peak_fibers = st.peak_fibers;
+    out_stats->memory_bytes = st.memory_bytes;
+    out_stats->memory_cap = st.memory_cap;
+    return SAGE_OK;
+}
+
+int32_t sage_waka_schema_is_derived_from(const SageWakaWorld* w,
+                                         const char* schema_name,
+                                         const char* base_name) {
+    WakaComponentPool* pool;
+    const WakaComponentSchema* sc;
+    if (!w || !w->vm || !schema_name || !base_name) return 0;
+    pool = waka_vm_pool(w->vm);
+    if (!pool) return 0;
+    sc = waka_pool_find_schema(pool, schema_name);
+    if (!sc) return 0;
+    return waka_pool_is_derived_from(pool, sc->id, base_name) ? 1 : 0;
+}
+
+static WakaDebugAction sw_debug_trampoline(WakaVm* vm, const WakaDebugStopInfo* stop, void* user) {
+    SageWakaWorld* w = (SageWakaWorld*)user;
+    SageWakaDebugStop sp;
+    (void)vm;
+    if (!w || !w->debug_handler || !stop) return WAKA_DBG_CONTINUE;
+    memset(&sp, 0, sizeof(sp));
+    sp.kind = (int32_t)stop->kind;
+    sp.breakpoint_id = stop->breakpoint_id;
+    sp.fiber_id = (uint64_t)stop->fiber_id;
+    sp.owner = (SageEntity)stop->owner;
+    copy_str(sp.source_path, sizeof(sp.source_path), stop->source_path);
+    sp.line = stop->line;
+    copy_str(sp.function_name, sizeof(sp.function_name), stop->function_name);
+    return (WakaDebugAction)w->debug_handler(w->debug_user, &sp);
+}
+
+SageResult sage_waka_debug_attach(SageWakaWorld* w,
+                                  SageWakaDebugHandlerFn handler,
+                                  void* user_data) {
+    if (!w || !w->vm || !handler) return SAGE_ERR_ARGUMENT;
+    w->debug_handler = handler;
+    w->debug_user = user_data;
+    return waka_vm_debug_attach(w->vm, sw_debug_trampoline, w) == 0 ? SAGE_OK : SAGE_ERR_ARGUMENT;
+}
+
+void sage_waka_debug_detach(SageWakaWorld* w) {
+    if (!w || !w->vm) return;
+    waka_vm_debug_detach(w->vm);
+    w->debug_handler = NULL;
+    w->debug_user = NULL;
+}
+
+uint32_t sage_waka_debug_add_breakpoint(SageWakaWorld* w,
+                                        const char* source,
+                                        int32_t line,
+                                        const char* condition) {
+    if (!w || !w->vm || !source || line <= 0) return 0u;
+    return waka_vm_debug_add_breakpoint(w->vm, source, line, condition);
+}
+
+void sage_waka_debug_clear_breakpoints(SageWakaWorld* w) {
+    if (!w || !w->vm) return;
+    waka_vm_debug_clear_breakpoints(w->vm);
+}
+
+SageResult sage_waka_debug_eval(SageWakaWorld* w,
+                                uint64_t fiber_id,
+                                int32_t frame_index,
+                                const char* expr,
+                                char* out_value,
+                                size_t out_cap) {
+    if (!w || !w->vm || !expr || !out_value || out_cap == 0u) return SAGE_ERR_ARGUMENT;
+    return waka_vm_debug_eval(w->vm, (WakaFiberId)fiber_id, frame_index, expr, out_value, out_cap) == 0
+        ? SAGE_OK : SAGE_ERR_ARGUMENT;
 }

@@ -76,7 +76,36 @@ typedef struct WakaFiber {
     lua_State* L;
     int thread_ref;
     WakaScopeStack scopes;
+    char module_name[64]; /* W7: spawn source module (for hot-reload change detection) */
+    char fn_name[64];     /* W7: spawn source function leaf name */
 } WakaFiber;
+
+/* W7: per-module hot-reload metadata (function body fingerprints from FNHS). */
+typedef struct WakaFnHash {
+    char name[96];
+    unsigned char hash[32];
+} WakaFnHash;
+
+typedef struct WakaModuleInfo {
+    char name[64];
+    char schema_name[64];
+    char source_path[128]; /* W8.2: original source path from DBUG chunk */
+    WakaFnHash* fns;
+    size_t fn_count, fn_cap;
+} WakaModuleInfo;
+
+typedef struct WakaBreakpoint {
+    uint32_t id;
+    char source_path[128];
+    int line;
+    char condition[128];
+} WakaBreakpoint;
+
+static WakaModuleInfo* module_info_get(WakaVm* vm, const char* name);
+static void module_info_free(WakaVm* vm, WakaModuleInfo* mi);
+static int parse_fnhs(WakaVm* vm, WakaModuleInfo* mi, const char* json, size_t len);
+static void first_schema_name(const char* schm, size_t len, char* out, size_t cap);
+static const unsigned char* find_chunk_payload(const void* data, size_t size, const char tag[4], size_t* out_len);
 
 typedef struct WakaFixedHook {
     WakaOwnerId owner;
@@ -96,12 +125,33 @@ typedef struct WakaBoundEntry {
     WakaBindContext ctx;
 } WakaBoundEntry;
 
+typedef struct WakaLazyModule {
+    char name[192];
+    unsigned char* bytecode;
+    size_t bytecode_size;
+    int loading;
+} WakaLazyModule;
+
+typedef struct WakaModuleAlias {
+    char alias[128];
+    char target[192];
+} WakaModuleAlias;
+
+typedef struct WakaPkgTask {
+    uint64_t id;
+    uint64_t wake_tick;
+    int fn_ref;
+    int args_ref;
+    int cancelled;
+} WakaPkgTask;
+
 struct WakaVm {
     WakaHostOps host;
     WakaVmConfig config;
     lua_State* state;
     size_t used, cap;
     int modules_ref;
+    int components_ref;
 
     WakaScopeStack main_scopes;
     WakaFiber* active_fiber;
@@ -132,6 +182,48 @@ struct WakaVm {
     struct WakaLoggedContainer** containers;
     size_t container_count, container_cap;
     uint64_t next_container_id;
+
+    WakaModuleInfo* modules;
+    size_t module_count, module_cap;
+
+    const char* reload_module; /* W7: active reload context for the migrate callback */
+    const char* reload_schema;
+
+    /* W8.4: profiling & instruction budget counters. */
+    uint64_t stat_total_steps;
+    uint64_t stat_total_instructions;
+    uint32_t stat_last_step_instructions;
+    uint32_t stat_cur_step_instructions;
+    uint64_t stat_native_calls;
+    uint64_t stat_rollbacks;
+    uint64_t stat_reloads;
+    size_t stat_peak_fibers;
+
+    /* W8.3: runtime debugger state (zero overhead when dbg_handler == NULL). */
+    WakaDebugHandlerFn dbg_handler;
+    void* dbg_user;
+    WakaBreakpoint* dbg_bps;
+    size_t dbg_bp_count, dbg_bp_cap;
+    uint32_t dbg_next_bp_id;
+    WakaDebugAction dbg_action;
+    int dbg_pause_requested;
+    int dbg_step_target_depth;
+    lua_State* dbg_step_L;
+    lua_State* dbg_last_L;
+    int dbg_last_line;
+    int dbg_last_depth;
+    int dbg_in_handler;
+
+    /* U0: Lazy package modules, @aliases, and deterministic task queue. */
+    WakaLazyModule* lazy_modules;
+    size_t lazy_count, lazy_cap;
+    WakaModuleAlias* aliases;
+    size_t alias_count, alias_cap;
+    WakaPkgTask* pkg_tasks;
+    size_t pkg_task_count, pkg_task_cap;
+    uint64_t next_pkg_task_id;
+    uint64_t stat_pkg_warns;
+    int pkg_shims_installed;
 };
 
 /* ---------- W6 transaction ops (application-specific undo/commit actions) ---------- */
@@ -411,7 +503,10 @@ static int waka_lua_try(lua_State* L) {
         lua_insert(L, orig + 1);
         return nres + 1;
     }
+    vm->stat_rollbacks++;
+    vm_profile(vm, "waka_rollback", 1);
     waka_tx_rollback(vm->tx);
+    vm_profile(vm, "waka_rollback", 0);
     if (lua_islightuserdata(L, -1) && lua_touserdata(L, -1) == &waka_fail_tag) {
         lua_pop(L, 1);
         lua_pushboolean(L, 0);
@@ -422,8 +517,66 @@ static int waka_lua_try(lua_State* L) {
 }
 
 static int waka_lua_component(lua_State* L) {
+    WakaVm* vm = vm_from_L(L);
+    const char* name = lua_isstring(L, 2) ? lua_tostring(L, 2) : NULL;
+    if (lua_istable(L, 1)) {
+        int has_base = lua_istable(L, 3);
+        if (has_base || (name && name[0])) {
+            lua_createtable(L, 0, 2);
+            if (has_base) {
+                lua_pushvalue(L, 3);
+                lua_setfield(L, -2, "__index");
+            }
+            if (name && name[0]) {
+                lua_pushstring(L, name);
+                lua_setfield(L, -2, "__waka_name");
+            }
+            lua_setmetatable(L, 1);
+        }
+        if (vm && vm->components_ref != LUA_NOREF && name && name[0]) {
+            lua_getref(L, vm->components_ref);
+            lua_pushvalue(L, 1);
+            lua_setfield(L, -2, name);
+            lua_pop(L, 1);
+        }
+    }
     lua_pushvalue(L, 1);
     return 1;
+}
+
+static int push_component_table(lua_State* L, WakaVm* vm, const char* module_name, const char* schema_name) {
+    if (!vm || vm->modules_ref == LUA_NOREF) return 0;
+    lua_getref(L, vm->modules_ref);
+    if (module_name && module_name[0]) {
+        lua_getfield(L, -1, module_name);
+        if (lua_istable(L, -1)) {
+            if (schema_name && schema_name[0]) {
+                /* Multi-component module returning { Enemy = Enemy, Guard = Guard, ... }. */
+                lua_getfield(L, -1, schema_name);
+                if (lua_istable(L, -1)) {
+                    lua_remove(L, -2);
+                    lua_remove(L, -2);
+                    return 1;
+                }
+                lua_pop(L, 1);
+            }
+            /* Single-component module (`return Guard`) or helper module (`Probe`). */
+            lua_remove(L, -2);
+            return 1;
+        }
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+    if (schema_name && schema_name[0] && vm->components_ref != LUA_NOREF) {
+        lua_getref(L, vm->components_ref);
+        lua_getfield(L, -1, schema_name);
+        if (lua_istable(L, -1)) {
+            lua_remove(L, -2);
+            return 1;
+        }
+        lua_pop(L, 2);
+    }
+    return 0;
 }
 
 static int waka_lua_field(lua_State* L) {
@@ -488,11 +641,10 @@ static int waka_comp_index(lua_State* L) {
 
     int fi = waka_pool_find_field(sc, key);
     if (fi < 0) {
-        /* Method or constant lookup falls through to the component's module table. */
-        lua_getref(L, p->vm->modules_ref);
-        lua_getfield(L, -1, p->module_name);
-        if (lua_istable(L, -1)) {
+        /* Method or constant lookup falls through to the component table (and its __index base chain). */
+        if (push_component_table(L, p->vm, p->module_name, sc->name)) {
             lua_getfield(L, -1, key);
+            lua_remove(L, -2);
             return 1;
         }
         return 0;
@@ -1136,6 +1288,57 @@ static int waka_logged_set(lua_State* L) {
     return c->is_map ? waka_map_set(L) : waka_array_set(L);
 }
 
+static int waka_lua_is_a(lua_State* L) {
+    WakaVm* vm = vm_from_L(L);
+    if (lua_gettop(L) < 2) { lua_pushboolean(L, 0); return 1; }
+    char base_name[64] = {0};
+    if (lua_isstring(L, 2)) {
+        snprintf(base_name, sizeof(base_name), "%s", lua_tostring(L, 2));
+    } else if (lua_istable(L, 2)) {
+        if (lua_getmetatable(L, 2)) {
+            lua_getfield(L, -1, "__waka_name");
+            if (lua_isstring(L, -1)) snprintf(base_name, sizeof(base_name), "%s", lua_tostring(L, -1));
+            lua_pop(L, 2);
+        }
+    } else {
+        WakaCompProxy* bp = (WakaCompProxy*)lua_touserdatatagged(L, 2, WAKA_COMP_UD_TAG);
+        if (bp && bp->vm && bp->vm->pool) {
+            const WakaComponentSchema* bsc = waka_pool_get_schema(bp->vm->pool, bp->schema_id);
+            if (bsc) snprintf(base_name, sizeof(base_name), "%s", bsc->name);
+        }
+    }
+
+    WakaCompProxy* p = (WakaCompProxy*)lua_touserdatatagged(L, 1, WAKA_COMP_UD_TAG);
+    if (p && p->vm && p->vm->pool) {
+        int res = base_name[0] ? waka_pool_is_derived_from(p->vm->pool, p->schema_id, base_name) : 0;
+        lua_pushboolean(L, res);
+        return 1;
+    }
+    if (lua_istable(L, 1)) {
+        lua_pushvalue(L, 1);
+        int found = 0;
+        for (int hop = 0; hop < 32 && lua_istable(L, -1); ++hop) {
+            if (lua_istable(L, 2) && lua_rawequal(L, -1, 2)) { found = 1; break; }
+            if (!lua_getmetatable(L, -1)) break;
+            if (base_name[0]) {
+                lua_getfield(L, -1, "__waka_name");
+                const char* wn = lua_tostring(L, -1);
+                if (wn && strcmp(wn, base_name) == 0) { found = 1; lua_pop(L, 2); break; }
+                lua_pop(L, 1);
+            }
+            lua_getfield(L, -1, "__index");
+            lua_remove(L, -2); /* pop metatable */
+            lua_remove(L, -2); /* pop previous table */
+        }
+        lua_pop(L, 1);
+        (void)vm;
+        lua_pushboolean(L, found);
+        return 1;
+    }
+    lua_pushboolean(L, 0);
+    return 1;
+}
+
 static void logged_install(WakaVm* vm, lua_State* L) {
     lua_newtable(L); /* waka module */
     lua_newtable(L); /* Map */
@@ -1144,6 +1347,7 @@ static void logged_install(WakaVm* vm, lua_State* L) {
     lua_newtable(L); /* Array */
     lua_pushcfunction(L, waka_array_new, "new"); lua_setfield(L, -2, "new");
     lua_setfield(L, -2, "Array");
+    lua_pushcfunction(L, waka_lua_is_a, "is_a"); lua_setfield(L, -2, "is_a");
     lua_getref(L, vm->modules_ref);
     lua_pushvalue(L, -2);
     lua_setfield(L, -2, "@waka");
@@ -1524,13 +1728,163 @@ static int waka_lua_wait_handle(lua_State* L) {
     return lua_yield(L, 0);
 }
 
+static int normalize_mod_path(const char* raw, char* out, size_t out_cap) {
+    const char* segs[64];
+    size_t seglens[64];
+    size_t depth = 0u;
+    const char* p = raw;
+    if (!raw || !out || out_cap < 2u) return 1;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - start);
+        if (len == 1u && start[0] == '.') continue;
+        if (len == 2u && start[0] == '.' && start[1] == '.') {
+            if (depth == 0u) return 1;
+            depth--;
+            continue;
+        }
+        if (depth >= 64u) return 1;
+        segs[depth] = start;
+        seglens[depth] = len;
+        depth++;
+    }
+    size_t pos = 0u;
+    for (size_t i = 0; i < depth; ++i) {
+        if (i > 0u) {
+            if (pos + 1u >= out_cap) return 1;
+            out[pos++] = '/';
+        }
+        if (pos + seglens[i] >= out_cap) return 1;
+        memcpy(out + pos, segs[i], seglens[i]);
+        pos += seglens[i];
+    }
+    out[pos] = '\0';
+    return pos == 0u ? 1 : 0;
+}
+
+static WakaLazyModule* find_lazy_module(WakaVm* vm, const char* name) {
+    for (size_t i = 0; i < vm->lazy_count; ++i) {
+        if (strcmp(vm->lazy_modules[i].name, name) == 0) return &vm->lazy_modules[i];
+    }
+    return NULL;
+}
+
+static int try_load_module_key(lua_State* L, WakaVm* vm, int mods_idx, const char* key) {
+    lua_getfield(L, mods_idx, key);
+    if (!lua_isnil(L, -1)) return 1;
+    lua_pop(L, 1);
+
+    WakaLazyModule* lm = find_lazy_module(vm, key);
+    if (!lm) return 0;
+    if (lm->loading) luaL_error(L, "Circular top-level require detected for '%s'", key);
+    lm->loading = 1;
+    char chunkname[200];
+    snprintf(chunkname, sizeof(chunkname), "@%s", lm->name);
+    if (luau_load(L, chunkname, (const char*)lm->bytecode, lm->bytecode_size, 0) != 0) {
+        lm->loading = 0;
+        lua_error(L);
+    }
+    /* Isolate each lazy package module in its own env inheriting read-only globals
+     * (matches Luau's luaL_sandboxthread model without mutating LUA_GLOBALSINDEX). */
+    lua_newtable(L);
+    lua_newtable(L);
+    lua_pushvalue(L, LUA_GLOBALSINDEX);
+    lua_setfield(L, -2, "__index");
+    lua_setreadonly(L, -1, 1);
+    lua_setmetatable(L, -2);
+    lua_setfenv(L, -2);
+    int call_rc = lua_pcall(L, 0, 1, 0);
+    lm->loading = 0;
+    if (call_rc != 0) lua_error(L);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        lua_pushboolean(L, 1);
+    }
+    lua_pushvalue(L, -1);
+    lua_setfield(L, mods_idx, lm->name);
+    return 1;
+}
+
 static int waka_lua_require(lua_State* L) {
     WakaVm* vm = vm_from_L(L);
     const char* name = luaL_checkstring(L, 1);
     lua_getref(L, vm->modules_ref);
-    lua_getfield(L, -1, name);
-    if (lua_isnil(L, -1)) luaL_error(L, "Module '%s' is not loaded", name);
-    return 1;
+    int mods_idx = lua_gettop(L);
+
+    /* 1. Exact alias resolution (e.g. "@pkg/@jsdotlua/shared" -> "shared/src/init.luau") */
+    const char* resolved = name;
+    for (size_t i = 0; i < vm->alias_count; ++i) {
+        if (strcmp(vm->aliases[i].alias, name) == 0) {
+            resolved = vm->aliases[i].target;
+            break;
+        }
+    }
+
+    /* 2. Exact match in loaded cache or lazy registry */
+    if (try_load_module_key(L, vm, mods_idx, resolved)) {
+        lua_remove(L, mods_idx);
+        return 1;
+    }
+
+    /* 3. Caller-relative "./" or "../" resolution using active chunk source */
+    if ((resolved[0] == '.' && resolved[1] == '/') ||
+        (resolved[0] == '.' && resolved[1] == '.' && resolved[2] == '/')) {
+        lua_Debug ar;
+        const char* caller = "";
+        if (lua_getinfo(L, 1, "s", &ar) && ar.source) {
+            caller = (ar.source[0] == '@' || ar.source[0] == '=') ? (ar.source + 1) : ar.source;
+        }
+        const char* slash = strrchr(caller, '/');
+        char combined[256];
+        if (slash) {
+            size_t dlen = (size_t)(slash - caller) + 1u;
+            if (dlen + strlen(resolved) < sizeof(combined)) {
+                memcpy(combined, caller, dlen);
+                snprintf(combined + dlen, sizeof(combined) - dlen, "%s", resolved);
+            } else {
+                combined[0] = '\0';
+            }
+        } else {
+            snprintf(combined, sizeof(combined), "%s", resolved);
+        }
+        char norm[256];
+        if (combined[0] && normalize_mod_path(combined, norm, sizeof(norm)) == 0) {
+            static const char* const exts[] = { "", ".luau", "/init.luau", ".lua", "/init.lua", ".waka" };
+            for (size_t e = 0; e < sizeof(exts) / sizeof(exts[0]); ++e) {
+                char cand[256];
+                snprintf(cand, sizeof(cand), "%s%s", norm, exts[e]);
+                if (try_load_module_key(L, vm, mods_idx, cand)) {
+                    lua_remove(L, mods_idx);
+                    return 1;
+                }
+            }
+        }
+    }
+
+    /* 4. Legacy flat relative fallback: "./enemy" -> "enemy" or "enemy.waka" */
+    const char* bare = resolved;
+    if (bare[0] == '.' && bare[1] == '/') bare += 2;
+    if (bare != resolved && try_load_module_key(L, vm, mods_idx, bare)) {
+        lua_remove(L, mods_idx);
+        return 1;
+    }
+    char with_ext[256];
+    size_t blen = strlen(bare);
+    if (blen + 12u < sizeof(with_ext)) {
+        static const char* const exts[] = { ".waka", ".luau", "/init.luau" };
+        for (size_t e = 0; e < sizeof(exts) / sizeof(exts[0]); ++e) {
+            snprintf(with_ext, sizeof(with_ext), "%s%s", bare, exts[e]);
+            if (try_load_module_key(L, vm, mods_idx, with_ext)) {
+                lua_remove(L, mods_idx);
+                return 1;
+            }
+        }
+    }
+    luaL_error(L, "Module '%s' is not loaded", name);
+    return 0;
 }
 
 /* ---------- Bound C99 thunk dispatch bridge ---------- */
@@ -1662,7 +2016,10 @@ static int waka_lua_bound_dispatch(lua_State* L) {
     }
     WakaBindValue out;
     memset(&out, 0, sizeof(out));
+    vm->stat_native_calls++;
+    vm_profile(vm, "waka_native_call", 1);
     WakaBindStatus st = entry->desc.thunk(&entry->ctx, args, (size_t)argc, &out);
+    vm_profile(vm, "waka_native_call", 0);
     if (st != WAKA_BIND_OK)
         luaL_error(L, "Bound native '%s' failed (%d)", entry->desc.qualified_name, (int)st);
     if (entry->desc.effect == WAKA_EFFECT_WRITE) {
@@ -1765,6 +2122,9 @@ static int vm_init_protected(lua_State* L) {
     lua_newtable(L);
     vm->modules_ref = lua_ref(L, -1);
     lua_pop(L, 1);
+    lua_newtable(L);
+    vm->components_ref = lua_ref(L, -1);
+    lua_pop(L, 1);
 
     lua_getref(L, vm->modules_ref);
     lua_newtable(L);
@@ -1806,6 +2166,7 @@ WakaVm* waka_vm_create(const WakaHostOps* h, size_t cap) {
     vm->cap = cap;
     vm->used = sizeof(WakaVm);
     vm->modules_ref = LUA_NOREF;
+    vm->components_ref = LUA_NOREF;
     vm->config.abi_version = WAKA_ABI_VERSION;
     vm->config.struct_size = sizeof(WakaVmConfig);
     vm->config.fixed_step_seconds = 1.0 / 60.0;
@@ -1852,6 +2213,26 @@ void waka_vm_destroy(WakaVm* vm) {
     }
     waka_rt_free(vm, vm->containers, vm->container_cap * sizeof(void*));
     vm->containers = NULL; vm->container_count = vm->container_cap = 0;
+    for (size_t i = 0; i < vm->module_count; ++i) module_info_free(vm, &vm->modules[i]);
+    waka_rt_free(vm, vm->modules, vm->module_cap * sizeof(WakaModuleInfo));
+    vm->modules = NULL; vm->module_count = vm->module_cap = 0;
+    waka_rt_free(vm, vm->dbg_bps, vm->dbg_bp_cap * sizeof(WakaBreakpoint));
+    vm->dbg_bps = NULL; vm->dbg_bp_count = vm->dbg_bp_cap = 0;
+    for (size_t i = 0; i < vm->lazy_count; ++i) {
+        waka_rt_free(vm, vm->lazy_modules[i].bytecode, vm->lazy_modules[i].bytecode_size);
+    }
+    waka_rt_free(vm, vm->lazy_modules, vm->lazy_cap * sizeof(WakaLazyModule));
+    vm->lazy_modules = NULL; vm->lazy_count = vm->lazy_cap = 0;
+    waka_rt_free(vm, vm->aliases, vm->alias_cap * sizeof(WakaModuleAlias));
+    vm->aliases = NULL; vm->alias_count = vm->alias_cap = 0;
+    if (vm->state) {
+        for (size_t i = 0; i < vm->pkg_task_count; ++i) {
+            if (vm->pkg_tasks[i].fn_ref != LUA_NOREF) lua_unref(vm->state, vm->pkg_tasks[i].fn_ref);
+            if (vm->pkg_tasks[i].args_ref != LUA_NOREF) lua_unref(vm->state, vm->pkg_tasks[i].args_ref);
+        }
+    }
+    waka_rt_free(vm, vm->pkg_tasks, vm->pkg_task_cap * sizeof(WakaPkgTask));
+    vm->pkg_tasks = NULL; vm->pkg_task_count = vm->pkg_task_cap = 0;
     scope_stack_destroy(vm, vm->state, &vm->main_scopes);
     if (vm->tx) waka_tx_destroy(vm->tx); /* drops deferred refs while state is live */
     if (vm->state) lua_close(vm->state);
@@ -1882,7 +2263,14 @@ static int run_protected(lua_State* L) {
     vm->active_fiber = NULL;
     vm->active_budget_enforced = 1;
     vm->main_budget_remaining = vm->config.max_instructions_per_step;
-    if (luau_load(L, input->name ? input->name : "W0", (const char*)input->data, input->size, 0))
+    char chunkname[200];
+    if (input->name && input->name[0]) {
+        if (input->name[0] == '@' || input->name[0] == '=') snprintf(chunkname, sizeof(chunkname), "%s", input->name);
+        else snprintf(chunkname, sizeof(chunkname), "@%s", input->name);
+    } else {
+        snprintf(chunkname, sizeof(chunkname), "@W0");
+    }
+    if (luau_load(L, chunkname, (const char*)input->data, input->size, 0))
         lua_error(L);
     lua_call(L, 0, input->store_module ? 1 : 0);
     if (input->store_module) {
@@ -1935,6 +2323,25 @@ int waka_vm_load_module(WakaVm* vm, const char* name, const void* data, size_t s
     return result;
 }
 
+static void parse_dbug_path(const char* json, size_t len, char* out, size_t cap) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    if (!json || len < 10u) return;
+    const char* key = "\"path\":\"";
+    size_t klen = strlen(key);
+    for (size_t i = 0; i + klen < len; ++i) {
+        if (memcmp(json + i, key, klen) == 0) {
+            size_t p = i + klen, o = 0;
+            while (p < len && json[p] != '"' && o + 1u < cap) {
+                if (json[p] == '\\' && p + 1u < len) p++;
+                out[o++] = json[p++];
+            }
+            out[o] = '\0';
+            return;
+        }
+    }
+}
+
 int waka_vm_load_container(WakaVm* vm, const char* name, const void* data, size_t size, const WakaContainerPolicy* policy, char* error, size_t error_size) {
     WakaContainerView view;
     int result = waka_container_validate(data, size, policy, &view);
@@ -1968,7 +2375,19 @@ int waka_vm_load_container(WakaVm* vm, const char* name, const void* data, size_
             }
         }
     }
-    return waka_vm_load_module(vm, name, view.code, view.code_size, error, error_size);
+    int rc = waka_vm_load_module(vm, name, view.code, view.code_size, error, error_size);
+    if (rc == 0) {
+        WakaModuleInfo* mi = module_info_get(vm, name);
+        if (mi) {
+            size_t fnhs_len = 0; const unsigned char* fnhs = find_chunk_payload(data, size, "FNHS", &fnhs_len);
+            parse_fnhs(vm, mi, (const char*)fnhs, fnhs_len);
+            size_t schm_len = 0; const unsigned char* schm = find_chunk_payload(data, size, "SCHM", &schm_len);
+            first_schema_name((const char*)schm, schm_len, mi->schema_name, sizeof(mi->schema_name));
+            size_t dbug_len = 0; const unsigned char* dbug = find_chunk_payload(data, size, "DBUG", &dbug_len);
+            parse_dbug_path((const char*)dbug, dbug_len, mi->source_path, sizeof(mi->source_path));
+        }
+    }
+    return rc;
 }
 
 /* ---------- Registering W2 C99 bindings into "@<root>" module ---------- */
@@ -2085,6 +2504,8 @@ WakaFiberId waka_vm_spawn(WakaVm* vm, WakaOwnerId owner, const char* module_name
         if (error && error_size) snprintf(error, error_size, "Failed to create fiber (limit or memory cap)");
         lua_settop(L, 0); return 0u;
     }
+    snprintf(f->module_name, sizeof(f->module_name), "%s", module_name);
+    snprintf(f->fn_name, sizeof(f->fn_name), "%s", fn_name ? fn_name : "");
     if (is_method) {
         lua_xmove(L, f->L, 1); /* fn */
         lua_pushvalue(L, -1);
@@ -2122,9 +2543,8 @@ static int call_non_suspending_hook(lua_State* L) {
     vm->active_fiber = NULL;
     vm->active_budget_enforced = 1;
     vm->main_budget_remaining = vm->config.max_instructions_per_step;
-    lua_getref(L, vm->modules_ref);
-    lua_getfield(L, -1, in->module_name);
-    if (!lua_istable(L, -1)) luaL_error(L, "Module '%s' not loaded", in->module_name);
+    if (!push_component_table(L, vm, in->module_name, in->schema_name))
+        luaL_error(L, "Module '%s' not loaded", in->module_name);
     lua_getfield(L, -1, in->fn_name);
     if (!lua_isfunction(L, -1)) luaL_error(L, "Hook '%s.%s' not found", in->module_name, in->fn_name);
     if (in->schema_name && in->schema_name[0] && vm->pool) {
@@ -2245,6 +2665,8 @@ static int resume_one_fiber(WakaVm* vm, WakaFiber* f) {
     vm->active_fiber = f;
     vm->active_budget_enforced = 1;
     f->budget_remaining = vm->config.max_instructions_per_step;
+    if (vm->dbg_handler) lua_singlestep(f->L, 1);
+    else lua_singlestep(f->L, 0);
 
     int status = 0;
     if (!f->started) {
@@ -2305,6 +2727,12 @@ static int resume_one_fiber(WakaVm* vm, WakaFiber* f) {
 
     vm->active_fiber = NULL;
     vm->active_budget_enforced = 0;
+    {
+        uint32_t used_now = (f->budget_remaining <= vm->config.max_instructions_per_step)
+            ? (vm->config.max_instructions_per_step - f->budget_remaining) : 0u;
+        vm->stat_cur_step_instructions += used_now;
+        vm->stat_total_instructions += used_now;
+    }
     vm_profile(vm, "waka_fiber_resume", 0);
 
     if (status == LUA_YIELD) return 0;
@@ -2340,6 +2768,9 @@ int waka_vm_step(WakaVm* vm, char* error, size_t error_size) {
     if (!vm) return 1;
     if (error && error_size) error[0] = '\0';
     vm_profile(vm, "waka_step", 1);
+    vm->stat_total_steps++;
+    vm->stat_cur_step_instructions = 0u;
+    if (vm->fiber_count > vm->stat_peak_fibers) vm->stat_peak_fibers = vm->fiber_count;
     uint64_t now = vm_now_tick(vm);
     int step_err = 0;
 
@@ -2399,6 +2830,12 @@ int waka_vm_step(WakaVm* vm, char* error, size_t error_size) {
             };
             int rc = lua_cpcall(vm->state, call_non_suspending_hook, &in);
             vm->active_budget_enforced = 0;
+            {
+                uint32_t used_now = (vm->main_budget_remaining <= vm->config.max_instructions_per_step)
+                    ? (vm->config.max_instructions_per_step - vm->main_budget_remaining) : 0u;
+                vm->stat_cur_step_instructions += used_now;
+                vm->stat_total_instructions += used_now;
+            }
             if (rc != 0) {
                 step_err = 1;
                 if (error && error_size && !error[0]) {
@@ -2409,6 +2846,12 @@ int waka_vm_step(WakaVm* vm, char* error, size_t error_size) {
             lua_settop(vm->state, 0);
         }
         vm_profile(vm, "waka_on_fixed", 0);
+    }
+
+    /* 3b. U0: Flush ready deterministic package tasks (React commits / task.defer)
+     * at one fixed point of the tick, bounded by the instruction budget. */
+    if (!step_err && vm->pkg_task_count > 0u) {
+        if (waka_vm_flush_package_tasks(vm, error, error_size) != 0) step_err = 1;
     }
 
     /* 4. Reap completed concurrency groups and finished internal child arms. */
@@ -2446,6 +2889,8 @@ int waka_vm_step(WakaVm* vm, char* error, size_t error_size) {
             snprintf(error, error_size, "Transaction left open at tick boundary");
     }
 
+    if (vm->fiber_count > vm->stat_peak_fibers) vm->stat_peak_fibers = vm->fiber_count;
+    vm->stat_last_step_instructions = vm->stat_cur_step_instructions;
     vm_profile(vm, "waka_step", 0);
     return step_err;
 }
@@ -2525,6 +2970,441 @@ WakaComponentPool* waka_vm_pool(WakaVm* vm) { return vm ? vm->pool : NULL; }
 WakaTx* waka_vm_tx(WakaVm* vm) { return vm ? vm->tx : NULL; }
 size_t waka_vm_tx_depth(const WakaVm* vm) { return vm ? waka_tx_depth(vm->tx) : 0u; }
 
+/* ---------- W7.3 Tier A snapshots (SEED §9) ---------- */
+
+static void wr_u32(unsigned char* p, uint32_t v) { for (int i = 0; i < 4; ++i) p[i] = (unsigned char)(v >> (8 * i)); }
+static void wr_u64(unsigned char* p, uint64_t v) { for (int i = 0; i < 8; ++i) p[i] = (unsigned char)(v >> (8 * i)); }
+static uint64_t rd_u64_vm(const unsigned char* p) { uint64_t v = 0; for (int i = 0; i < 8; ++i) v |= (uint64_t)p[i] << (8 * i); return v; }
+
+int waka_vm_snapshot(WakaVm* vm, unsigned char** out_bytes, size_t* out_size) {
+    if (!vm || !out_bytes || !out_size) return 1;
+    *out_bytes = NULL; *out_size = 0u;
+    /* Tier A snapshots are taken at a tick boundary: no open transaction. */
+    if (waka_tx_depth(vm->tx) != 0u) return 1;
+    unsigned char* pool = NULL; size_t pool_len = 0u;
+    if (waka_pool_snapshot(vm->pool, &pool, &pool_len) != 0) return 1;
+    size_t total = 28u + pool_len;
+    unsigned char* buf = (unsigned char*)waka_rt_alloc(vm, total);
+    if (!buf) { waka_pool_free_buffer(vm->pool, pool, pool_len); return 1; }
+    memcpy(buf, "WAKAVMS1", 8u);
+    wr_u32(buf + 8, 1u);
+    wr_u64(buf + 12, vm->host.ticks ? vm->host.ticks(vm->host.user) : 0u);
+    wr_u64(buf + 20, (uint64_t)pool_len);
+    memcpy(buf + 28, pool, pool_len);
+    waka_pool_free_buffer(vm->pool, pool, pool_len);
+    *out_bytes = buf; *out_size = total;
+    return 0;
+}
+
+uint64_t waka_vm_snapshot_tick(const void* bytes, size_t size) {
+    if (!bytes || size < 28u || memcmp(bytes, "WAKAVMS1", 8u) != 0) return 0u;
+    return rd_u64_vm((const unsigned char*)bytes + 12);
+}
+
+void waka_vm_free_buffer(WakaVm* vm, void* buf, size_t size) { waka_rt_free(vm, buf, size); }
+
+int waka_vm_restore(WakaVm* vm, const void* bytes, size_t size) {
+    if (!vm || !bytes || size < 28u) return 1;
+    const unsigned char* b = (const unsigned char*)bytes;
+    if (memcmp(b, "WAKAVMS1", 8u) != 0 || b[8] != 1u) return 1;
+    uint64_t pool_len = rd_u64_vm(b + 20);
+    if (28u + pool_len != size) return 1;
+    /* Cancel every live fiber (defer cleanup runs), re-scanning until none remain
+     * so cleanup-spawned fibers are also cancelled. Bounded against runaway code. */
+    for (int guard = 0; guard < 1000000; ++guard) {
+        WakaFiber* live = NULL;
+        for (size_t i = 0; i < vm->fiber_count; ++i)
+            if (fiber_is_live(vm->fibers[i]->state)) { live = vm->fibers[i]; break; }
+        if (!live) break;
+        cancel_fiber_internal(vm, live);
+    }
+    for (size_t i = 0; i < vm->fiber_count; ++i)
+        waka_rt_free(vm, vm->fibers[i], sizeof(WakaFiber)); /* resources already freed */
+    vm->fiber_count = 0u;
+    for (size_t i = 0; i < vm->group_count; ++i) group_free(vm, vm->groups[i]);
+    vm->group_count = 0u;
+    vm->event_count = 0u;
+    waka_tx_reset(vm->tx);
+    if (waka_pool_restore(vm->pool, b + 28, (size_t)pool_len) != 0) return 1;
+    return 0;
+}
+
+/* ---------- W7.1/W7.2 hot reload (SEED §10) ---------- */
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static const char* mem_find(const char* p, const char* end, const char* needle) {
+    size_t nl = strlen(needle);
+    for (; p + nl <= end; ++p) if (memcmp(p, needle, nl) == 0) return p;
+    return NULL;
+}
+
+/* Reads a JSON string starting at the opening quote; names/hashes carry no escapes. */
+static const char* read_json_str(const char* p, const char* end, char* out, size_t cap) {
+    if (p >= end || *p != '"') return NULL;
+    ++p; size_t n = 0;
+    while (p < end && *p != '"') { if (n + 1 < cap) out[n++] = *p; ++p; }
+    if (p >= end) return NULL;
+    out[n] = '\0';
+    return p + 1;
+}
+
+static const unsigned char* find_chunk_payload(const void* data, size_t size, const char tag[4], size_t* out_len) {
+    const unsigned char* b = (const unsigned char*)data;
+    if (size < 16u || memcmp(b, "SAGEWAK1", 8u) != 0) return NULL;
+    uint32_t count = (uint32_t)b[12] | ((uint32_t)b[13] << 8) | ((uint32_t)b[14] << 16) | ((uint32_t)b[15] << 24);
+    for (uint32_t i = 0; i < count; ++i) {
+        const unsigned char* row = b + 16u + 24u * i;
+        if (memcmp(row, tag, 4) != 0) continue;
+        uint64_t off = 0, len = 0;
+        for (int k = 0; k < 8; ++k) { off |= (uint64_t)row[8 + k] << (8 * k); len |= (uint64_t)row[16 + k] << (8 * k); }
+        if (off > size || len > size - off) return NULL;
+        if (out_len) *out_len = (size_t)len;
+        return b + off;
+    }
+    return NULL;
+}
+
+static void module_info_free(WakaVm* vm, WakaModuleInfo* mi) {
+    waka_rt_free(vm, mi->fns, mi->fn_cap * sizeof(WakaFnHash));
+    mi->fns = NULL; mi->fn_count = mi->fn_cap = 0u;
+}
+
+static WakaModuleInfo* module_info_find(WakaVm* vm, const char* name) {
+    for (size_t i = 0; i < vm->module_count; ++i)
+        if (strcmp(vm->modules[i].name, name) == 0) return &vm->modules[i];
+    return NULL;
+}
+
+static WakaModuleInfo* module_info_get(WakaVm* vm, const char* name) {
+    WakaModuleInfo* mi = module_info_find(vm, name);
+    if (mi) return mi;
+    if (vm->module_count == vm->module_cap) {
+        size_t ncap = vm->module_cap ? vm->module_cap * 2u : 8u;
+        WakaModuleInfo* nm = (WakaModuleInfo*)waka_rt_realloc(vm, vm->modules, vm->module_cap * sizeof(WakaModuleInfo), ncap * sizeof(WakaModuleInfo));
+        if (!nm) return NULL;
+        vm->modules = nm; vm->module_cap = ncap;
+    }
+    mi = &vm->modules[vm->module_count++];
+    memset(mi, 0, sizeof(*mi));
+    snprintf(mi->name, sizeof(mi->name), "%s", name);
+    return mi;
+}
+
+static int parse_fnhs(WakaVm* vm, WakaModuleInfo* mi, const char* json, size_t len) {
+    module_info_free(vm, mi);
+    if (!json || len < 2u) return 0;
+    const char* p = json; const char* end = json + len;
+    const char* nk = "\"name\":\"";
+    const char* hk = "\"body_sha256\":\"";
+    while ((p = mem_find(p, end, nk)) != NULL) {
+        char name[96];
+        const char* after = read_json_str(p + 7, end, name, sizeof(name));
+        if (!after) break;
+        const char* hp = mem_find(after, end, hk);
+        if (!hp) break;
+        char hash[65];
+        const char* afterh = read_json_str(hp + strlen(hk) - 1, end, hash, sizeof(hash));
+        if (!afterh) break;
+        p = afterh;
+        if (strlen(hash) != 64u) continue;
+        if (mi->fn_count == mi->fn_cap) {
+            size_t ncap = mi->fn_cap ? mi->fn_cap * 2u : 8u;
+            WakaFnHash* nf = (WakaFnHash*)waka_rt_realloc(vm, mi->fns, mi->fn_cap * sizeof(WakaFnHash), ncap * sizeof(WakaFnHash));
+            if (!nf) return 1;
+            mi->fns = nf; mi->fn_cap = ncap;
+        }
+        WakaFnHash* fh = &mi->fns[mi->fn_count++];
+        snprintf(fh->name, sizeof(fh->name), "%s", name);
+        for (int i = 0; i < 32; ++i) {
+            int hi = hex_nibble(hash[2 * i]), lo = hex_nibble(hash[2 * i + 1]);
+            fh->hash[i] = (hi < 0 || lo < 0) ? 0u : (unsigned char)((hi << 4) | lo);
+        }
+    }
+    return 0;
+}
+
+/* Extracts the first component name from a SCHM payload (the module's schema). */
+static void first_schema_name(const char* schm, size_t len, char* out, size_t cap) {
+    out[0] = '\0';
+    if (!schm || len < 2u) return;
+    const char* p = mem_find(schm, schm + len, "\"name\":\"");
+    if (!p) return;
+    read_json_str(p + 7, schm + len, out, cap);
+}
+
+/* Body-hash lookup matching a fiber's leaf fn_name against FNHS display names
+ * ("Box.on_spawn" or "on_spawn"). Returns 0 found, 1 absent. */
+static int fn_hash_lookup(const WakaModuleInfo* mi, const char* fn_name, unsigned char out[32]) {
+    if (!mi || !fn_name || !fn_name[0]) return 1;
+    size_t fl = strlen(fn_name);
+    for (size_t i = 0; i < mi->fn_count; ++i) {
+        const char* nm = mi->fns[i].name;
+        size_t nl = strlen(nm);
+        int match = (strcmp(nm, fn_name) == 0);
+        if (!match && nl > fl && nm[nl - fl - 1] == '.' && strcmp(nm + nl - fl, fn_name) == 0) match = 1;
+        if (match) { memcpy(out, mi->fns[i].hash, 32u); return 0; }
+    }
+    return 1;
+}
+
+static uint32_t f32n_count_vm(WakaSchemaFieldType t) {
+    if (t == WAKA_FIELD_VEC2) return 2u;
+    if (t == WAKA_FIELD_VEC3 || t == WAKA_FIELD_COLOR_RGB) return 3u;
+    if (t == WAKA_FIELD_VEC4 || t == WAKA_FIELD_QUAT || t == WAKA_FIELD_COLOR_RGBA) return 4u;
+    return 0u;
+}
+
+static void push_field_value(lua_State* L, WakaVm* vm, WakaSchemaFieldType type, const unsigned char* b, int present) {
+    if (!present) { lua_pushnil(L); return; }
+    switch (type) {
+    case WAKA_FIELD_F64: { double v; memcpy(&v, b, 8u); lua_pushnumber(L, v); break; }
+    case WAKA_FIELD_BOOL: { uint32_t v; memcpy(&v, b, 4u); lua_pushboolean(L, v ? 1 : 0); break; }
+    case WAKA_FIELD_U32: case WAKA_FIELD_ENUM_U32: case WAKA_FIELD_FLAGS_U32:
+    case WAKA_FIELD_I32: { uint32_t v; memcpy(&v, b, 4u); lua_pushnumber(L, (double)v); break; }
+    case WAKA_FIELD_STR: {
+        uint32_t off; memcpy(&off, b, 4u);
+        const char* s = waka_pool_str_at(vm->pool, off);
+        if (s) lua_pushstring(L, s); else lua_pushnil(L);
+        break;
+    }
+    case WAKA_FIELD_GUID: case WAKA_FIELD_ASSET_REF: {
+        WakaGuid g; memcpy(&g, b, 16u);
+        char hex[40]; snprintf(hex, sizeof(hex), "%016llx-%016llx", (unsigned long long)g.hi, (unsigned long long)g.lo);
+        lua_createtable(L, 0, 3);
+        lua_pushstring(L, hex); lua_setfield(L, -2, "guid");
+        lua_pushnumber(L, (double)g.lo); lua_setfield(L, -2, "guid_lo");
+        lua_pushnumber(L, (double)g.hi); lua_setfield(L, -2, "guid_hi");
+        break;
+    }
+    default: {
+        uint32_t n = f32n_count_vm(type);
+        if (n) {
+            float v[4]; memcpy(v, b, n * sizeof(float));
+            lua_createtable(L, 0, (int)n);
+            lua_pushnumber(L, v[0]); lua_setfield(L, -2, "x");
+            lua_pushnumber(L, v[1]); lua_setfield(L, -2, "y");
+            if (n >= 3) { lua_pushnumber(L, v[2]); lua_setfield(L, -2, "z"); }
+            if (n >= 4) { lua_pushnumber(L, v[3]); lua_setfield(L, -2, "w"); }
+        } else lua_pushnil(L);
+        break;
+    }
+    }
+}
+
+static int read_field_value(lua_State* L, int idx, WakaVm* vm, WakaSchemaFieldType type, unsigned char* out, int* present) {
+    memset(out, 0, 16u);
+    if (lua_isnil(L, idx)) { *present = 0; return 0; }
+    *present = 1;
+    switch (type) {
+    case WAKA_FIELD_F64: { double v = lua_tonumber(L, idx); memcpy(out, &v, 8u); break; }
+    case WAKA_FIELD_BOOL: { uint32_t v = lua_toboolean(L, idx) ? 1u : 0u; memcpy(out, &v, 4u); break; }
+    case WAKA_FIELD_U32: case WAKA_FIELD_ENUM_U32: case WAKA_FIELD_FLAGS_U32:
+    case WAKA_FIELD_I32: { uint32_t v = (uint32_t)lua_tonumber(L, idx); memcpy(out, &v, 4u); break; }
+    case WAKA_FIELD_STR: { const char* s = lua_tostring(L, idx); uint32_t off = waka_pool_intern_string(vm->pool, s ? s : ""); memcpy(out, &off, 4u); break; }
+    case WAKA_FIELD_GUID: case WAKA_FIELD_ASSET_REF: {
+        WakaGuid g = {0u, 0u};
+        lua_getfield(L, idx, "guid_lo"); if (lua_isnumber(L, -1)) g.lo = (uint64_t)lua_tonumber(L, -1); lua_pop(L, 1);
+        lua_getfield(L, idx, "guid_hi"); if (lua_isnumber(L, -1)) g.hi = (uint64_t)lua_tonumber(L, -1); lua_pop(L, 1);
+        memcpy(out, &g, 16u);
+        break;
+    }
+    default: {
+        uint32_t n = f32n_count_vm(type);
+        if (!n) return 1;
+        float v[4] = {0, 0, 0, 0};
+        lua_getfield(L, idx, "x"); v[0] = (float)lua_tonumber(L, -1); lua_pop(L, 1);
+        lua_getfield(L, idx, "y"); v[1] = (float)lua_tonumber(L, -1); lua_pop(L, 1);
+        if (n >= 3) { lua_getfield(L, idx, "z"); v[2] = (float)lua_tonumber(L, -1); lua_pop(L, 1); }
+        if (n >= 4) { lua_getfield(L, idx, "w"); v[3] = (float)lua_tonumber(L, -1); lua_pop(L, 1); }
+        memcpy(out, v, n * sizeof(float));
+        break;
+    }
+    }
+    return 0;
+}
+
+static int vm_migrate_field(void* user, WakaOwnerId owner, const char* field,
+    WakaSchemaFieldType old_type, const unsigned char* old_bytes, int old_present,
+    WakaSchemaFieldType new_type, unsigned char* new_bytes, int* new_present) {
+    WakaVm* vm = (WakaVm*)user;
+    lua_State* L = vm->state;
+    if (!vm->reload_module || !vm->reload_schema) return 1;
+    char mfn[96]; snprintf(mfn, sizeof(mfn), "migrate_%s", field);
+    int base = lua_gettop(L);
+    lua_getref(L, vm->modules_ref);
+    lua_getfield(L, -1, vm->reload_module);
+    if (!lua_istable(L, -1)) { lua_settop(L, base); return 1; }
+    lua_getfield(L, -1, mfn);
+    if (!lua_isfunction(L, -1)) { lua_settop(L, base); return 1; }
+    const WakaComponentSchema* sc = waka_pool_find_schema(vm->pool, vm->reload_schema);
+    if (sc) push_comp_proxy(L, vm, sc->id, owner, vm->reload_module);
+    else lua_pushvalue(L, -2);
+    push_field_value(L, vm, old_type, old_bytes, old_present);
+    /* stack: registry, module, fn, self, old_value */
+    if (lua_pcall(L, 2, 1, 0) != 0) { lua_settop(L, base); return 1; }
+    int rc = read_field_value(L, -1, vm, new_type, new_bytes, new_present);
+    lua_settop(L, base);
+    return rc;
+}
+
+int waka_vm_reload(WakaVm* vm, const char* module_name, const void* data, size_t size,
+    const WakaContainerPolicy* policy, WakaReloadReport* report, char* error, size_t error_size) {
+    if (report) { memset(report, 0, sizeof(*report)); report->abi_version = WAKA_ABI_VERSION; report->struct_size = sizeof(*report); }
+    if (!vm || !module_name || !data || !size) return 1;
+    vm_profile(vm, "waka_reload", 1);
+    if (waka_tx_depth(vm->tx) != 0u) {
+        if (report) { report->rejected = 1; snprintf(report->message, sizeof(report->message), "Reload requires a tick boundary"); }
+        vm_profile(vm, "waka_reload", 0);
+        return 1;
+    }
+    WakaContainerView view;
+    int v = waka_container_validate(data, size, policy, &view);
+    if (v) {
+        if (report) { report->rejected = 1; snprintf(report->message, sizeof(report->message), "Container drift or incompatibility (%d)", v); }
+        if (error && error_size) snprintf(error, error_size, "Reload rejected: container validation %d", v);
+        vm_profile(vm, "waka_reload", 0);
+        return -v;
+    }
+    /* Parse new function fingerprints and schema name. */
+    WakaModuleInfo new_mi; memset(&new_mi, 0, sizeof(new_mi));
+    snprintf(new_mi.name, sizeof(new_mi.name), "%s", module_name);
+    size_t fnhs_len = 0; const unsigned char* fnhs = find_chunk_payload(data, size, "FNHS", &fnhs_len);
+    parse_fnhs(vm, &new_mi, (const char*)fnhs, fnhs_len);
+    size_t schm_len = 0; const unsigned char* schm = find_chunk_payload(data, size, "SCHM", &schm_len);
+    char schema_name[64]; first_schema_name((const char*)schm, schm_len, schema_name, sizeof(schema_name));
+
+    int prev_comp_ref = LUA_NOREF;
+    if (schema_name[0] && vm->components_ref != LUA_NOREF) {
+        lua_getref(vm->state, vm->components_ref);
+        lua_getfield(vm->state, -1, schema_name);
+        if (!lua_isnil(vm->state, -1)) prev_comp_ref = lua_ref(vm->state, -1);
+        lua_pop(vm->state, 2);
+    }
+
+    /* Load new code into a staging module so its @migrate functions are available
+     * during migration. On rejection the staging module is discarded and the old
+     * code keeps running (SEED §10). */
+    char staging[96]; snprintf(staging, sizeof(staging), "%s@reload", module_name);
+    int rc = waka_vm_load_module(vm, staging, view.code, view.code_size, error, error_size);
+    if (rc != 0) {
+        if (prev_comp_ref != LUA_NOREF) {
+            lua_getref(vm->state, vm->components_ref);
+            lua_getref(vm->state, prev_comp_ref);
+            lua_setfield(vm->state, -2, schema_name);
+            lua_pop(vm->state, 1);
+            lua_unref(vm->state, prev_comp_ref);
+        }
+        module_info_free(vm, &new_mi);
+        if (report) { report->rejected = 1; snprintf(report->message, sizeof(report->message), "New module failed to load"); }
+        vm_profile(vm, "waka_reload", 0);
+        return 1;
+    }
+    /* Schema migration (atomic; rejection leaves the pool unchanged). */
+    if (schema_name[0] && waka_pool_find_schema(vm->pool, schema_name)) {
+        WakaMigrationReport mr;
+        vm->reload_module = staging; vm->reload_schema = schema_name;
+        int mrc = waka_pool_migrate_schema(vm->pool, data, size, schema_name, vm_migrate_field, vm, &mr);
+        vm->reload_module = NULL; vm->reload_schema = NULL;
+        if (mrc != 0) {
+            lua_getref(vm->state, vm->modules_ref);
+            lua_pushnil(vm->state); lua_setfield(vm->state, -2, staging); lua_pop(vm->state, 1);
+            if (prev_comp_ref != LUA_NOREF) {
+                lua_getref(vm->state, vm->components_ref);
+                lua_getref(vm->state, prev_comp_ref);
+                lua_setfield(vm->state, -2, schema_name);
+                lua_pop(vm->state, 1);
+                lua_unref(vm->state, prev_comp_ref);
+            }
+            module_info_free(vm, &new_mi);
+            if (report) { report->rejected = 1; snprintf(report->message, sizeof(report->message), "Schema migration rejected (type change requires @migrate)"); }
+            if (error && error_size) snprintf(error, error_size, "Reload rejected: schema migration failed");
+            vm_profile(vm, "waka_reload", 0);
+            return 1;
+        }
+        if (report) {
+            report->added_fields = mr.added_fields; report->removed_fields = mr.removed_fields;
+            report->migrated_fields = mr.migrated_fields; report->affected_instances = mr.affected_instances;
+        }
+    }
+    if (prev_comp_ref != LUA_NOREF) lua_unref(vm->state, prev_comp_ref);
+
+    /* Cancel running fibers of changed (or removed) functions; defer cleanup runs. */
+    WakaModuleInfo* old_mi = module_info_find(vm, module_name);
+    size_t cancelled = 0;
+    for (int guard = 0; guard < 1000000; ++guard) {
+        WakaFiber* target = NULL;
+        for (size_t i = 0; i < vm->fiber_count; ++i) {
+            WakaFiber* f = vm->fibers[i];
+            if (!fiber_is_live(f->state) || f->detached || strcmp(f->module_name, module_name) != 0) continue;
+            unsigned char oh[32], nh[32];
+            int ohas = fn_hash_lookup(old_mi, f->fn_name, oh);
+            int nhas = fn_hash_lookup(&new_mi, f->fn_name, nh);
+            int changed = (ohas != 0) || (nhas != 0) || (memcmp(oh, nh, 32u) != 0);
+            if (changed) { target = f; break; }
+        }
+        if (!target) break;
+        cancel_fiber_internal(vm, target);
+        cancelled++;
+    }
+    if (report) report->cancelled_fibers = cancelled;
+
+    /* Swap the staging module into place (old code replaced atomically). */
+    lua_State* Ls = vm->state;
+    lua_getref(Ls, vm->modules_ref);
+    lua_getfield(Ls, -1, staging);
+    lua_setfield(Ls, -2, module_name);
+    lua_pushnil(Ls); lua_setfield(Ls, -2, staging);
+    lua_pop(Ls, 1);
+    /* Commit new metadata. */
+    WakaModuleInfo* mi = module_info_get(vm, module_name);
+    if (mi) {
+        module_info_free(vm, mi);
+        *mi = new_mi; /* takes ownership of new_mi.fns */
+        snprintf(mi->schema_name, sizeof(mi->schema_name), "%s", schema_name);
+    } else {
+        module_info_free(vm, &new_mi);
+    }
+
+    /* Restart lifecycle: on_reload if present, else on_spawn, per affected owner. */
+    lua_State* L = vm->state;
+    int has_reload = 0, has_spawn = 0;
+    if (push_component_table(L, vm, module_name, schema_name)) {
+        lua_getfield(L, -1, "on_reload"); has_reload = lua_isfunction(L, -1); lua_pop(L, 1);
+        lua_getfield(L, -1, "on_spawn"); has_spawn = lua_isfunction(L, -1); lua_pop(L, 1);
+        lua_pop(L, 1);
+    }
+    const char* restart_fn = has_reload ? "on_reload" : (has_spawn ? "on_spawn" : NULL);
+    size_t restarted = 0;
+    if (restart_fn && schema_name[0]) {
+        const WakaComponentSchema* sc = waka_pool_find_schema(vm->pool, schema_name);
+        if (sc) {
+            size_t n = waka_pool_instance_count(vm->pool, sc->id);
+            for (size_t i = 0; i < n; ++i) {
+                WakaOwnerId owner = 0; WakaGuid g;
+                if (waka_pool_instance_at(vm->pool, sc->id, i, &owner, &g) != 0) continue;
+                if (waka_vm_spawn_component(vm, owner, module_name, schema_name, restart_fn, error, error_size) != 0u) restarted++;
+            }
+        }
+    }
+    if (report) { report->restarted_owners = restarted; snprintf(report->message, sizeof(report->message), "Reloaded %s", module_name); }
+    {
+        WakaModuleInfo* mi_after = module_info_get(vm, module_name);
+        if (mi_after) {
+            size_t dbug_len = 0; const unsigned char* dbug = find_chunk_payload(data, size, "DBUG", &dbug_len);
+            parse_dbug_path((const char*)dbug, dbug_len, mi_after->source_path, sizeof(mi_after->source_path));
+        }
+    }
+    vm->stat_reloads++;
+    vm_profile(vm, "waka_reload", 0);
+    return 0;
+}
+
 int waka_vm_attach_component(WakaVm* vm, const char* schema_name, WakaOwnerId owner, uint64_t guid_lo, uint64_t guid_hi) {
     if (!vm || !vm->pool || !schema_name) return 1;
     const WakaComponentSchema* sc = waka_pool_find_schema(vm->pool, schema_name);
@@ -2556,9 +3436,7 @@ WakaFiberId waka_vm_spawn_component(WakaVm* vm, WakaOwnerId owner, const char* m
         return 0u;
     }
     lua_State* L = vm->state;
-    lua_getref(L, vm->modules_ref);
-    lua_getfield(L, -1, module_name);
-    if (!lua_istable(L, -1)) {
+    if (!push_component_table(L, vm, module_name, schema_name)) {
         if (error && error_size) snprintf(error, error_size, "Module '%s' not loaded or not a table", module_name);
         lua_settop(L, 0); return 0u;
     }
@@ -2572,6 +3450,8 @@ WakaFiberId waka_vm_spawn_component(WakaVm* vm, WakaOwnerId owner, const char* m
         if (error && error_size) snprintf(error, error_size, "Failed to create component fiber");
         lua_settop(L, 0); return 0u;
     }
+    snprintf(f->module_name, sizeof(f->module_name), "%s", module_name);
+    snprintf(f->fn_name, sizeof(f->fn_name), "%s", fn_name ? fn_name : "");
     lua_xmove(L, f->L, 1); /* fn */
     push_comp_proxy(f->L, vm, sc->id, owner, module_name); /* self = engine-backed proxy */
     f->initial_nargs = 1;
@@ -2612,4 +3492,795 @@ int waka_vm_load_pack_script(
         return -1;
     }
     return waka_vm_load_container(vm, module_name, ev.payload, ev.payload_size, policy, error, error_size);
+}
+
+/* ---------- W8.4 profiling & budget counters ---------- */
+
+int waka_vm_get_stats(const WakaVm* vm, WakaVmStats* out_stats) {
+    if (!vm || !out_stats) return 1;
+    memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->abi_version = WAKA_ABI_VERSION;
+    out_stats->struct_size = (uint32_t)sizeof(*out_stats);
+    out_stats->total_steps = vm->stat_total_steps;
+    out_stats->total_instructions = vm->stat_total_instructions;
+    out_stats->last_step_instructions = vm->stat_last_step_instructions;
+    out_stats->max_instructions_per_step = vm->config.max_instructions_per_step;
+    out_stats->native_calls = vm->stat_native_calls;
+    out_stats->rollbacks = vm->stat_rollbacks;
+    out_stats->reloads = vm->stat_reloads;
+    out_stats->active_fibers = waka_vm_fiber_count(vm);
+    out_stats->peak_fibers = vm->stat_peak_fibers;
+    out_stats->memory_bytes = waka_vm_memory(vm);
+    out_stats->memory_cap = vm->cap;
+    return 0;
+}
+
+/* ---------- W8.2 / W8.3 runtime debugger & source map ---------- */
+
+static void dbg_format_value(lua_State* L, int idx, char* type_out, size_t type_cap, char* val_out, size_t val_cap) {
+    int t = lua_type(L, idx);
+    const char* tname = lua_typename(L, t);
+    if (type_out && type_cap) snprintf(type_out, type_cap, "%s", tname ? tname : "unknown");
+    if (!val_out || !val_cap) return;
+    if (t == LUA_TNIL) snprintf(val_out, val_cap, "nil");
+    else if (t == LUA_TBOOLEAN) snprintf(val_out, val_cap, "%s", lua_toboolean(L, idx) ? "true" : "false");
+    else if (t == LUA_TNUMBER) snprintf(val_out, val_cap, "%.12g", lua_tonumber(L, idx));
+    else if (t == LUA_TSTRING) snprintf(val_out, val_cap, "\"%s\"", lua_tostring(L, idx));
+    else if (t == LUA_TUSERDATA) {
+        WakaCompProxy* p = (WakaCompProxy*)lua_touserdatatagged(L, idx, WAKA_COMP_UD_TAG);
+        if (p && p->vm && p->vm->pool) {
+            const WakaComponentSchema* sc = waka_pool_get_schema(p->vm->pool, p->schema_id);
+            snprintf(val_out, val_cap, "<component %s owner=%llu>", sc ? sc->name : "?", (unsigned long long)p->owner);
+        } else {
+            snprintf(val_out, val_cap, "<userdata>");
+        }
+    } else if (t == LUA_TTABLE) snprintf(val_out, val_cap, "<table>");
+    else if (t == LUA_TFUNCTION) snprintf(val_out, val_cap, "<function>");
+    else snprintf(val_out, val_cap, "<%s>", tname ? tname : "value");
+}
+
+static const char* dbg_strip_chunk_prefix(const char* src) {
+    if (!src) return "";
+    if (src[0] == '=' || src[0] == '@') return src + 1;
+    return src;
+}
+
+int waka_vm_debug_source_map(const WakaVm* vm, const char* module_name, int generated_line,
+                             char* out_path, size_t path_cap, int* out_line) {
+    if (!vm || !module_name) return 1;
+    const char* clean = dbg_strip_chunk_prefix(module_name);
+    for (size_t i = 0; i < vm->module_count; ++i) {
+        if (strcmp(vm->modules[i].name, clean) == 0 ||
+            (vm->modules[i].source_path[0] && strcmp(vm->modules[i].source_path, clean) == 0)) {
+            if (out_path && path_cap)
+                snprintf(out_path, path_cap, "%s",
+                         vm->modules[i].source_path[0] ? vm->modules[i].source_path : vm->modules[i].name);
+            if (out_line) *out_line = generated_line;
+            return 0;
+        }
+    }
+    if (out_path && path_cap) snprintf(out_path, path_cap, "%s", clean);
+    if (out_line) *out_line = generated_line;
+    return 0;
+}
+
+static int dbg_path_matches(const char* bp_path, const char* cur_path) {
+    if (!bp_path || !bp_path[0] || !cur_path || !cur_path[0]) return 0;
+    if (strcmp(bp_path, cur_path) == 0) return 1;
+    size_t bl = strlen(bp_path), cl = strlen(cur_path);
+    if (cl > bl && cur_path[cl - bl - 1u] == '/' && strcmp(cur_path + cl - bl, bp_path) == 0) return 1;
+    if (bl > cl && bp_path[bl - cl - 1u] == '/' && strcmp(bp_path + bl - cl, cur_path) == 0) return 1;
+    return 0;
+}
+
+static lua_State* dbg_thread_for_fiber(WakaVm* vm, WakaFiberId fiber_id) {
+    if (!vm) return NULL;
+    if (fiber_id == 0u) return vm->active_fiber ? vm->active_fiber->L : vm->state;
+    WakaFiber* f = find_fiber(vm, fiber_id);
+    return f ? f->L : NULL;
+}
+
+static int dbg_push_expr_path(WakaVm* vm, lua_State* L, int frame_level, const char* path) {
+    if (!L || !path || !path[0]) return 0;
+    char root[64];
+    const char* dot = strchr(path, '.');
+    size_t rlen = dot ? (size_t)(dot - path) : strlen(path);
+    if (rlen == 0u || rlen >= sizeof(root)) return 0;
+    memcpy(root, path, rlen);
+    root[rlen] = '\0';
+
+    int found = 0;
+    /* 1. Search frame locals (reverse order so innermost shadow wins). */
+    int matched_idx = 0;
+    for (int i = 1; i <= 128; ++i) {
+        const char* lname = lua_getlocal(L, frame_level, i);
+        if (!lname) break;
+        lua_pop(L, 1);
+        if (strcmp(lname, root) == 0) matched_idx = i;
+    }
+    if (matched_idx > 0 && lua_getlocal(L, frame_level, matched_idx) != NULL) {
+        found = 1;
+    }
+    /* 2. Fallback to loaded module table or module schema table. */
+    if (!found && vm && vm->modules_ref != LUA_NOREF) {
+        lua_getref(L, vm->modules_ref);
+        lua_getfield(L, -1, root);
+        if (!lua_isnil(L, -1)) {
+            lua_remove(L, -2);
+            found = 1;
+        } else {
+            lua_pop(L, 1);
+            /* Also search by module schema_name (e.g. MissionFlow.stage). */
+            for (size_t m = 0; m < vm->module_count; ++m) {
+                if (strcmp(vm->modules[m].schema_name, root) == 0) {
+                    lua_getfield(L, -1, vm->modules[m].name);
+                    if (!lua_isnil(L, -1)) {
+                        lua_remove(L, -2);
+                        found = 1;
+                        break;
+                    }
+                    lua_pop(L, 1);
+                }
+            }
+            if (!found) lua_pop(L, 1);
+        }
+    }
+    if (!found) return 0;
+
+    /* Traverse dotted field chain (supports tables and WakaCompProxy userdata). */
+    const char* p = dot;
+    while (p && *p == '.') {
+        p++;
+        const char* next = strchr(p, '.');
+        char seg[64];
+        size_t slen = next ? (size_t)(next - p) : strlen(p);
+        if (slen == 0u || slen >= sizeof(seg)) { lua_pop(L, 1); return 0; }
+        memcpy(seg, p, slen);
+        seg[slen] = '\0';
+        int t = lua_type(L, -1);
+        if (t != LUA_TTABLE && t != LUA_TUSERDATA) { lua_pop(L, 1); return 0; }
+        lua_getfield(L, -1, seg);
+        lua_remove(L, -2);
+        p = next;
+    }
+    return 1;
+}
+
+static void trim_ws(const char* src, char* dst, size_t cap) {
+    if (!dst || cap == 0u) return;
+    dst[0] = '\0';
+    if (!src) return;
+    while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') src++;
+    size_t len = strlen(src);
+    while (len > 0u && (src[len - 1u] == ' ' || src[len - 1u] == '\t' || src[len - 1u] == '\r' || src[len - 1u] == '\n')) len--;
+    if (len >= cap) len = cap - 1u;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
+int waka_vm_debug_eval(WakaVm* vm, WakaFiberId fiber_id, int frame_level,
+                       const char* expr, char* out_val, size_t val_cap) {
+    if (!vm || !expr || !out_val || val_cap == 0u) return 1;
+    out_val[0] = '\0';
+    lua_State* L = dbg_thread_for_fiber(vm, fiber_id);
+    if (!L) return 1;
+
+    char clean[160];
+    trim_ws(expr, clean, sizeof(clean));
+    if (!clean[0]) return 1;
+
+    /* Check for simple binary comparison: ==, ~=, !=, >=, <=, >, < */
+    const char* ops[] = { "==", "~=", "!=", ">=", "<=", ">", "<" };
+    for (size_t oi = 0; oi < sizeof(ops) / sizeof(ops[0]); ++oi) {
+        const char* pos = strstr(clean, ops[oi]);
+        if (!pos) continue;
+        char lhs_buf[96];
+        size_t lraw = (size_t)(pos - clean);
+        if (lraw >= sizeof(lhs_buf)) return 1;
+        memcpy(lhs_buf, clean, lraw); lhs_buf[lraw] = '\0';
+        char lhs[96], rhs[96];
+        trim_ws(lhs_buf, lhs, sizeof(lhs));
+        trim_ws(pos + strlen(ops[oi]), rhs, sizeof(rhs));
+        if (!dbg_push_expr_path(vm, L, frame_level, lhs)) return 1;
+        int t = lua_type(L, -1);
+        int result = 0;
+        if (t == LUA_TNUMBER) {
+            double lv = lua_tonumber(L, -1);
+            char* ep = NULL;
+            double rv = strtod(rhs, &ep);
+            if (!ep || ep == rhs) { lua_pop(L, 1); return 1; }
+            if (oi == 0) result = (lv == rv);
+            else if (oi == 1 || oi == 2) result = (lv != rv);
+            else if (oi == 3) result = (lv >= rv);
+            else if (oi == 4) result = (lv <= rv);
+            else if (oi == 5) result = (lv > rv);
+            else result = (lv < rv);
+        } else if (t == LUA_TBOOLEAN) {
+            int lv = lua_toboolean(L, -1) ? 1 : 0;
+            int rv = (strcmp(rhs, "true") == 0) ? 1 : 0;
+            if (oi == 0) result = (lv == rv);
+            else if (oi == 1 || oi == 2) result = (lv != rv);
+        } else if (t == LUA_TSTRING) {
+            const char* lv = lua_tostring(L, -1);
+            char rstr[96];
+            size_t rl = strlen(rhs);
+            if (rl >= 2u && rhs[0] == '"' && rhs[rl - 1u] == '"') {
+                size_t inner = rl - 2u;
+                if (inner >= sizeof(rstr)) inner = sizeof(rstr) - 1u;
+                memcpy(rstr, rhs + 1u, inner); rstr[inner] = '\0';
+            } else {
+                snprintf(rstr, sizeof(rstr), "%s", rhs);
+            }
+            if (oi == 0) result = (strcmp(lv, rstr) == 0);
+            else if (oi == 1 || oi == 2) result = (strcmp(lv, rstr) != 0);
+        } else if (t == LUA_TNIL) {
+            int is_nil_rhs = (strcmp(rhs, "nil") == 0);
+            if (oi == 0) result = is_nil_rhs;
+            else if (oi == 1 || oi == 2) result = !is_nil_rhs;
+        }
+        lua_pop(L, 1);
+        snprintf(out_val, val_cap, "%s", result ? "true" : "false");
+        return 0;
+    }
+
+    if (!dbg_push_expr_path(vm, L, frame_level, clean)) return 1;
+    dbg_format_value(L, -1, NULL, 0u, out_val, val_cap);
+    lua_pop(L, 1);
+    return 0;
+}
+
+size_t waka_vm_debug_stack(WakaVm* vm, WakaFiberId fiber_id, WakaDebugFrame* out_frames, size_t capacity) {
+    if (!vm || !out_frames || capacity == 0u) return 0u;
+    lua_State* L = dbg_thread_for_fiber(vm, fiber_id);
+    if (!L) return 0u;
+    int depth = lua_stackdepth(L);
+    size_t written = 0u;
+    for (int lvl = 0; lvl < depth && written < capacity; ++lvl) {
+        lua_Debug ar;
+        memset(&ar, 0, sizeof(ar));
+        if (!lua_getinfo(L, lvl, "sln", &ar)) break;
+        WakaDebugFrame* fr = &out_frames[written++];
+        memset(fr, 0, sizeof(*fr));
+        fr->level = lvl;
+        fr->generated_line = ar.currentline;
+        snprintf(fr->function_name, sizeof(fr->function_name), "%s", ar.name ? ar.name : "<chunk>");
+        (void)waka_vm_debug_source_map(vm, ar.source ? ar.source : "", ar.currentline,
+                                       fr->source_path, sizeof(fr->source_path), &fr->line);
+    }
+    return written;
+}
+
+size_t waka_vm_debug_locals(WakaVm* vm, WakaFiberId fiber_id, int frame_level,
+                            WakaDebugVar* out_vars, size_t capacity) {
+    if (!vm || !out_vars || capacity == 0u) return 0u;
+    lua_State* L = dbg_thread_for_fiber(vm, fiber_id);
+    if (!L) return 0u;
+    size_t written = 0u;
+    for (int i = 1; i <= 128 && written < capacity; ++i) {
+        const char* name = lua_getlocal(L, frame_level, i);
+        if (!name) break;
+        if (name[0] != '(') {
+            WakaDebugVar* v = &out_vars[written++];
+            memset(v, 0, sizeof(*v));
+            snprintf(v->name, sizeof(v->name), "%s", name);
+            dbg_format_value(L, -1, v->type, sizeof(v->type), v->value, sizeof(v->value));
+        }
+        lua_pop(L, 1);
+    }
+    return written;
+}
+
+static void waka_vm_debugstep(lua_State* L, lua_Debug* ar) {
+    (void)ar;
+    WakaVm* vm = vm_from_L(L);
+    if (!vm || !vm->dbg_handler || vm->dbg_in_handler) return;
+
+    lua_Debug info;
+    memset(&info, 0, sizeof(info));
+    if (!lua_getinfo(L, 0, "sln", &info)) return;
+    if (info.currentline <= 0) return;
+
+    char mapped_path[128];
+    int mapped_line = info.currentline;
+    (void)waka_vm_debug_source_map(vm, info.source ? info.source : "", info.currentline,
+                                   mapped_path, sizeof(mapped_path), &mapped_line);
+    int depth = lua_stackdepth(L);
+    if (vm->dbg_last_L == L && vm->dbg_last_line == mapped_line && vm->dbg_last_depth == depth) {
+        return;
+    }
+    vm->dbg_last_L = L;
+    vm->dbg_last_line = mapped_line;
+    vm->dbg_last_depth = depth;
+
+    WakaDebugEventKind ev_kind = (WakaDebugEventKind)0;
+    uint32_t hit_bp_id = 0u;
+
+    /* 1. Check breakpoints (including optional condition). */
+    for (size_t i = 0; i < vm->dbg_bp_count; ++i) {
+        const WakaBreakpoint* bp = &vm->dbg_bps[i];
+        if (bp->line == mapped_line && dbg_path_matches(bp->source_path, mapped_path)) {
+            int cond_ok = 1;
+            if (bp->condition[0]) {
+                char cond_val[64];
+                vm->dbg_in_handler = 1;
+                int erc = waka_vm_debug_eval(vm, vm->active_fiber ? vm->active_fiber->id : 0u, 0,
+                                             bp->condition, cond_val, sizeof(cond_val));
+                vm->dbg_in_handler = 0;
+                cond_ok = (erc == 0 && strcmp(cond_val, "false") != 0 && strcmp(cond_val, "nil") != 0);
+            }
+            if (cond_ok) {
+                ev_kind = WAKA_DBG_EVENT_BREAKPOINT;
+                hit_bp_id = bp->id;
+                break;
+            }
+        }
+    }
+
+    /* 2. Check pause or stepping actions if no breakpoint hit. */
+    if (!ev_kind && vm->dbg_pause_requested) {
+        vm->dbg_pause_requested = 0;
+        ev_kind = WAKA_DBG_EVENT_PAUSE;
+    } else if (!ev_kind) {
+        if (vm->dbg_action == WAKA_DBG_STEP_IN) {
+            ev_kind = WAKA_DBG_EVENT_STEP;
+        } else if (vm->dbg_action == WAKA_DBG_STEP_OVER &&
+                   (vm->dbg_step_L == NULL || vm->dbg_step_L == L) &&
+                   depth <= vm->dbg_step_target_depth) {
+            ev_kind = WAKA_DBG_EVENT_STEP;
+        } else if (vm->dbg_action == WAKA_DBG_STEP_OUT &&
+                   (vm->dbg_step_L == NULL || vm->dbg_step_L == L) &&
+                   depth < vm->dbg_step_target_depth) {
+            ev_kind = WAKA_DBG_EVENT_STEP;
+        }
+    }
+
+    if (!ev_kind) return;
+
+    WakaDebugStopInfo stop;
+    memset(&stop, 0, sizeof(stop));
+    stop.kind = ev_kind;
+    stop.breakpoint_id = hit_bp_id;
+    stop.fiber_id = vm->active_fiber ? vm->active_fiber->id : 0u;
+    stop.owner = vm->active_fiber ? vm->active_fiber->owner : WAKA_OWNER_WORLD;
+    snprintf(stop.source_path, sizeof(stop.source_path), "%s", mapped_path);
+    stop.line = mapped_line;
+    snprintf(stop.function_name, sizeof(stop.function_name), "%s", info.name ? info.name : "<chunk>");
+
+    vm->dbg_in_handler = 1;
+    WakaDebugAction next = vm->dbg_handler(vm, &stop, vm->dbg_user);
+    vm->dbg_in_handler = 0;
+
+    vm->dbg_action = next;
+    vm->dbg_step_L = L;
+    vm->dbg_step_target_depth = depth;
+}
+
+int waka_vm_debug_attach(WakaVm* vm, WakaDebugHandlerFn handler, void* user) {
+    if (!vm || !vm->state || !handler) return 1;
+    vm->dbg_handler = handler;
+    vm->dbg_user = user;
+    vm->dbg_action = WAKA_DBG_CONTINUE;
+    vm->dbg_pause_requested = 0;
+    vm->dbg_last_L = NULL;
+    vm->dbg_last_line = -1;
+    vm->dbg_last_depth = -1;
+    lua_callbacks(vm->state)->debugstep = waka_vm_debugstep;
+    lua_singlestep(vm->state, 1);
+    for (size_t i = 0; i < vm->fiber_count; ++i) {
+        if (vm->fibers[i] && vm->fibers[i]->L) lua_singlestep(vm->fibers[i]->L, 1);
+    }
+    return 0;
+}
+
+void waka_vm_debug_detach(WakaVm* vm) {
+    if (!vm) return;
+    vm->dbg_handler = NULL;
+    vm->dbg_user = NULL;
+    vm->dbg_action = WAKA_DBG_CONTINUE;
+    vm->dbg_pause_requested = 0;
+    if (vm->state) {
+        lua_callbacks(vm->state)->debugstep = NULL;
+        lua_singlestep(vm->state, 0);
+    }
+    for (size_t i = 0; i < vm->fiber_count; ++i) {
+        if (vm->fibers[i] && vm->fibers[i]->L) lua_singlestep(vm->fibers[i]->L, 0);
+    }
+}
+
+uint32_t waka_vm_debug_add_breakpoint(WakaVm* vm, const char* source_path, int line, const char* condition) {
+    if (!vm || !source_path || !source_path[0] || line <= 0) return 0u;
+    if (vm->dbg_bp_count == vm->dbg_bp_cap) {
+        size_t ncap = vm->dbg_bp_cap ? vm->dbg_bp_cap * 2u : 8u;
+        WakaBreakpoint* nb = (WakaBreakpoint*)waka_rt_realloc(
+            vm, vm->dbg_bps, vm->dbg_bp_cap * sizeof(WakaBreakpoint), ncap * sizeof(WakaBreakpoint));
+        if (!nb) return 0u;
+        vm->dbg_bps = nb;
+        vm->dbg_bp_cap = ncap;
+    }
+    WakaBreakpoint* bp = &vm->dbg_bps[vm->dbg_bp_count++];
+    memset(bp, 0, sizeof(*bp));
+    bp->id = ++vm->dbg_next_bp_id;
+    snprintf(bp->source_path, sizeof(bp->source_path), "%s", source_path);
+    bp->line = line;
+    if (condition && condition[0]) snprintf(bp->condition, sizeof(bp->condition), "%s", condition);
+    return bp->id;
+}
+
+int waka_vm_debug_remove_breakpoint(WakaVm* vm, uint32_t bp_id) {
+    if (!vm || bp_id == 0u) return 1;
+    for (size_t i = 0; i < vm->dbg_bp_count; ++i) {
+        if (vm->dbg_bps[i].id == bp_id) {
+            if (i + 1u < vm->dbg_bp_count) {
+                memmove(&vm->dbg_bps[i], &vm->dbg_bps[i + 1u],
+                        (vm->dbg_bp_count - i - 1u) * sizeof(WakaBreakpoint));
+            }
+            vm->dbg_bp_count--;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void waka_vm_debug_clear_breakpoints(WakaVm* vm) {
+    if (vm) vm->dbg_bp_count = 0u;
+}
+
+int waka_vm_debug_pause(WakaVm* vm) {
+    if (!vm || !vm->dbg_handler) return 1;
+    vm->dbg_pause_requested = 1;
+    return 0;
+}
+
+/* ---------- U0: Deterministic package shims & lazy module loader ---------- */
+
+static int waka_shim_os_clock(lua_State* L) {
+    WakaVm* vm = vm_from_L(L);
+    double sec = (double)vm_now_tick(vm) * vm->config.fixed_step_seconds;
+    lua_pushnumber(L, sec);
+    return 1;
+}
+
+static int waka_shim_noop(lua_State* L) {
+    (void)L;
+    return 0;
+}
+
+static int waka_shim_warn(lua_State* L) {
+    WakaVm* vm = vm_from_L(L);
+    vm->stat_pkg_warns++;
+    return 0;
+}
+
+static int waka_shim_debug_traceback(lua_State* L) {
+    const char* msg = lua_isstring(L, 1) ? lua_tostring(L, 1) : "";
+    const char* trace = lua_debugtrace(L);
+    if (msg && msg[0]) {
+        lua_pushfstring(L, "%s\n%s", msg, trace ? trace : "");
+    } else {
+        lua_pushstring(L, trace ? trace : "");
+    }
+    return 1;
+}
+
+static int waka_shim_debug_info(lua_State* L) {
+    /* Safe subset of Luau debug.info(fn_or_level, what) — read-only metadata only. */
+    const char* what = luaL_optstring(L, 2, "sln");
+    lua_Debug ar;
+    memset(&ar, 0, sizeof(ar));
+    int ok = 0;
+    if (lua_isnumber(L, 1)) {
+        int level = (int)lua_tointeger(L, 1);
+        ok = lua_getinfo(L, level, what, &ar);
+    } else if (lua_isfunction(L, 1)) {
+        lua_pushvalue(L, 1);
+        ok = lua_getinfo(L, -1, what, &ar);
+    }
+    if (!ok) return 0;
+    int nret = 0;
+    for (const char* p = what; *p; ++p) {
+        if (*p == 's') { lua_pushstring(L, ar.short_src ? ar.short_src : ""); nret++; }
+        else if (*p == 'l') { lua_pushinteger(L, ar.currentline); nret++; }
+        else if (*p == 'n') { lua_pushstring(L, ar.name ? ar.name : ""); nret++; }
+        else if (*p == 'a') { lua_pushinteger(L, ar.nparams); lua_pushboolean(L, ar.isvararg); nret += 2; }
+        else if (*p == 'f') { lua_pushnil(L); nret++; }
+    }
+    return nret;
+}
+
+static int waka_shim_task_enqueue(lua_State* L, int fn_idx, uint64_t delay_ticks) {
+    WakaVm* vm = vm_from_L(L);
+    if (!lua_isfunction(L, fn_idx)) luaL_error(L, "task expects a function");
+    int top = lua_gettop(L);
+    int argc = top - fn_idx;
+    if (argc < 0) argc = 0;
+    if (vm->pkg_task_count == vm->pkg_task_cap) {
+        size_t ncap = vm->pkg_task_cap ? vm->pkg_task_cap * 2u : 16u;
+        WakaPkgTask* nt = (WakaPkgTask*)waka_rt_realloc(
+            vm, vm->pkg_tasks, vm->pkg_task_cap * sizeof(WakaPkgTask), ncap * sizeof(WakaPkgTask));
+        if (!nt) luaL_error(L, "Out of memory queueing deterministic task");
+        vm->pkg_tasks = nt;
+        vm->pkg_task_cap = ncap;
+    }
+    lua_pushvalue(L, fn_idx);
+    int fn_ref = lua_ref(L, -1);
+    lua_pop(L, 1);
+    int args_ref = LUA_NOREF;
+    if (argc > 0) {
+        lua_createtable(L, argc, 1);
+        int tbl = lua_gettop(L);
+        lua_pushinteger(L, argc);
+        lua_setfield(L, tbl, "n");
+        for (int i = 1; i <= argc; ++i) {
+            lua_pushvalue(L, fn_idx + i);
+            lua_rawseti(L, tbl, i);
+        }
+        args_ref = lua_ref(L, tbl);
+        lua_pop(L, 1);
+    }
+    WakaPkgTask* t = &vm->pkg_tasks[vm->pkg_task_count++];
+    t->id = ++vm->next_pkg_task_id;
+    t->wake_tick = vm_now_tick(vm) + delay_ticks;
+    t->fn_ref = fn_ref;
+    t->args_ref = args_ref;
+    t->cancelled = 0;
+    lua_pushnumber(L, (double)t->id);
+    return 1;
+}
+
+static int waka_shim_task_defer(lua_State* L) {
+    return waka_shim_task_enqueue(L, 1, 0u);
+}
+
+static int waka_shim_task_delay(lua_State* L) {
+    WakaVm* vm = vm_from_L(L);
+    double sec = luaL_optnumber(L, 1, 0.0);
+    uint64_t ticks = 0u;
+    if (sec > 0.0 && isfinite(sec) && vm->config.fixed_step_seconds > 0.0) {
+        ticks = (uint64_t)ceil(sec / vm->config.fixed_step_seconds);
+    }
+    return waka_shim_task_enqueue(L, 2, ticks);
+}
+
+static int waka_shim_task_cancel(lua_State* L) {
+    WakaVm* vm = vm_from_L(L);
+    if (!lua_isnumber(L, 1)) return 0;
+    uint64_t id = (uint64_t)lua_tonumber(L, 1);
+    for (size_t i = 0; i < vm->pkg_task_count; ++i) {
+        if (vm->pkg_tasks[i].id == id) {
+            vm->pkg_tasks[i].cancelled = 1;
+            break;
+        }
+    }
+    return 0;
+}
+
+static int waka_shim_task_spawn_fiber(lua_State* L) {
+    if (lua_isstring(L, 1)) {
+        WakaVm* vm = vm_from_L(L);
+        const char* mod = lua_tostring(L, 1);
+        const char* fn = lua_isstring(L, 2) ? lua_tostring(L, 2) : NULL;
+        char err[256];
+        err[0] = '\0';
+        WakaFiberId id = waka_vm_spawn(vm, WAKA_OWNER_WORLD, mod, fn, err, sizeof(err));
+        if (id == 0u) luaL_error(L, "%s", err[0] ? err : "spawn_fiber failed");
+        lua_pushnumber(L, (double)id);
+        return 1;
+    }
+    return waka_lua_spawn_detached(L);
+}
+
+static int waka_shim_task_cancel_fiber(lua_State* L) {
+    WakaVm* vm = vm_from_L(L);
+    if (!lua_isnumber(L, 1)) return 0;
+    WakaFiberId id = (WakaFiberId)lua_tonumber(L, 1);
+    if (id != 0u) {
+        (void)waka_vm_cancel_fiber(vm, id);
+    }
+    return 0;
+}
+
+static int install_package_shims_protected(lua_State* L) {
+    WakaVm* vm = (WakaVm*)lua_touserdata(L, 1);
+    lua_setreadonly(L, LUA_GLOBALSINDEX, 0);
+
+    /* os: ONLY deterministic tick-clock os.clock */
+    lua_createtable(L, 0, 1);
+    lua_pushcfunction(L, waka_shim_os_clock, "clock");
+    lua_setfield(L, -2, "clock");
+    lua_setreadonly(L, -1, 1);
+    lua_setglobal(L, "os");
+
+    /* debug: ONLY read-only stack inspection + profile no-ops */
+    lua_createtable(L, 0, 4);
+    lua_pushcfunction(L, waka_shim_debug_info, "info");
+    lua_setfield(L, -2, "info");
+    lua_pushcfunction(L, waka_shim_debug_traceback, "traceback");
+    lua_setfield(L, -2, "traceback");
+    lua_pushcfunction(L, waka_shim_noop, "profilebegin");
+    lua_setfield(L, -2, "profilebegin");
+    lua_pushcfunction(L, waka_shim_noop, "profileend");
+    lua_setfield(L, -2, "profileend");
+    lua_setreadonly(L, -1, 1);
+    lua_setglobal(L, "debug");
+
+    /* task: deterministic single-tick/tick-clock task queue + structured-concurrency fibers (U1) */
+    lua_createtable(L, 0, 6);
+    lua_pushcfunction(L, waka_shim_task_defer, "defer");
+    lua_setfield(L, -2, "defer");
+    lua_pushcfunction(L, waka_shim_task_delay, "delay");
+    lua_setfield(L, -2, "delay");
+    lua_pushcfunction(L, waka_shim_task_defer, "spawn");
+    lua_setfield(L, -2, "spawn");
+    lua_pushcfunction(L, waka_shim_task_cancel, "cancel");
+    lua_setfield(L, -2, "cancel");
+    lua_pushcfunction(L, waka_shim_task_spawn_fiber, "spawn_fiber");
+    lua_setfield(L, -2, "spawn_fiber");
+    lua_pushcfunction(L, waka_shim_task_cancel_fiber, "cancel_fiber");
+    lua_setfield(L, -2, "cancel_fiber");
+    lua_setreadonly(L, -1, 1);
+    lua_setglobal(L, "task");
+
+    /* warn: deterministic sink */
+    lua_pushcfunction(L, waka_shim_warn, "warn");
+    lua_setglobal(L, "warn");
+
+    /* _G: read-only React feature flags ONLY (never exposes real global table) */
+    lua_createtable(L, 0, 6);
+    lua_pushboolean(L, 0); lua_setfield(L, -2, "__DEV__");
+    lua_pushboolean(L, 0); lua_setfield(L, -2, "__PROFILE__");
+    lua_pushboolean(L, 0); lua_setfield(L, -2, "__EXPERIMENTAL__");
+    lua_pushboolean(L, 0); lua_setfield(L, -2, "__COMPAT_WARNINGS__");
+    lua_pushboolean(L, 0); lua_setfield(L, -2, "__DISABLE_ALL_WARNINGS_EXCEPT_PROP_VALIDATION__");
+    lua_pushboolean(L, 1); lua_setfield(L, -2, "__ROACT_17_MOCK_SCHEDULER__");
+    lua_setreadonly(L, -1, 1);
+    lua_setglobal(L, "_G");
+
+    lua_setreadonly(L, LUA_GLOBALSINDEX, 1);
+    vm->pkg_shims_installed = 1;
+    return 0;
+}
+
+int waka_vm_install_package_shims(WakaVm* vm) {
+    if (!vm || !vm->state) return 1;
+    if (vm->pkg_shims_installed) return 0;
+    return lua_cpcall(vm->state, install_package_shims_protected, vm) == 0 ? 0 : 1;
+}
+
+static int flush_pkg_task_protected(lua_State* L) {
+    WakaPkgTask* t = (WakaPkgTask*)lua_touserdata(L, 1);
+    lua_getref(L, t->fn_ref);
+    int argc = 0;
+    if (t->args_ref != LUA_NOREF) {
+        lua_getref(L, t->args_ref);
+        int tbl = lua_gettop(L);
+        lua_getfield(L, tbl, "n");
+        argc = (int)lua_tointeger(L, -1);
+        lua_pop(L, 1);
+        for (int i = 1; i <= argc; ++i) lua_rawgeti(L, tbl, i);
+        lua_remove(L, tbl);
+    }
+    lua_call(L, argc, 0);
+    return 0;
+}
+
+int waka_vm_flush_package_tasks(WakaVm* vm, char* error, size_t error_size) {
+    if (!vm || !vm->state) return 1;
+    uint64_t now = vm_now_tick(vm);
+    int passes = 0;
+    while (passes < 64) {
+        size_t run_idx = vm->pkg_task_count;
+        for (size_t i = 0; i < vm->pkg_task_count; ++i) {
+            if (!vm->pkg_tasks[i].cancelled && vm->pkg_tasks[i].wake_tick <= now) {
+                run_idx = i;
+                break;
+            }
+        }
+        if (run_idx == vm->pkg_task_count) break;
+        WakaPkgTask task = vm->pkg_tasks[run_idx];
+        vm->pkg_tasks[run_idx].cancelled = 1;
+        vm->pkg_tasks[run_idx].fn_ref = LUA_NOREF;
+        vm->pkg_tasks[run_idx].args_ref = LUA_NOREF;
+
+        vm->active_fiber = NULL;
+        vm->active_budget_enforced = 1;
+        vm->main_budget_remaining = vm->config.max_instructions_per_step;
+        int rc = lua_cpcall(vm->state, flush_pkg_task_protected, &task);
+        vm->active_budget_enforced = 0;
+        {
+            uint32_t used_now = (vm->main_budget_remaining <= vm->config.max_instructions_per_step)
+                ? (vm->config.max_instructions_per_step - vm->main_budget_remaining) : 0u;
+            vm->stat_cur_step_instructions += used_now;
+            vm->stat_total_instructions += used_now;
+        }
+
+        if (task.fn_ref != LUA_NOREF) lua_unref(vm->state, task.fn_ref);
+        if (task.args_ref != LUA_NOREF) lua_unref(vm->state, task.args_ref);
+        if (rc != 0) {
+            const char* message = lua_tostring(vm->state, -1);
+            if (error && error_size) snprintf(error, error_size, "%s", message ? message : "Package task error");
+            lua_settop(vm->state, 0);
+            return 1;
+        }
+        lua_settop(vm->state, 0);
+        passes++;
+    }
+    /* Compact completed/cancelled tasks */
+    size_t dst = 0u;
+    for (size_t i = 0; i < vm->pkg_task_count; ++i) {
+        if (vm->pkg_tasks[i].cancelled) {
+            if (vm->pkg_tasks[i].fn_ref != LUA_NOREF) lua_unref(vm->state, vm->pkg_tasks[i].fn_ref);
+            if (vm->pkg_tasks[i].args_ref != LUA_NOREF) lua_unref(vm->state, vm->pkg_tasks[i].args_ref);
+        } else {
+            vm->pkg_tasks[dst++] = vm->pkg_tasks[i];
+        }
+    }
+    vm->pkg_task_count = dst;
+    return 0;
+}
+
+int waka_vm_add_module_alias(WakaVm* vm, const char* alias, const char* target_path) {
+    if (!vm || !alias || !alias[0] || !target_path || !target_path[0]) return 1;
+    for (size_t i = 0; i < vm->alias_count; ++i) {
+        if (strcmp(vm->aliases[i].alias, alias) == 0) {
+            snprintf(vm->aliases[i].target, sizeof(vm->aliases[i].target), "%s", target_path);
+            return 0;
+        }
+    }
+    if (vm->alias_count == vm->alias_cap) {
+        size_t ncap = vm->alias_cap ? vm->alias_cap * 2u : 16u;
+        WakaModuleAlias* na = (WakaModuleAlias*)waka_rt_realloc(
+            vm, vm->aliases, vm->alias_cap * sizeof(WakaModuleAlias), ncap * sizeof(WakaModuleAlias));
+        if (!na) return 1;
+        vm->aliases = na;
+        vm->alias_cap = ncap;
+    }
+    WakaModuleAlias* e = &vm->aliases[vm->alias_count++];
+    snprintf(e->alias, sizeof(e->alias), "%s", alias);
+    snprintf(e->target, sizeof(e->target), "%s", target_path);
+    return 0;
+}
+
+int waka_vm_register_module_container(WakaVm* vm, const char* module_name,
+                                      const void* data, size_t size,
+                                      const WakaContainerPolicy* policy,
+                                      char* error, size_t error_size) {
+    if (!vm || !module_name || !module_name[0] || !data || !size) return 1;
+    WakaContainerView view;
+    int result = waka_container_validate(data, size, policy, &view);
+    if (result != 0) {
+        if (error && error_size)
+            snprintf(error, error_size, "W500%d: Invalid SAGEWAK1 package container", result);
+        return -result;
+    }
+    unsigned char* copy = (unsigned char*)waka_rt_alloc(vm, view.code_size);
+    if (!copy) {
+        if (error && error_size) snprintf(error, error_size, "Out of memory storing package bytecode");
+        return -1;
+    }
+    memcpy(copy, view.code, view.code_size);
+    WakaLazyModule* existing = find_lazy_module(vm, module_name);
+    if (existing) {
+        waka_rt_free(vm, existing->bytecode, existing->bytecode_size);
+        existing->bytecode = copy;
+        existing->bytecode_size = view.code_size;
+        existing->loading = 0;
+        return 0;
+    }
+    if (vm->lazy_count == vm->lazy_cap) {
+        size_t ncap = vm->lazy_cap ? vm->lazy_cap * 2u : 32u;
+        WakaLazyModule* nl = (WakaLazyModule*)waka_rt_realloc(
+            vm, vm->lazy_modules, vm->lazy_cap * sizeof(WakaLazyModule), ncap * sizeof(WakaLazyModule));
+        if (!nl) {
+            waka_rt_free(vm, copy, view.code_size);
+            return -1;
+        }
+        vm->lazy_modules = nl;
+        vm->lazy_cap = ncap;
+    }
+    WakaLazyModule* m = &vm->lazy_modules[vm->lazy_count++];
+    memset(m, 0, sizeof(*m));
+    snprintf(m->name, sizeof(m->name), "%s", module_name);
+    m->bytecode = copy;
+    m->bytecode_size = view.code_size;
+    return 0;
 }

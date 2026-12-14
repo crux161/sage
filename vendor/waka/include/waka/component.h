@@ -12,6 +12,7 @@ extern "C" {
 #define WAKA_COMPONENT_ABI_VERSION 1u
 #define WAKA_SCHEMA_NO_STRING UINT32_MAX
 #define WAKA_MAX_COMPONENT_FIELDS 64u
+#define WAKA_MAX_COMPONENT_ANCESTORS 16u
 #define WAKA_MAX_ENUM_CHOICES 16u
 
 /* 1:1 numeric alignment with SAGE S4 SageSchemaFieldType. */
@@ -84,6 +85,10 @@ typedef struct WakaComponentSchema {
     WakaSchemaId id;
     char name[64];
     uint64_t name_hash;
+    char base_name[64];
+    uint64_t base_name_hash;
+    uint32_t ancestor_count;
+    char ancestors[WAKA_MAX_COMPONENT_ANCESTORS][64];
     uint64_t layout_sig;
     uint32_t stride;
     uint32_t field_count;
@@ -106,6 +111,8 @@ size_t waka_pool_schema_count(const WakaComponentPool* pool);
 const WakaComponentSchema* waka_pool_get_schema(const WakaComponentPool* pool, WakaSchemaId id);
 const WakaComponentSchema* waka_pool_find_schema(const WakaComponentPool* pool, const char* name);
 int waka_pool_find_field(const WakaComponentSchema* schema, const char* field_name);
+/* W8b: returns 1 if schema `id` equals `base_name` or descends from it (O(depth), zero alloc). */
+int waka_pool_is_derived_from(const WakaComponentPool* pool, WakaSchemaId id, const char* base_name);
 
 /* Instance management keyed by (schema_id, owner, persistent WakaGuid). */
 int waka_pool_attach(WakaComponentPool* pool, WakaSchemaId schema_id, WakaOwnerId owner, WakaGuid guid);
@@ -136,6 +143,31 @@ int waka_pool_set_f32n(WakaComponentPool* pool, WakaSchemaId s, WakaOwnerId o, u
  * validation because the captured value was already valid when written. */
 int waka_pool_capture_field(const WakaComponentPool* pool, WakaSchemaId s, WakaOwnerId o, uint32_t field, unsigned char* out_bytes, uint32_t cap, int* out_present);
 int waka_pool_restore_field(WakaComponentPool* pool, WakaSchemaId s, WakaOwnerId o, uint32_t field, const unsigned char* bytes, int present);
+
+/* W7.1 hot-reload schema migration (SEED §10). Evolves an existing schema to the
+ * layout declared in new_container: added fields take defaults, removed fields are
+ * dropped (counted in report), type-changed fields require cb to convert each
+ * instance value (cb == NULL or a nonzero return rejects the migration). Returns 0
+ * on success, 1 on rejection/error; on rejection the pool is left unchanged. */
+typedef struct WakaMigrationReport {
+    size_t added_fields;
+    size_t removed_fields;
+    size_t migrated_fields;
+    size_t affected_instances;
+} WakaMigrationReport;
+typedef int (*WakaMigrateFieldCb)(void* user, WakaOwnerId owner, const char* field,
+    WakaSchemaFieldType old_type, const unsigned char* old_bytes, int old_present,
+    WakaSchemaFieldType new_type, unsigned char* new_bytes, int* new_present);
+int waka_pool_migrate_schema(WakaComponentPool* pool, const void* new_container, size_t new_size,
+    const char* schema_name, WakaMigrateFieldCb cb, void* user, WakaMigrationReport* report);
+
+/* W7: intern a string into the pool arena, returning its storage offset (or
+ * WAKA_SCHEMA_NO_STRING on overflow). Used by reload field migration. */
+uint32_t waka_pool_intern_string(WakaComponentPool* pool, const char* s);
+/* W7: resolve an interned string offset (NULL if out of range). */
+const char* waka_pool_str_at(const WakaComponentPool* pool, uint32_t offset);
+/* W7: enumerate instances by index for lifecycle restart after reload. */
+int waka_pool_instance_at(const WakaComponentPool* pool, WakaSchemaId s, size_t index, WakaOwnerId* owner, WakaGuid* guid);
 
 /* Canonical SAGEBIN1-aligned IFF serialization (SCHM / optional META / STRS / DATA / CHKS).
  * Instances sorted canonically by 128-bit WakaGuid (hi, lo); runtime owner IDs stripped.

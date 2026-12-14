@@ -994,13 +994,16 @@ int generateImpl(const WakaBindInput* inputs, size_t inputCount, WakaBindOutput*
         else if (bt == "vec4") dig << "export type vec4 = { x: number, y: number, z: number, w: number }\n";
         else if (bt == "quat") dig << "export type quat = { x: number, y: number, z: number, w: number }\n";
         else if (bt == "Entity") dig << "export type Entity = { __entity: number }\n";
-        else if (bt == "EntityRef") dig << "export type EntityRef = { read guid_lo: number, read guid_hi: number }\n";
-        else if (bt == "Guid") dig << "export type Guid = { read guid_lo: number, read guid_hi: number }\n";
-        else if (bt == "AssetRef") dig << "export type AssetRef = { read guid: string, read guid_lo: number, read guid_hi: number, read kind: string }\n";
+        else if (bt == "EntityRef") dig << "export type EntityRef = { guid_lo: number, guid_hi: number }\n";
+        else if (bt == "Guid") dig << "export type Guid = { guid_lo: number, guid_hi: number }\n";
         else if (isAssetBuiltin(bt)) {
-            std::string lk = bt;
-            for (char& c : lk) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-            dig << "export type " << bt << " = { read guid: string, read guid_lo: number, read guid_hi: number, read kind: " << jsonQuote(lk) << " }\n";
+            if (bt == "AssetRef") {
+                dig << "export type AssetRef = { guid: string, guid_lo: number, guid_hi: number, kind: string }\n";
+            } else {
+                std::string lower = bt;
+                for (char& ch : lower) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+                dig << "export type " << bt << " = { guid: string, guid_lo: number, guid_hi: number, kind: " << jsonQuote(lower) << " }\n";
+            }
         }
     }
     for (const auto& [tname, td] : customTypes) {

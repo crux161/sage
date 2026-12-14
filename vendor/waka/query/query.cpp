@@ -7,6 +7,7 @@
 #include "Luau/Frontend.h"
 #include "Luau/FileResolver.h"
 #include "Luau/BuiltinDefinitions.h"
+#include "Luau/TypeFunction.h"
 #include "Luau/Error.h"
 #include "Luau/Compiler.h"
 #include "Luau/BytecodeBuilder.h"
@@ -91,6 +92,71 @@ struct Calls : Luau::AstVisitor {
 };
 void put32(std::string& out,uint32_t value){for(unsigned i=0;i<4;++i)out+=char(value>>(8*i));}
 void put64(std::string& out,uint64_t value){for(unsigned i=0;i<8;++i)out+=char(value>>(8*i));}
+
+Luau::TypeFunctionReductionResult<Luau::TypeId> wakaFlatTypeFunction(
+    Luau::TypeId,
+    const std::vector<Luau::TypeId>& typeParams,
+    const std::vector<Luau::TypePackId>& packParams,
+    Luau::NotNull<Luau::TypeFunctionContext> ctx)
+{
+    if (typeParams.size() != 1 || !packParams.empty())
+        return {std::nullopt, Luau::Reduction::Erroneous, {}, {}};
+    Luau::TypeId root = Luau::follow(typeParams[0]);
+    if (Luau::isPending(root, ctx->solver) && !Luau::is<Luau::TableType>(root) && !Luau::is<Luau::MetatableType>(root))
+        return {std::nullopt, Luau::Reduction::MaybeOk, {root}, {}};
+
+    Luau::TableType::Props props;
+    std::set<Luau::TypeId> visited;
+    std::vector<Luau::TypeId> blocked;
+    std::function<void(Luau::TypeId)> merge = [&](Luau::TypeId ty) {
+        ty = Luau::follow(ty);
+        if (Luau::isPending(ty, ctx->solver) && !Luau::is<Luau::TableType>(ty) && !Luau::is<Luau::MetatableType>(ty)) {
+            blocked.push_back(ty);
+            return;
+        }
+        if (!visited.insert(ty).second) return;
+        const Luau::TableType* tbl = nullptr;
+        if (auto* mt = Luau::get<Luau::MetatableType>(ty)) {
+            if (auto* mtTbl = Luau::get<Luau::TableType>(Luau::follow(mt->metatable))) {
+                auto it = mtTbl->props.find("__index");
+                if (it != mtTbl->props.end() && it->second.readTy) merge(*it->second.readTy);
+            }
+            tbl = Luau::get<Luau::TableType>(Luau::follow(mt->table));
+        } else {
+            tbl = Luau::get<Luau::TableType>(ty);
+        }
+        if (!tbl) return;
+        for (const auto& [name, prop] : tbl->props) {
+            if (prop.readTy) {
+                Luau::TypeId rty = Luau::follow(*prop.readTy);
+                if (Luau::isPending(rty, ctx->solver)) {
+                    blocked.push_back(rty);
+                    continue;
+                }
+                if (auto* ft = Luau::get<Luau::FunctionType>(rty)) {
+                    auto [head, tail] = Luau::flatten(ft->argTypes);
+                    if (!head.empty()) {
+                        std::vector<Luau::TypeId> newHead = head;
+                        newHead[0] = ctx->builtins->anyType;
+                        Luau::TypePackId newArgs = ctx->arena->addTypePack(Luau::TypePack{std::move(newHead), tail});
+                        Luau::FunctionType copyFn = *ft;
+                        copyFn.argTypes = newArgs;
+                        Luau::TypeId widened = ctx->arena->addType(std::move(copyFn));
+                        props[name] = Luau::Property::readonly(widened);
+                        continue;
+                    }
+                }
+            }
+            props[name] = prop;
+        }
+    };
+    merge(root);
+    if (!blocked.empty())
+        return {std::nullopt, Luau::Reduction::MaybeOk, std::move(blocked), {}};
+    Luau::TypeId out = ctx->arena->addType(Luau::TableType{std::move(props), std::nullopt, ctx->scope->level, Luau::TableState::Sealed});
+    return {out, Luau::Reduction::MaybeOk, {}, {}};
+}
+const Luau::TypeFunction kWakaFlatFunc{"__waka_flat", wakaFlatTypeFunction};
 }
 struct WakaQuery {
     WakaFileProvider provider;
@@ -104,23 +170,45 @@ struct WakaQuery {
     uint32_t flags=0;
     void error(const char* code,const char* rule,const std::string& path,Luau::Location location,const std::string& message,const char* note="")
     {diagnostics.push_back({code,rule,path,message,note,location});}
+    bool probeReadable(const std::string& p)const
+    {
+        const char* b=nullptr;size_t len=0;
+        return provider.read(provider.user,p.c_str(),&b,&len)==0;
+    }
     std::string resolve(const std::string& from,const std::string& name)
     {
         if(name.empty())return {};
         if(name[0]=='@'){auto it=aliases.find(name);return it==aliases.end()?std::string():it->second;}
         if(name.compare(0,2,"./")&&name.compare(0,3,"../"))return {};
         size_t slash=from.rfind('/');std::string path=normalize((slash==std::string::npos?"":from.substr(0,slash+1))+name);
-        if(!path.empty()&&!suffix(path,".waka")&&!suffix(path,".luau")&&!suffix(path,".lua"))path+=".waka";
-        return path;
+        if(path.empty())return {};
+        if(suffix(path,".waka")||suffix(path,".luau")||suffix(path,".lua"))return path;
+        if(isPackagePath(from)){
+            for(const char* ext:{".luau","/init.luau",".lua","/init.lua",".waka"}){
+                std::string cand=path+ext;
+                if(probeReadable(cand))return cand;
+            }
+            return path+".luau";
+        }
+        for(const char* ext:{".waka",".luau","/init.luau",".lua","/init.lua"}){
+            std::string cand=path+ext;
+            if(probeReadable(cand))return cand;
+        }
+        return path+".waka";
     }
     bool isPackagePath(const std::string& path)const
     {return (flags&4)!=0||suffix(path,".luau")||suffix(path,".lua");}
     void load(const std::string& path,const std::string& from,Luau::Location loc,unsigned depth,bool fromPackage=false)
     {
-        if(fromPackage&&!(flags&4)&&suffix(path,".waka")){error("W3002","W-S5.2-2",from,loc,"Package module cannot require a Waka dialect module");return;}
-        if(colors[path]==1){error("W3003","W-S5.2-3",from,loc,"Module cycle reaches "+path);return;}
+        bool isDigest=suffix(path,".digest.waka");
+        bool pkg=!isDigest&&(fromPackage||isPackagePath(path));
+        if(fromPackage&&!(flags&4)&&suffix(path,".waka")&&!isDigest){error("W3002","W-S5.2-2",from,loc,"Package module cannot require a Waka dialect module");return;}
+        if(colors[path]==1){
+            if(pkg)return; /* Pure-Luau packages (e.g. react-reconciler) use function-body lazy requires */
+            error("W3003","W-S5.2-3",from,loc,"Module cycle reaches "+path);return;
+        }
         if(colors[path]==2)return;
-        if(depth>64||sources.size()>=256){error("W3005","W-S5.2-4",from,loc,"Module graph limit exceeded");return;}
+        if(depth>64||sources.size()>=512){error("W3005","W-S5.2-4",from,loc,"Module graph limit exceeded");return;}
         colors[path]=1;
         const char* bytes=nullptr;size_t length=0;
         if(provider.read(provider.user,path.c_str(),&bytes,&length)||(!bytes&&length)){
@@ -129,7 +217,6 @@ struct WakaQuery {
         if(length>1024*1024){error("W3005","W-S5.2-4",path,{},"Source exceeds 1 MiB");colors[path]=2;return;}
         auto input=std::make_unique<Source>();input->text.assign(bytes?bytes:"",length);
         if(!utf8(input->text)){error("W1002","W-S4.1-2",path,{},"Source must be UTF-8 without NUL bytes");colors[path]=2;return;}
-        bool pkg=fromPackage||isPackagePath(path);
         input->packageMode=pkg;
         Luau::ParseOptions options;options.allowDeclarationSyntax=suffix(path,".digest.waka");
         options.wakaSyntax=!pkg;
@@ -189,14 +276,15 @@ struct WakaQuery {
         explicit Config(const WakaQuery& q):query(q){
             normal.mode=Luau::Mode::Strict;normal.parseOptions.wakaSyntax=true;
             digest=normal;digest.parseOptions.allowDeclarationSyntax=true;
-            package.mode=Luau::Mode::Strict;package.parseOptions.wakaSyntax=false;
+            package.mode=Luau::Mode::Nonstrict;package.parseOptions.wakaSyntax=false;
         }
         const Luau::Config& getConfig(const Luau::ModuleName& path,const Luau::TypeCheckLimits&)const override
         {
+            if(suffix(path,".digest.waka"))return digest;
             auto it=query.sources.find(path);
             if(it!=query.sources.end()&&it->second->packageMode)return package;
             if(query.isPackagePath(path))return package;
-            return suffix(path,".digest.waka")?digest:normal;
+            return normal;
         }
     };
     void pack(const std::string& entry,const std::string& code)
@@ -215,6 +303,7 @@ struct WakaQuery {
         chunks.push_back({"EFFX",d?d->effects:"[]"});
         if(!(flags&2))chunks.push_back({"DBUG","{\"version\":1,\"path\":"+quote(entry)+",\"source_sha256\":"+quote(hash(source))+",\"mappings\":"+(d?d->mappings:"[]")+"}"});
         chunks.push_back({"DEPS",deps});
+        if(!(flags&2))chunks.push_back({"FNHS",d?d->fnhs:"[]"});
         container="SAGEWAK1";put32(container,1);put32(container,uint32_t(chunks.size()));
         size_t offset=16+chunks.size()*24;
         for(const auto& chunk:chunks){container+=chunk.first;put32(container,0);put64(container,offset);put64(container,chunk.second.size());offset+=chunk.second.size();}
@@ -228,18 +317,25 @@ struct WakaQuery {
         load(entry,entry,{},0,false);
         if(diagnostics.empty()&&!(flags&4)){
             std::vector<waka::dialect::Module> modules;
-            for(const auto& source:sources)modules.push_back({source.first,source.second->parsed.root,source.second->packageMode});
+            for(const auto& source:sources)modules.push_back({source.first,source.second->parsed.root,source.second->packageMode,&source.second->text});
             dialect=waka::dialect::analyze(modules,[&](const auto& from,const auto& name){return resolve(from,name);});
             for(const auto& module:dialect)for(const auto& issue:module.second.issues)
                 error(issue.code.c_str(),issue.rule.c_str(),module.first,issue.location,issue.message,issue.note.c_str());
         }
         if(diagnostics.empty()){
             Files files(*this);Config config(*this);
-            Luau::Frontend frontend(Luau::SolverMode::New,&files,&config);
+            bool useOldSolver=(flags&4)&&!suffix(entry,".digest.waka");
+            Luau::Frontend frontend(useOldSolver?Luau::SolverMode::Old:Luau::SolverMode::New,&files,&config);
             Luau::registerBuiltinGlobals(frontend,frontend.globals);
             for(const char* excluded:{"io","os","debug","loadstring","getfenv","setfenv","_G"})
                 frontend.globals.globalScope->bindings.erase(frontend.globals.globalNames.names->getOrAdd(excluded));
             if(!(flags&4)){
+                {
+                    Luau::TypeId gt = frontend.globals.globalTypes.addType(Luau::GenericType{"T", Luau::Polarity::Negative});
+                    Luau::GenericTypeDefinition gd{gt};
+                    frontend.globals.globalScope->exportedTypeBindings["__waka_flat"] =
+                        Luau::TypeFun{{gd}, frontend.globals.globalTypes.addType(Luau::TypeFunctionInstanceType{Luau::NotNull{&kWakaFlatFunc}, {gt}, {}})};
+                }
                 const char* declarations=
                     "declare __waka_try: <A..., R...>((A...) -> R..., A...) -> (boolean, R...)\n"
                     "declare __waka_sync: ({(...any) -> ...any}, ...any) -> ()\n"
@@ -250,7 +346,7 @@ struct WakaQuery {
                     "declare __waka_scope_run: <A..., R...>((A...) -> R..., A...) -> R...\n"
                     "declare __waka_scope_enter: () -> any\n"
                     "declare __waka_scope_exit: <R...>(any, R...) -> R...\n"
-                    "declare __waka_component: <T>(T, string) -> T\n"
+                    "declare __waka_component: (<T>(T, string) -> T) & (<T, B>(T, string, B) -> setmetatable<T, { __index: __waka_flat<B> }>)\n"
                     "declare __waka_field: <T>(T, boolean, ...any) -> T\n"
                     "declare fail: () -> never\n"
                     "export type WakaMap = {\n"
@@ -272,9 +368,20 @@ struct WakaQuery {
                     "    len: (WakaArray) -> number,\n"
                     "    clear: (WakaArray) -> (),\n"
                     "}\n"
-                    "declare waka: { Map: { new: () -> WakaMap }, Array: { new: () -> WakaArray } }\n";
+                    "declare waka: { Map: { new: () -> WakaMap }, Array: { new: () -> WakaArray }, is_a: (any, any) -> boolean }\n";
                 if(!frontend.loadDefinitionFile(frontend.globals,frontend.globals.globalScope,declarations,"waka-runtime-v1",false).success)
                     throw std::runtime_error("Invalid runtime type declarations");
+            } else {
+                /* Sandboxed deterministic package-mode shim declarations (U0, DR-W-0014/DR-W-0015).
+                 * Never declares io, os.execute, loadstring, getfenv, or setfenv. */
+                const char* pkgDecls=
+                    "declare os: { clock: () -> number }\n"
+                    "declare debug: { info: (...any) -> ...any, traceback: (...any) -> string, profilebegin: (string) -> (), profileend: () -> () }\n"
+                    "declare task: { defer: (...any) -> any, delay: (number, ...any) -> any, spawn: (...any) -> any, cancel: (any) -> (), spawn_fiber: (...any) -> number, cancel_fiber: (number) -> () }\n"
+                    "declare warn: (...any) -> ()\n"
+                    "declare _G: { [string]: any }\n";
+                if(!frontend.loadDefinitionFile(frontend.globals,frontend.globals.globalScope,pkgDecls,"waka-package-shims-v1",false).success)
+                    throw std::runtime_error("Invalid package shim declarations");
             }
             Luau::freeze(frontend.globals.globalTypes);
             const auto checked=frontend.check(entry);
@@ -316,6 +423,19 @@ extern "C" WAKA_API WakaQuery* waka_query_create(const WakaFileProvider* provide
     });return query;
 }
 extern "C" WAKA_API void waka_query_destroy(WakaQuery* query){delete query;}
+extern "C" WAKA_API int waka_query_add_alias(WakaQuery* query,const char* alias,const char* virtual_path,WakaDiagnostic* d)
+{
+    int status=3;
+    waka::guard(d,[&]{
+        if(!query||!alias||alias[0]!='@'||!virtual_path||!virtual_path[0]){status=2;return waka::diagnostic(d,2,"Invalid alias arguments");}
+        auto norm=normalize(virtual_path);
+        if(norm.empty()){status=2;return waka::diagnostic(d,2,"Invalid alias virtual path");}
+        query->aliases[alias]=norm;
+        status=0;
+        return waka::diagnostic(d,0,"");
+    });
+    return status;
+}
 namespace {
 int request(WakaQuery* query,const char* path,uint32_t flags,bool build,WakaQueryResult* result,WakaDiagnostic* d)
 {

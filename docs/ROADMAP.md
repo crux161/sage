@@ -2307,7 +2307,7 @@ not claims that Lab already implements them.
 | Procedural environments | Runtime procedural examples are not a complete terrain/foliage/road/biome authoring pipeline | S7; M44 |
 | AI | Navmesh/A*, local avoidance, utility behavior and traffic exist; current population caps include 64 pedestrians and 32 vehicles | M49 |
 | Audio | Streaming, spatial panning, occlusion, reverb and musical timing exist; authorable DSP, spatial output options and dialogue workflow need upgrades | M50 |
-| Runtime UI | Current HUD uses an ASCII atlas and a 128-widget cap; Unicode shaping, IME, localization, accessibility and large menus are separate requirements | M51 |
+| Runtime UI | M11 HUD (`sage_ui`) upgraded in **Ω17** (pre-U1 gate) with retained tree, built-in pure-C99 flexbox layout, clipping/scrolling, configurable widget cap, focus navigation, and queued events; Unicode shaping, IME, localization and accessibility drop in under the same seam in M51 | Ω17 → M51 |
 | Cinematics | Timeline/checkpoints exist; camera/post work is planned, but editing, capture, interchange and robust export need production workflows | M23; M52 |
 | Team authoring | Lab E0–E6 and S0–S6 establish the editor/SDK path; version-control workflows, resilient transactions and domain-specific debuggers are additional work | M53 |
 | Diagnostics and QA | CTests, CPU traces, reference images, SDK smoke and boundary checks exist; broad device labs, integrated traces, stress and fault testing are not established | M31 |
@@ -2905,12 +2905,31 @@ qualification remain open. Exact revisions, checks and artifact hashes are in
 > Per `DR-W-0016`, the runtime (`Luau.VM`, `Luau.Common`, `waka_rt`, `sage_waka`)
 > remains strictly exception-free (`-fno-exceptions -fno-rtti`,
 > `LUA_USE_LONGJMP=1`, `-ffp-contract=off`). Desktop-only compiler/analyzer
-> targets (`libsage_waka_shared`, `fude`) may use `-fexceptions` behind guarded
-> C99 APIs and never link into shipping bytecode-only or cross-built runtime
-> profiles. KUMO development integration is nonblocking; qualification claims
-> remain limited to recorded evidence. M11 `sage_script` remains supported
-> alongside `sage_waka` until adoption sign-off and parity retirement are
-> completed.
+> targets (`libsage_waka_shared`, `fude`, `waka-lsp`) may use `-fexceptions`
+> behind guarded C99 APIs and never link into shipping bytecode-only or
+> cross-built runtime profiles. KUMO development integration is nonblocking;
+> qualification claims remain limited to recorded evidence. M11 `sage_script`
+> remains supported alongside `sage_waka` until adoption sign-off and parity
+> retirement are completed.
+>
+> **SAGE-side Waka integration update (2026-12-13):** `vendor/waka/` is synced
+> to Waka v1.0.0 (W0–W9 including W8b component inheritance). `sage_waka.h` /
+> `sage_waka.c` provide host ops, `SAGE_PHASE_FIXED_UPDATE` stepping, W7 hot
+> reload (`sage_waka_reload`) and VM snapshots (`sage_waka_vm_snapshot` /
+> `sage_waka_vm_restore`), W8 profiling stats and debug hooks (`sage_waka_get_stats`,
+> `sage_waka_debug_*`), and W8b inheritance queries (`sage_waka_schema_is_derived_from`).
+> First-party `.wakabind` adapters (`bindings/*.wakabind`) now expose 34 functions
+> across 11 modules including expanded `sage.audio` adaptive music/stem APIs
+> (`music_set_tempo`, `music_start`, `music_pause`, `music_bar`, `music_beat`,
+> `music_beat_fraction`, `stem_fade`, `stem_fade_quantized`, `stinger_queue`,
+> `parameter_fade`, `bus_fade`). The versioned SDK zip ships `libsage_waka.a`,
+> `libsage_waka_shared.dylib`, `bin/fude`, `bin/waka-lsp`, `sage.digest.waka`,
+> `sage.symbols.json`, and `waka_abi_version` / `waka_language_version` /
+> `luau_bytecode_min..max` metadata in `sage-sdk.json`. Verified locally on
+> macOS arm64 via `sage_waka_test`, `sage_scene_test`, `sage_player_test`,
+> `sage_audio_test`, `sage_boundary_check`, and `sage_sdk_smoke_test`. Typed
+> graph assets, `SageSimState`/`sage_replay` wiring (Ω12), `sage_asset` reload
+> watcher chaining (Ω13), Lab companion work, and hosted CI sign-off remain open.
 
 - [ ] Decide and document the supported scripting-language direction:
   Waka adoption record ([DR-W-0001-waka-adoption.md](decisions/DR-W-0001-waka-adoption.md))
@@ -3180,6 +3199,8 @@ stress. No callback stall is concealed by a successful offline render.
 ### M51 — Game UI, Internationalization & Accessibility
 
 **Dependencies:** M34–M37; Lab may share services but owns its own UI.
+
+**Pre-U1 Ω17 alignment (2026-12-13, `DR-W-0019`):** `sage_ui` gains a retained parent/child tree, configurable widget cap, built-in pure-C99 two-pass flexbox layout solver, container clipping/scrolling, `Toggle`/`Slider` primitives, keyboard/pointer focus navigation, FIFO queued events (zero re-entry), and `.wakabind` host bindings in **Ω17** so `waka/react-ui` (U1) and `waka/ui-kit` ship on real layout and focus semantics. M51 upgrades Unicode/BiDi shaping, localization, IME, and platform accessibility directly underneath this same `sage_ui` widget seam.
 
 - [ ] Unicode text shaping, bidirectional layout, font fallback, grapheme-aware
   editing, line breaking and IME; localization keys, plurals, locale formatting,

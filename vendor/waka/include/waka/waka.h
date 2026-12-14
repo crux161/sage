@@ -148,11 +148,130 @@ struct WakaComponentPool* waka_vm_pool(WakaVm*);
 /* W6 transaction introspection (see include/waka/transaction.h for the core API). */
 struct WakaTx* waka_vm_tx(WakaVm*);
 size_t waka_vm_tx_depth(const WakaVm*);
+
+/* W7.3 Tier A snapshots (SEED §9). Snapshot captures committed component/var
+ * state (the W4 pool image) plus the host tick; it requires a tick boundary
+ * (empty undo log/deferred queue). Restore reinstates the pool image and resets
+ * transient script state (fibers cancelled with defer, groups/events/transaction
+ * cleared); modules, bindings and fixed hooks persist so the host can re-simulate
+ * forward deterministically. Fibers are not serialized (Tier B is out of contract).
+ * Buffers are host-allocated; release with waka_vm_free_buffer. */
+int waka_vm_snapshot(WakaVm*, unsigned char** out_bytes, size_t* out_size);
+int waka_vm_restore(WakaVm*, const void* bytes, size_t size);
+void waka_vm_free_buffer(WakaVm*, void* buf, size_t size);
+uint64_t waka_vm_snapshot_tick(const void* bytes, size_t size);
+
+/* W7.1/W7.2 hot reload (SEED §10). Reloads a module from a new container at a tick
+ * boundary: migrates the component schema (field add/remove/type-change via
+ * @migrate), cancels running fibers of changed functions (their defer runs), loads
+ * the new code, and restarts lifecycle via on_reload (or on_spawn). Rejection
+ * (drift, or a type change without @migrate) keeps the old code running. */
+typedef struct WakaReloadReport {
+    uint32_t abi_version, struct_size;
+    int rejected; /* 0 accepted, 1 rejected */
+    size_t cancelled_fibers;
+    size_t restarted_owners;
+    size_t added_fields, removed_fields, migrated_fields, affected_instances;
+    char message[256];
+} WakaReloadReport;
+int waka_vm_reload(WakaVm*, const char* module_name, const void* new_container, size_t new_size,
+    const WakaContainerPolicy*, WakaReloadReport* report, char* error, size_t error_size);
 int waka_vm_attach_component(WakaVm*, const char* schema_name, WakaOwnerId owner, uint64_t guid_lo, uint64_t guid_hi);
 int waka_vm_detach_component(WakaVm*, const char* schema_name, WakaOwnerId owner);
 WakaFiberId waka_vm_spawn_component(WakaVm*, WakaOwnerId owner, const char* module_name, const char* schema_name, const char* fn_name, char* error, size_t error_size);
 int waka_vm_call_component(WakaVm*, WakaOwnerId owner, const char* module_name, const char* schema_name, const char* fn_name, char* error, size_t error_size);
 int waka_vm_register_component_fixed(WakaVm*, WakaOwnerId owner, const char* module_name, const char* schema_name, const char* on_fixed_fn);
+
+/* W8.4 profiling & budget counters (SEED §12, consumed by E4 fiber view and Pulse). */
+typedef struct WakaVmStats {
+    uint32_t abi_version, struct_size;
+    uint64_t total_steps;
+    uint64_t total_instructions;
+    uint32_t last_step_instructions;
+    uint32_t max_instructions_per_step;
+    uint64_t native_calls;
+    uint64_t rollbacks;
+    uint64_t reloads;
+    size_t active_fibers;
+    size_t peak_fibers;
+    size_t memory_bytes;
+    size_t memory_cap;
+} WakaVmStats;
+int waka_vm_get_stats(const WakaVm*, WakaVmStats* out_stats);
+
+/* W8.2 / W8.3 runtime debug hooks (pure C11, zero overhead when detached).
+ * Powers the M36 / Ω14 DAP-compatible debug protocol (breakpoints, conditional
+ * breakpoints, step in/over/out, fiber-aware stacks, locals, watches, eval). */
+typedef enum WakaDebugEventKind {
+    WAKA_DBG_EVENT_BREAKPOINT = 1,
+    WAKA_DBG_EVENT_STEP = 2,
+    WAKA_DBG_EVENT_PAUSE = 3
+} WakaDebugEventKind;
+
+typedef enum WakaDebugAction {
+    WAKA_DBG_CONTINUE = 0,
+    WAKA_DBG_STEP_IN = 1,
+    WAKA_DBG_STEP_OVER = 2,
+    WAKA_DBG_STEP_OUT = 3
+} WakaDebugAction;
+
+typedef struct WakaDebugFrame {
+    int level;
+    char function_name[64];
+    char source_path[128];
+    int line;
+    int generated_line;
+} WakaDebugFrame;
+
+typedef struct WakaDebugVar {
+    char name[64];
+    char type[24];
+    char value[128];
+} WakaDebugVar;
+
+typedef struct WakaDebugStopInfo {
+    WakaDebugEventKind kind;
+    uint32_t breakpoint_id;
+    WakaFiberId fiber_id;
+    WakaOwnerId owner;
+    char source_path[128];
+    int line;
+    char function_name[64];
+} WakaDebugStopInfo;
+
+typedef WakaDebugAction (*WakaDebugHandlerFn)(WakaVm* vm, const WakaDebugStopInfo* stop, void* user);
+
+int waka_vm_debug_attach(WakaVm*, WakaDebugHandlerFn handler, void* user);
+void waka_vm_debug_detach(WakaVm*);
+uint32_t waka_vm_debug_add_breakpoint(WakaVm*, const char* source_path, int line, const char* condition);
+int waka_vm_debug_remove_breakpoint(WakaVm*, uint32_t bp_id);
+void waka_vm_debug_clear_breakpoints(WakaVm*);
+int waka_vm_debug_pause(WakaVm*);
+int waka_vm_debug_source_map(const WakaVm*, const char* module_name, int generated_line, char* out_path, size_t path_cap, int* out_line);
+size_t waka_vm_debug_stack(WakaVm*, WakaFiberId fiber_id, WakaDebugFrame* out_frames, size_t capacity);
+size_t waka_vm_debug_locals(WakaVm*, WakaFiberId fiber_id, int frame_level, WakaDebugVar* out_vars, size_t capacity);
+int waka_vm_debug_eval(WakaVm*, WakaFiberId fiber_id, int frame_level, const char* expr, char* out_val, size_t val_cap);
+
+/* ---------- U0: Deterministic package shims & lazy module loader ---------- */
+
+/* Installs strictly sandboxed, deterministic shims for pure-Luau packages
+ * (tick-clock os.clock, safe debug.info/traceback/profile*, deterministic task.*,
+ * warn, and read-only _G feature flags). Never restores real OS/IO/debug/_G globals. */
+int waka_vm_install_package_shims(WakaVm*);
+
+/* Flushes all ready deterministic package tasks (task.defer / task.delay whose
+ * wake tick <= current tick) at the current commit boundary. Returns 0 on success. */
+int waka_vm_flush_package_tasks(WakaVm*, char* error, size_t error_size);
+
+/* Registers an @alias -> canonical module path mapping for runtime require(). */
+int waka_vm_add_module_alias(WakaVm*, const char* alias, const char* target_path);
+
+/* Validates and registers a SAGEWAK1 package container for lazy on-demand require().
+ * Does not execute module top-level code until first require(). Returns 0 on success. */
+int waka_vm_register_module_container(WakaVm*, const char* module_name,
+                                      const void* data, size_t size,
+                                      const WakaContainerPolicy* policy,
+                                      char* error, size_t error_size);
 
 #ifdef __cplusplus
 }

@@ -1,6 +1,6 @@
 {
     global: waka_host_compile; waka_host_analyze; waka_host_free;
-            waka_query_create; waka_query_destroy; waka_query_check; waka_query_build;
+            waka_query_create; waka_query_destroy; waka_query_add_alias; waka_query_check; waka_query_build;
             waka_bind_generate; waka_bind_output_free;
             waka_assets_generate_digest; waka_assets_output_free;
     local: *;

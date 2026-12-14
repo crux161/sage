@@ -35,6 +35,7 @@ set(_pack_cli "@SAGE_SDK_PACK_CLI_REL@")
 set(_author_dylib "@SAGE_SDK_AUTHOR_DYLIB_REL@")
 set(_waka_dylib "@SAGE_SDK_WAKA_DYLIB_REL@")
 set(_fude_cli "@SAGE_SDK_FUDE_CLI_REL@")
+set(_waka_lsp_cli "@SAGE_SDK_WAKA_LSP_CLI_REL@")
 set(_has_metal_rt "@SAGE_SDK_HAS_METAL_RT@")
 set(_has_vibrant "@SAGE_SDK_HAS_VIBRANT_BOOL@")
 set(_has_waka "@SAGE_SDK_HAS_WAKA_BOOL@")
@@ -61,6 +62,7 @@ string(CONCAT _json
 "    \"author_dylib\": \"${_author_dylib}\",\n"
 "    \"waka_dylib\": \"${_waka_dylib}\",\n"
 "    \"fude_cli\": \"${_fude_cli}\",\n"
+"    \"waka_lsp_cli\": \"${_waka_lsp_cli}\",\n"
 "    \"waka_sage_digest\": \"share/sage/digests/sage.digest.waka\",\n"
 "    \"waka_sage_symbols\": \"share/sage/digests/sage.symbols.json\",\n"
 "    \"cmake_config\": \"lib/cmake/SAGE/SAGEConfig.cmake\"\n"
@@ -91,6 +93,10 @@ string(CONCAT _json
 "    \"has_author\": true,\n"
 "    \"author_abi_version\": 1,\n"
 "    \"has_waka\": ${_has_waka},\n"
+"    \"waka_abi_version\": 1,\n"
+"    \"waka_language_version\": \"1.0.0\",\n"
+"    \"luau_bytecode_min\": 3,\n"
+"    \"luau_bytecode_max\": 14,\n"
 "    \"script_container\": \"SAGEWAK1\",\n"
 "    \"script_asset_type\": 15,\n"
 "    \"waka_query_abi\": 1,\n"
