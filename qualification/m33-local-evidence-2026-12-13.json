@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-13",
+  "milestone": "M33",
+  "baseline_revision": "3c73b5108456d1be43988baac8c267353f16f7e8",
+  "source_clean": true,
+  "branch": "codex/m33-render-graph",
+  "host": {
+    "os": "macOS-27.0-arm64-arm-64bit-Mach-O",
+    "machine": "arm64"
+  },
+  "build": {
+    "schema_version": 1,
+    "git_sha": "3c73b5108456",
+    "target": "arm64-apple-darwin",
+    "compiler": "clang 21.0.0 (clang-2100.3.34.2)",
+    "sanitizer": "none",
+    "engine_version": "0.14.0",
+    "physics_backend": "jolt"
+  },
+  "feature_scope": "Bounded C99 graph, Ink and native Vulkan fixtures, resource lifetimes; no engine-wide production qualification.",
+  "clean_capture": {
+    "directory": "/Users/crux/.codex/worktrees/m33-render-graph/sage/build/m33-qualification",
+    "report_sha256": "beb15d2bf6b07f05e4b10fc450023e0da39372c68a11cc02decc617dc3958015",
+    "artifact_index_sha256": "daf461b562b95a7388764b14e51435750fb95c2b9bd4ab79be768792fc78c207",
+    "tests_passed": 64,
+    "tests_failed": {
+      "sage_m22_test": "relative performance assertion"
+    },
+    "failures": [
+      "host CTest suite"
+    ],
+    "validated_feature_platforms": 42,
+    "unverified_feature_platforms": 212
+  },
+  "checks": {
+    "native_vulkan_validation": "passed, synchronization validation enabled; zero VUID/synchronization errors",
+    "ink": "passed",
+    "asan_ubsan": "passed Ink and native Vulkan; Darwin LeakSanitizer unavailable, detect_leaks=0",
+    "thread_sanitizer": "passed, including independent-device graph ID construction",
+    "sdk": "zip, external CMake consumer and dlopen symbols passed",
+    "kumo": "NIMBUS aarch64-unknown-kumo cross-compile passed; execution unverified"
+  },
+  "native_fixture": {
+    "schema_version": 1,
+    "backend": "vulkan",
+    "vendor_id": 4203,
+    "device_id": 100,
+    "driver_version_raw": 109060195,
+    "frames": 40,
+    "warm_samples": 36,
+    "cpu_submit_mean_ms": 0.44375,
+    "cpu_submit_p95_ms": 0.618875,
+    "offscreen_includes_fence_wait": true,
+    "physical_object_bytes": 11312,
+    "driver_peak_commitment_bytes": 1124736,
+    "vk_allocation_calls_cumulative": 26,
+    "pixel_reference_identical": true
+  },
+  "native_reference_images_identical": true,
+  "transient_hiz_objects_reused": true,
+  "prior_development_capture": "65/65 tests passed in the parallel development run; retained separately from the failed clean serial performance gate.",
+  "performance_comparison": {
+    "note": "M22 assertion was not changed. Untouched main also fails after warmup. TAAU stayed approximately 2.2 ms in both trees; native timing varies. This does not establish a portable performance ordering.",
+    "baseline_tree": "/Users/crux/.codex/worktrees/m33-baseline/sage",
+    "runs": [
+      {
+        "round": 1,
+        "case": "baseline",
+        "revision": "458ab281e9860e18353890ff9be4f5021ce9a9a8",
+        "returncode": 0,
+        "taau_67_ms": 2.19,
+        "native_no_taa_ms": 2.209
+      },
+      {
+        "round": 1,
+        "case": "m33",
+        "revision": "3c73b5108456d1be43988baac8c267353f16f7e8",
+        "returncode": 1,
+        "taau_67_ms": 2.206,
+        "native_no_taa_ms": 1.917
+      },
+      {
+        "round": 2,
+        "case": "baseline",
+        "revision": "458ab281e9860e18353890ff9be4f5021ce9a9a8",
+        "returncode": 1,
+        "taau_67_ms": 2.21,
+        "native_no_taa_ms": 1.905
+      },
+      {
+        "round": 2,
+        "case": "m33",
+        "revision": "3c73b5108456d1be43988baac8c267353f16f7e8",
+        "returncode": 1,
+        "taau_67_ms": 2.218,
+        "native_no_taa_ms": 1.919
+      }
+    ]
+  },
+  "artifacts": {
+    "directory": "/Users/crux/.codex/worktrees/m33-render-graph/sage/build/m33-evidence",
+    "sha256": {
+      "native/metrics.json": "b8391f0309c755a579ebad756bbc3874d23028a096a969eb5defa84c04bcbeb2",
+      "native/trace.json": "ae4b12b5e7c83a6b085638517b1dea5c55a65696ac32bb1a74a5f075d96ce3d2",
+      "native/image.rgba": "e40796989b6e6e6c3b665ad7b86a5218537370b0dd8bd742b74884398a394fe4",
+      "native/reference.rgba": "e40796989b6e6e6c3b665ad7b86a5218537370b0dd8bd742b74884398a394fe4",
+      "native/graph.json": "4d2c5c575ff2a635c2b01d41991d5223ea334465cb3416f0f8b4c8c01a4fd698",
+      "validation/metrics.json": "d636a81ff9fd06160f3084e3f04eb3e1a4744c1770874a3c46cd4d08c604cde6",
+      "validation/trace.json": "4ddcc6921cc3cd721a63dbff1df4327f41f66cf93cc92ca93d39b30cbe98f18d",
+      "validation/image.rgba": "e40796989b6e6e6c3b665ad7b86a5218537370b0dd8bd742b74884398a394fe4",
+      "validation/reference.rgba": "e40796989b6e6e6c3b665ad7b86a5218537370b0dd8bd742b74884398a394fe4",
+      "validation/graph.json": "9d69cad6297a50d3b6d201a4676f5461000f31fd6f4f0d80644e7494a2435033",
+      "logs/asan_ink.log": "5cefdbbc531171d03d1b9a4f41222bbae2d2ad4a7cb662454aee9de7fe7ec50e",
+      "logs/asan_vulkan.log": "5ca43eb3e6da781dcabcfa030093fce06c50e787581f6bd75a14e3cfcf42d7d6",
+      "logs/tsan_independent_owners.log": "5cefdbbc531171d03d1b9a4f41222bbae2d2ad4a7cb662454aee9de7fe7ec50e",
+      "logs/kumo_compile.log": "727072be6cb379ddbe556be091afd0001f447f381b0df71e6664f075dfe60fef",
+      "logs/native_validation.log": "e7d17eb883cf29909865fad4d79ec5c80b5689e85ff14ed31157db6f14412d8e",
+      "logs/development_full_suite.log": "0d899acca0848a6c0eba33811dd790b9e4e42180d851c47d035c29a1bdf33572",
+      "logs/m22-baseline-round1.log": "e4cc17cb8abb5fff9159c1ae768d0892a3451632342131c7ea4e3cbe4eb6df4a",
+      "logs/m22-m33-round1.log": "79da25a1c7d62a8d8520634772126f6278c5bf9ba04da747648bce0abf69a3b2",
+      "logs/m22-baseline-round2.log": "437d57e8b0cde82f5867ff6aa20ee1432d7217142343048af37fc5757f50a4e3",
+      "logs/m22-m33-round2.log": "cddef23312a06110b0c4a57773e091407bf0235e813291aabbeb4ec5113eaa6b"
+    }
+  },
+  "worktree_audit": {
+    "stashes": "none found",
+    "reused": "M32 commit 9985dc8 from main, and the existing M45 graph contracts",
+    "untouched": [
+      "main UI/Waka changes",
+      "Claude M45 planning/mesh flag changes",
+      "Claude math-library changes"
+    ]
+  },
+  "remaining_gates": [
+    "Full sage_render3d frame migration",
+    "GL/other explicit backends and physical KUMO/REF_HIGH",
+    "Multi-queue/async-compute benefit evidence",
+    "Storage-image descriptors and image-memory suballocation",
+    "Native loss fault injection/recovery and complete driver residency accounting",
+    "M22 device/profile performance qualification",
+    "Remote CI execution/publication"
+  ]
+}

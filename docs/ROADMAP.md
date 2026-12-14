@@ -2786,6 +2786,21 @@ transfer-queue streaming. Native loss/recovery fault injection, physical KUMO/
 REF_HIGH, other compiler/OS/device runs and complete driver residency accounting
 remain separate qualification gates. See [M33 usage and limits](M33_RENDER_GRAPH.md).
 
+**Local qualification (2026-12-13, `3c73b5108456`):** clean-capture M33 Ink and
+native Vulkan fixtures pass; synchronization validation reports no VUID/hazard
+errors. ASan/UBSan pass Ink/Vulkan, TSan passes independent-device graph creation,
+and the installed SDK/zero-embed consumers and KUMO cross-build pass. The 32×32
+fixture uses 11,312 physical-object bytes and reports approximately 1.07 MiB of
+application-owned driver commitment at peak; CPU submission includes fence waits.
+
+The clean serial suite is **64/65**, with the unchanged M22 relative-speed assertion
+failing on this Mac (an earlier parallel development run was 65/65). A separate
+untouched-main checkout reproduces that failure after warmup: both trees measure
+about 2.2 ms for 67% TAAU, with native no-TAA ranging about 1.9–2.2 ms. The assertion
+has not been relaxed, and there is no global green qualification badge. Artifact
+hashes, exact revisions and both baseline rounds are recorded in
+[`qualification/m33-local-evidence-2026-12-13.json`](../qualification/m33-local-evidence-2026-12-13.json).
+
 ### M34 — Reproducible Content Builds, Reimport & Shared Caches
 
 **Dependencies:** S2/S4; M31/M32 for instrumentation and scheduling.
