@@ -535,6 +535,38 @@ static void free_mem(void *p, void *u) {
         std::free(p);
     }
 }
+static int identity_cursor() {
+    auto c = cfg();
+    auto doc = document();
+    auto *m = sage_scenes_create(&c, nullptr);
+    CHECK(m && reg(m) == SAGE_OK);
+    CHECK(sage_scenes_open(m, g(1), doc.data(), doc.size(), 1, nullptr) == SAGE_OK);
+    SageGuid previous{};
+    for (int cycle = 0; cycle < 4; ++cycle) {
+        SageSceneLease l{};
+        CHECK(sage_scenes_acquire(m, g(1), &l) == SAGE_OK);
+        auto *w = sage_scenes_world(m, l);
+        auto e = sage_ecs_entity_create(w);
+        CHECK(e != SAGE_NULL_ENTITY);
+        auto fresh = sage_ecs_entity_guid(w, e);
+        CHECK(!sage_guid_equal(previous, fresh));
+        previous = fresh;
+        CHECK(sage_ecs_entity_destroy(w, e) == SAGE_OK);
+        CHECK(sage_scenes_release(m, l) == SAGE_OK);
+        auto patch = pos(g(10), 9);
+        CHECK(sage_scenes_edit(m, g(1), &patch, 1, nullptr) == SAGE_OK);
+        CHECK(sage_scenes_undo(m, g(1)) == SAGE_OK);
+        CHECK(sage_scenes_unload(m, g(1)) == SAGE_OK);
+        uint8_t *b = nullptr;
+        size_t n = 0;
+        CHECK(sage_scenes_capture(m, nullptr, &b, &n) == SAGE_OK);
+        CHECK(sage_scenes_restore(m, b, n) == SAGE_OK);
+        sage_free(nullptr, b);
+        CHECK(sage_scenes_open(m, g(1), doc.data(), doc.size(), 1, nullptr) == SAGE_OK);
+    }
+    CHECK(sage_scenes_destroy(m) == SAGE_OK);
+    return 0;
+}
 static int allocation_failures() {
     auto doc = document();
     for (int fail = 0; fail < 100; fail++) {
@@ -629,6 +661,7 @@ int main(int argc, char **argv) {
     CHECK(argc == 2);
     CHECK(lifecycle() == 0);
     CHECK(saves(fs::path(argv[1]) / "m35-save-store") == 0);
+    CHECK(identity_cursor() == 0);
     CHECK(allocation_failures() == 0);
     std::puts("M35 scenes, reimport/undo, lifecycle, migration, transactional restore and "
               "power-loss recovery passed");

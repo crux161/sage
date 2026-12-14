@@ -17,7 +17,7 @@ headless service, not a completed scene editor or engine-wide production badge.
 | Authoring | Versioned JSON prefab libraries, variants, nested instance IDs and explicit field overrides. Commit these with source assets. |
 | Cooked scene | Checksummed `SAGEWRL1` typed records, loaded by `sage_scenes_open`. M34 packs them as `SAGE_ASSET_SCENE`. |
 | Existing scene | S3's self-describing `SAGEBIN1`/legacy scene formats continue through `sage_scene_serialize`/`deserialize` and the existing S6 player. They are not silently treated as managed-world documents. |
-| Persistent world state | `SAGEWSS1`: instance and source-asset GUIDs, normalized cooked defaults and sparse persistent deltas, including unloaded cells. No native entity generations or pointers. |
+| Persistent world state | `SAGEWSS1`: instance and source-asset GUIDs, normalized cooked defaults and sparse persistent deltas, including unloaded cells. Includes the versioned GUID-generator cursor so deleted runtime IDs are not reused after reload; no native entity generations or pointers. |
 | Saved game | `SAGESAV2`: a sequence-numbered collection of explicitly registered, versioned subsystem sections. A world-state participant is supplied. |
 | Replay/rollback | Existing S5 same-build ECS snapshots/replay APIs. Simulation clocks, registrations and runtime schedules do not become a disk save schema. |
 
@@ -149,7 +149,7 @@ new defaults. It does not modify the live world on a type, allocation, hierarchy
 missing-target failure. Conflicts identify the first entity/component/field.
 Explicit overrides survive even when equal to the old default. Direct ECS field
 changes made under a lease are captured against the normalized base on the next
-managed edit, unload or save. Runtime-only holes do not persist.
+managed edit, unload or save. Runtime-only holes do not persist. World replacement, undo and disk restore retain the identity-generator cursor; undo does not rewind it.
 
 `sage_scenes_edit` applies typed record batches transactionally. Entity/component
 tombstones persist removals. `RESET` clears an override at field, component or

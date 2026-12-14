@@ -99,6 +99,12 @@ int sage_ecs_world_is_advancing(const SageWorld* world);
 
 /* Persistent identity lookup (dense GUID <-> entity map). */
 SageGuid sage_ecs_entity_guid(const SageWorld* world, SageEntity entity);
+/* M35 durable identity cursor. Restoring this at a quiescent boundary prevents
+ * disk reload/reimport from reusing GUIDs of deleted runtime entities. This is
+ * identity-generator state, not a simulation/replay snapshot. */
+uint64_t sage_ecs_guid_rng_state(const SageWorld* world);
+SageResult sage_ecs_guid_rng_restore(SageWorld* world, uint64_t state);
+
 SageEntity sage_ecs_entity_find_by_guid(const SageWorld* world, SageGuid guid);
 
 /*

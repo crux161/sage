@@ -663,6 +663,17 @@ SageGuid sage_ecs_entity_guid(const SageWorld* world, SageEntity entity) {
     return world->entity_guids[SAGE_ENTITY_INDEX(entity)];
 }
 
+uint64_t sage_ecs_guid_rng_state(const SageWorld* world) {
+    return world ? world->guid_rng.state : 0u;
+}
+SageResult sage_ecs_guid_rng_restore(SageWorld* world, uint64_t state) {
+    if (!world) return SAGE_ERR_ARGUMENT;
+    if (world->stepping) return SAGE_ERR_BUSY;
+    world->guid_rng.state = state;
+    return SAGE_OK;
+}
+
+
 SageEntity sage_ecs_entity_find_by_guid(const SageWorld* world, SageGuid guid) {
     uint32_t index;
     if (!world || sage_guid_is_null(guid)) return SAGE_NULL_ENTITY;

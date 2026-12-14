@@ -28,7 +28,7 @@ typedef struct Slot {
     Doc base, delta;
     Doc *undo;
     uint32_t undo_n;
-    uint64_t epoch;
+    uint64_t epoch, rng_state;
     int persistent;
 } Slot;
 typedef struct Held {
@@ -71,9 +71,7 @@ static uint64_t new_cookie(void) {
 static uint32_t u32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
-static uint64_t u64(const uint8_t *p) {
-    return u32(p) | (uint64_t)u32(p + 4) << 32;
-}
+static uint64_t u64(const uint8_t *p) { return u32(p) | (uint64_t)u32(p + 4) << 32; }
 static void w32(uint8_t *p, uint32_t v) {
     uint32_t i;
     for (i = 0; i < 4; i++)
@@ -93,9 +91,7 @@ static void wguid(uint8_t *p, SageGuid g) {
     w64(p, g.lo);
     w64(p + 8, g.hi);
 }
-static int is(SageGuid g, uint32_t id) {
-    return sage_guid_equal(g, sage_scene_builtin(id));
-}
+static int is(SageGuid g, uint32_t id) { return sage_guid_equal(g, sage_scene_builtin(id)); }
 static int key(const void *aa, const void *bb) {
     const SageSceneRecord *a = (const SageSceneRecord *)aa, *b = (const SageSceneRecord *)bb;
     int c = sage_guid_compare(a->entity, b->entity);
@@ -149,9 +145,7 @@ static SageResult upsert(SageScenes *m, Doc *d, const SageSceneRecord *r) {
         qsort(d->r, d->n, sizeof(*d->r), key);
     return x;
 }
-static int builtin(SageGuid c) {
-    return is(c, SAGE_SCENE_TRANSFORM) || is(c, SAGE_SCENE_META);
-}
+static int builtin(SageGuid c) { return is(c, SAGE_SCENE_TRANSFORM) || is(c, SAGE_SCENE_META); }
 static Component *component(SageScenes *m, SageGuid c) {
     uint32_t i;
     for (i = 0; i < m->nc; i++)
@@ -938,6 +932,11 @@ SageResult sage_scenes_open(SageScenes *m, SageGuid id, const uint8_t *b, size_t
     r = build_world(m, &effective, &world);
     if (r != SAGE_OK)
         goto done;
+    if (!sage_guid_is_null(s->id))
+        s->rng_state = s->world ? sage_ecs_guid_rng_state(s->world) : s->rng_state;
+    else
+        s->rng_state = sage_ecs_guid_rng_state(world);
+    (void)sage_ecs_guid_rng_restore(world, s->rng_state);
     if (s->world)
         sage_ecs_world_destroy(s->world);
     drop(m, &s->base);
@@ -976,6 +975,7 @@ SageResult sage_scenes_unload(SageScenes *m, SageGuid id) {
     r = current_delta(m, s, &delta);
     if (r != SAGE_OK)
         return r;
+    s->rng_state = sage_ecs_guid_rng_state(s->world);
     sage_ecs_world_destroy(s->world);
     s->world = NULL;
     drop(m, &s->delta);
@@ -1137,6 +1137,8 @@ SageResult sage_scenes_edit(SageScenes *m, SageGuid id, const SageSceneRecord *p
     drop(m, &s->delta);
     s->delta = delta;
     memset(&delta, 0, sizeof(delta));
+    s->rng_state = s->world ? sage_ecs_guid_rng_state(s->world) : s->rng_state;
+    (void)sage_ecs_guid_rng_restore(world, s->rng_state);
     if (s->world) {
         sage_ecs_world_destroy(s->world);
         s->world = world;
@@ -1173,6 +1175,8 @@ SageResult sage_scenes_undo(SageScenes *m, SageGuid id) {
     drop(m, &s->delta);
     s->delta = s->undo[--s->undo_n];
     memset(s->undo + s->undo_n, 0, sizeof(*s->undo));
+    s->rng_state = s->world ? sage_ecs_guid_rng_state(s->world) : s->rng_state;
+    (void)sage_ecs_guid_rng_restore(world, s->rng_state);
     if (s->world) {
         sage_ecs_world_destroy(s->world);
         s->world = world;
@@ -1204,6 +1208,11 @@ SageResult sage_scenes_begin_play(SageScenes *m, SageGuid authoring, SageGuid se
     r = doc_write(&current, 1, &m->a, &b, &n);
     if (r == SAGE_OK)
         r = sage_scenes_open(m, session, b, n, 0, NULL);
+    if (r == SAGE_OK) {
+        Slot *play = slot(m, session);
+        play->rng_state = sage_ecs_guid_rng_state(s->world);
+        (void)sage_ecs_guid_rng_restore(play->world, play->rng_state);
+    }
     sage_free(&m->a, b);
     drop(m, &current);
     return r;
@@ -1270,6 +1279,9 @@ SageResult sage_scenes_capture(SageScenes *m, const SageAllocator *a, uint8_t **
         w64(b + off + 32, bn[i]);
         w64(b + off + 40, dn[i]);
         w32(b + off + 48, 1);
+        w32(b + off + 52, 1); /* S3 splitmix64 GUID stream algorithm */
+        w64(b + off + 56,
+            sorted[i]->world ? sage_ecs_guid_rng_state(sorted[i]->world) : sorted[i]->rng_state);
         memcpy(b + off + 64, base_bytes[i], bn[i]);
         memcpy(b + off + 64 + bn[i], delta_bytes[i], dn[i]);
         off += 64 + bn[i] + dn[i];
@@ -1337,10 +1349,11 @@ static SageResult restore_stage(SageScenes *m, const uint8_t *b, size_t n, SageS
         bn = u64(b + off + 32);
         dn = u64(b + off + 40);
         if (sage_guid_is_null(s->id) || (i && sage_guid_compare(prev, s->id) >= 0) ||
-            u32(b + off + 48) != 1 || u32(b + off + 52) || u64(b + off + 56) || bn > n - off - 64 ||
+            u32(b + off + 48) != 1 || u32(b + off + 52) != 1 || bn > n - off - 64 ||
             dn > n - off - 64 - bn)
             goto bad;
         prev = s->id;
+        s->rng_state = u64(b + off + 56);
         r = parse(stage, b + off + 64, (size_t)bn, 1, &s->base);
         if (r != SAGE_OK)
             goto bad;
