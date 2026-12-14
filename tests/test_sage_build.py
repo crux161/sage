@@ -226,6 +226,10 @@ class NativeBuildTests(unittest.TestCase):
         self.assertIn('cache-only miss', result.stderr)
 
     def test_concurrent_builders_and_distributed_shards(self):
+        if GLSLC:
+            (self.project / 'main.vert').write_text('#version 450\nvoid main(){gl_Position=vec4(0,0,0,1);}\n')
+            self.manifest['assets'].append(asset(4, 'main.vert', 'shader', settings={'stage': 'vert'}))
+            self.save()
         commands = [self.command(cache='left', shared_cache=self.base / 'shared'),
                     self.command(cache='right', shared_cache=self.base / 'shared')]
         processes = [subprocess.Popen(c, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for c in commands]
@@ -236,7 +240,7 @@ class NativeBuildTests(unittest.TestCase):
         for i in range(2):
             self.run_build(f'worker-{i}', shared_cache=self.base / 'distributed', cook_only=True, shard=f'{i}/2')
         receipt, report = self.run_build('coordinator', shared_cache=self.base / 'distributed', cache_only=True)
-        self.assertEqual(report['counts']['shared-hit'], 3)
+        self.assertEqual(report['counts']['shared-hit'], len(self.manifest['assets']))
         self.assertEqual(receipt['pack'], b.read_json(self.base / 'left-receipt.json')['pack'])
 
     def test_shared_unavailable_and_nonreproducible_writers(self):

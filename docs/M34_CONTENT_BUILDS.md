@@ -71,7 +71,7 @@ IDs). The service discovers glTF/GLB external buffers and images and recursively
 scans literal quoted local shader includes. Data URIs remain embedded inputs.
 Missing references name the input or asset ID. Macro/angle includes, preprocessor
 line splicing and remote glTF URIs require an adapter; all literal includes are
-conservatively tracked, including inactive conditional branches. Native shader
+conservatively tracked, including inactive conditional branches. Manifest shader
 compilation uses subprocess argument arrays and relative source names, never shell
 commands. Shader fallback sources are stored as supplied, just as in S2; they
 must be usable by the intended runtime compiler.
