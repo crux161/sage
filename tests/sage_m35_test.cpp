@@ -535,6 +535,26 @@ static void free_mem(void *p, void *u) {
         std::free(p);
     }
 }
+static int empty_worlds() {
+    auto c = cfg();
+    auto *m = sage_scenes_create(&c, nullptr);
+    CHECK(m);
+    uint8_t *b = nullptr;
+    size_t n = 0;
+    CHECK(sage_scene_document_write(g(500), nullptr, 0, nullptr, &b, &n) == SAGE_OK);
+    std::vector<uint8_t> empty(b, b + n);
+    sage_free(nullptr, b);
+    CHECK(sage_scenes_open(m, g(1), empty.data(), empty.size(), 1, nullptr) == SAGE_OK);
+    CHECK(sage_scenes_edit(m, g(1), nullptr, 0, nullptr) == SAGE_OK);
+    CHECK(sage_scenes_unload(m, g(1)) == SAGE_OK);
+    CHECK(sage_scenes_capture(m, nullptr, &b, &n) == SAGE_OK);
+    CHECK(sage_scenes_restore(m, b, n) == SAGE_OK);
+    sage_free(nullptr, b);
+    CHECK(sage_scenes_open(m, g(1), empty.data(), empty.size(), 1, nullptr) == SAGE_OK);
+    CHECK(sage_scenes_undo(m, g(1)) == SAGE_ERR_NOT_FOUND); // disk saves exclude editor history
+    CHECK(sage_scenes_destroy(m) == SAGE_OK);
+    return 0;
+}
 static int identity_cursor() {
     auto c = cfg();
     auto doc = document();
@@ -661,6 +681,7 @@ int main(int argc, char **argv) {
     CHECK(argc == 2);
     CHECK(lifecycle() == 0);
     CHECK(saves(fs::path(argv[1]) / "m35-save-store") == 0);
+    CHECK(empty_worlds() == 0);
     CHECK(identity_cursor() == 0);
     CHECK(allocation_failures() == 0);
     std::puts("M35 scenes, reimport/undo, lifecycle, migration, transactional restore and "

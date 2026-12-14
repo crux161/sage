@@ -142,7 +142,8 @@ static SageResult upsert(SageScenes *m, Doc *d, const SageSceneRecord *r) {
     }
     x = append(m, d, r);
     if (x == SAGE_OK)
-        qsort(d->r, d->n, sizeof(*d->r), key);
+        if (d->n > 1)
+            qsort(d->r, d->n, sizeof(*d->r), key);
     return x;
 }
 static int builtin(SageGuid c) { return is(c, SAGE_SCENE_TRANSFORM) || is(c, SAGE_SCENE_META); }
@@ -571,7 +572,8 @@ static SageResult capture_world(SageScenes *m, SageWorld *w, SageGuid asset, Doc
             }
         }
     }
-    qsort(d->r, d->n, sizeof(*d->r), key);
+    if (d->n > 1)
+        qsort(d->r, d->n, sizeof(*d->r), key);
 done:
     sage_free(&m->a, entities);
     if (r != SAGE_OK)
@@ -655,7 +657,8 @@ static SageResult merge(SageScenes *m, const Doc *base, const Doc *delta, Doc *o
             if (r != SAGE_OK)
                 goto bad;
         }
-    qsort(out->r, out->n, sizeof(*out->r), key);
+    if (out->n > 1)
+        qsort(out->r, out->n, sizeof(*out->r), key);
     return SAGE_OK;
 bad:
     drop(m, out);
@@ -695,7 +698,8 @@ static SageResult difference(SageScenes *m, const Doc *base, const Doc *current,
                 goto bad;
         }
     }
-    qsort(delta->r, delta->n, sizeof(*delta->r), key);
+    if (delta->n > 1)
+        qsort(delta->r, delta->n, sizeof(*delta->r), key);
     return SAGE_OK;
 bad:
     drop(m, delta);
