@@ -53,8 +53,10 @@ python3 tools/sage_build.py build content/manifest.json \
 
 `pin` is an explicit toolchain change. Distribute the exact pinned cooker binary,
 driver and optional shader compiler; commit the lock. A changed tool binary or
-driver fails verification until explicitly repinned. Shader-free projects can omit
-`--glslc` at pin and build time. `--offline` avoids shared-cache access and permits
+driver fails verification until explicitly repinned. For distribution, pin the
+installed/relocated SDK tools: installation changes native loader paths and may
+change the executable hash relative to a development build. Shader-free projects
+can omit `--glslc` at pin and build time. `--offline` avoids shared-cache access and permits
 local cooking. `--cache-only` fails on a miss, useful for coordinator assembly.
 `--previous <plan-or-receipt.json>` produces explanations naming changed inputs,
 dependency keys, settings, identity/path, toolchain or target, plus removed assets.
@@ -134,6 +136,12 @@ strand. Quarantine and abandoned `.pending-*` directories can be deleted when no
 builders are running; automatic quota management/garbage collection is deferred.
 Use a filesystem providing atomic directory rename, coherent reads and fsync;
 network filesystems with weaker semantics are not qualified.
+Configure a trusted shared root with a common writable build group (or inherited
+ACL on Windows). New POSIX shared directories use SGID/group write, and published
+immutable entries/files are group-readable; local cache staging remains private.
+Existing roots/directories retain the administrator's permissions and need group
+write/traverse permissions for additional builders. Cross-user ACL behavior still
+needs qualification on the deployed filesystem.
 
 Workers copy only their input closure into a private snapshot and check its hashes.
 All source hashes and tool pins are rechecked before assembly. Active source edits

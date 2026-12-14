@@ -357,8 +357,24 @@ def pack_binding(path, recipe):
 
 
 class Cache:
-    def __init__(self, root):
+    def __init__(self, root, shared=False):
         self.root = Path(root).resolve()
+        self.shared = shared
+
+    def publication_parent(self, dest):
+        if not self.shared:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            return
+        # Existing shared trees keep the administrator's ACL/ownership policy.
+        # New directories inherit a common group through SGID, including shards
+        # first created by different users. Do not override an existing root.
+        for directory in (self.root, self.root / "entries", dest.parent):
+            try:
+                directory.mkdir(parents=True, mode=0o2770)
+            except FileExistsError:
+                continue
+            if os.name == "posix":
+                directory.chmod(0o2770)
 
     def entry(self, key):
         return self.root / "entries" / key[:2] / key
@@ -402,13 +418,23 @@ class Cache:
                 raise BuildError("nonreproducible output for recipe " + job["key"])
             return existing
         dest = self.entry(job["key"])
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        staging = Path(tempfile.mkdtemp(prefix=".pending-", dir=dest.parent))
+        self.publication_parent(dest)
+        if self.shared:
+            # mkdir's inherited ACL also matters on Windows: mkdtemp's private
+            # 0700 ACL would make a published result inaccessible to peers.
+            staging = dest.parent / (".pending-" + uuid.uuid4().hex)
+            staging.mkdir(mode=0o770)
+        else:
+            staging = Path(tempfile.mkdtemp(prefix=".pending-", dir=dest.parent))
         try:
             shutil.copyfile(artifact, staging / "artifact.sagepack")
             if digest(staging / "artifact.sagepack") != record["sha256"]:
                 raise BuildError("artifact changed during cache publication")
             atomic_write(staging / "record.json", canonical(record))
+            if self.shared and os.name == "posix":
+                (staging / "artifact.sagepack").chmod(0o640)
+                (staging / "record.json").chmod(0o640)
+                staging.chmod(0o750)
             with (staging / "artifact.sagepack").open("rb") as stream:
                 os.fsync(stream.fileno())
             sync_directory(staging)
@@ -487,7 +513,7 @@ def explanations(plan, previous):
 
 def build(args, root, plan, packer, glslc):
     local = Cache(args.cache)
-    shared = Cache(args.shared_cache) if args.shared_cache and not args.offline else None
+    shared = Cache(args.shared_cache, shared=True) if args.shared_cache and not args.offline else None
     if shared and shared.root == local.root:
         raise BuildError("local and shared caches must differ")
     if args.jobs < 1 or args.jobs > 64:

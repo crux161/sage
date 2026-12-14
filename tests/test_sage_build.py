@@ -206,6 +206,15 @@ class NativeBuildTests(unittest.TestCase):
 
     def test_shared_offline_corruption_and_incomplete_entry_recovery(self):
         first, _ = self.run_build(shared_cache=self.base / 'shared')
+        if os.name == 'posix':
+            # A peer in the configured build group can traverse entries and read
+            # both files; this catches mkdtemp/mkstemp's otherwise private modes.
+            job = first['assets'][0]
+            entry = b.Cache(self.base / 'shared').entry(job['key'])
+            self.assertEqual(entry.stat().st_mode & 0o050, 0o050)
+            self.assertEqual(entry.parent.stat().st_mode & 0o2070, 0o2070)
+            for name in ('record.json', 'artifact.sagepack'):
+                self.assertTrue((entry / name).stat().st_mode & 0o040)
         second, report = self.run_build('fresh', shared_cache=self.base / 'shared', cache_only=True)
         self.assertEqual(first, second)
         self.assertEqual(report['counts']['shared-hit'], 3)
