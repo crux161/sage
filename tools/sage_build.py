@@ -26,7 +26,7 @@ import uuid
 from urllib.parse import unquote, urlsplit
 
 VERSION = 1
-TYPES = {"blob": 0, "shader": 1, "texture": 2, "mesh": 3, "schema": 8, "material": 11, "script": 15}
+TYPES = {"blob": 0, "shader": 1, "texture": 2, "mesh": 3, "schema": 8, "material": 11, "script": 15, "scene": 5}
 CANCEL = threading.Event()
 INCLUDE = re.compile(r'^\s*#\s*include\s+(.+?)\s*$', re.M)
 MESH_SETTINGS = {"coordinates": "gltf-rh-y-up-mesh-local", "skeleton": "reject",
@@ -151,12 +151,13 @@ def pin(packer, glslc, name):
     if not name.strip():
         raise BuildError("toolchain name must be nonempty")
     return {"version": VERSION, "name": name, "driver_sha256": digest(__file__),
+            "scene_compiler_sha256": digest(Path(__file__).with_name("sage_scene.py")),
             "packer_sha256": digest(packer), "glslc_sha256": digest(glslc) if glslc else None,
             "byte_order": sys.byteorder}
 
 
 def verify_tools(lock, packer, glslc, shader):
-    check_keys(lock, {"version", "name", "driver_sha256", "packer_sha256", "glslc_sha256", "byte_order"}, "toolchain lock")
+    check_keys(lock, {"version", "name", "driver_sha256", "packer_sha256", "glslc_sha256", "byte_order", "scene_compiler_sha256"}, "toolchain lock")
     actual = pin(packer, glslc, lock.get("name", ""))
     if lock.get("version") != VERSION or lock != actual:
         raise BuildError("pinned toolchain differs; distribute the pinned binaries/driver or explicitly repin")
@@ -233,7 +234,7 @@ def build_plan(manifest, root, lock):
         if importer not in TYPES:
             raise BuildError(f"{path}: unsupported importer {importer!r}; adapters are host-only")
         src = relative(item.get("source"))
-        check_keys(item.get("settings", {}), {"stage", "glsl330", "essl310", "coordinates", "skeleton", "materials", "color", "units_to_meters", "mips", "model"}, path + " settings")
+        check_keys(item.get("settings", {}), {"stage", "glsl330", "essl310", "coordinates", "skeleton", "materials", "color", "units_to_meters", "mips", "model", "root"}, path + " settings")
         settings = dict(item.get("settings", {}))
         validators = item.get("validators", {})
         check_keys(validators, {"min_source_bytes", "max_source_bytes", "source_sha256", "max_artifact_bytes"}, path + " validators")
@@ -266,6 +267,10 @@ def build_plan(manifest, root, lock):
             elif importer == "material":
                 if settings != {"model": "gltf-metallic-roughness", "color": "linear-factors"}:
                     raise BuildError(f"{path}: explicit material/color policies required")
+            elif importer == "scene":
+                from sage_scene import compile_library
+                check_keys(settings, {"root"}, path + " settings")
+                compile_library(read_json(source_path(root, src)), settings.get("root"), ident)
             elif settings:
                 raise BuildError(f"{path}: importer has no settings")
             if src.lower().endswith((".gltf", ".glb")) and importer in {"mesh", "material"}:
@@ -479,6 +484,12 @@ def cook(job, root, packer, glslc, timeout, work):
                 compiler += ["--target-spv=spv1.4"]
             run(compiler + [src, "-o", spv], snapshot, timeout)
             cmd += ["--shader-binary", path, stage, spv, settings.get("glsl330") or "-", settings.get("essl310") or "-"]
+        elif importer == "scene":
+            from sage_scene import compile_library
+            data, _ = compile_library(read_json(snapshot / src), settings["root"], recipe["id"])
+            cooked = Path(tmp) / "scene.wld"
+            cooked.write_bytes(data)
+            cmd += ["--scene", path, cooked]
         else:
             cmd += ["--" + importer, path, src]
         if importer == "mesh":

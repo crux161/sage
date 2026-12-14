@@ -17,15 +17,19 @@
     "include/sage/sage_ai.h",
     "include/sage/sage_anim.h",
     "include/sage/sage_asset.h",
-    "include/sage/sage_author.h",
     "include/sage/sage_audio.h",
     "include/sage/sage_audio_sdl3.h",
+    "include/sage/sage_author.h",
     "include/sage/sage_build_info.h",
     "include/sage/sage_denoise.h",
+    "include/sage/sage_distance.h",
     "include/sage/sage_ecs.h",
+    "include/sage/sage_field.h",
+    "include/sage/sage_flow.h",
+    "include/sage/sage_fluid.h",
+    "include/sage/sage_fluid_render.h",
     "include/sage/sage_gpu.h",
     "include/sage/sage_gpu_ext.h",
-    "include/sage/sage_render_graph.h",
     "include/sage/sage_guid.h",
     "include/sage/sage_jobs.h",
     "include/sage/sage_material.h",
@@ -34,35 +38,33 @@
     "include/sage/sage_phys.h",
     "include/sage/sage_platform.h",
     "include/sage/sage_platform_console.h",
-    "include/sage/sage_player.h",
     "include/sage/sage_platform_kumo.h",
     "include/sage/sage_platform_sdl3.h",
-    "include/sage/sage_trace.h",
-    "include/sage/sage_profile.h",
+    "include/sage/sage_player.h",
+    "include/sage/sage_pressure.h",
     "include/sage/sage_probe.h",
+    "include/sage/sage_profile.h",
     "include/sage/sage_radio.h",
     "include/sage/sage_render3d.h",
+    "include/sage/sage_render_graph.h",
     "include/sage/sage_renderer.h",
     "include/sage/sage_replay.h",
     "include/sage/sage_rt.h",
     "include/sage/sage_rt_hw.h",
+    "include/sage/sage_save.h",
+    "include/sage/sage_scenes.h",
     "include/sage/sage_script.h",
-    "include/sage/sage_waka.h",
     "include/sage/sage_seq.h",
     "include/sage/sage_sky.h",
     "include/sage/sage_stream.h",
+    "include/sage/sage_swe.h",
+    "include/sage/sage_trace.h",
     "include/sage/sage_ui.h",
     "include/sage/sage_vehicle.h",
+    "include/sage/sage_vfx.h",
     "include/sage/sage_volume.h",
     "include/sage/sage_volume_pack.h",
-    "include/sage/sage_fluid.h",
-    "include/sage/sage_field.h",
-    "include/sage/sage_distance.h",
-    "include/sage/sage_swe.h",
-    "include/sage/sage_flow.h",
-    "include/sage/sage_pressure.h",
-    "include/sage/sage_fluid_render.h",
-    "include/sage/sage_vfx.h"
+    "include/sage/sage_waka.h"
   ],
   "features": [
     {
@@ -1793,6 +1795,63 @@
         "GL graph resource metadata/barriers are unsupported",
         "Multi-queue, native loss recovery, storage images, image suballocation and frame-thread migration of existing renderer remain open",
         "Physical KUMO/REF_HIGH and other-API/device evidence required separately"
+      ]
+    },
+    {
+      "id": "sage_scenes.managed",
+      "owner": "sage_scenes",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_scenes.c",
+        "tools/sage_scene.py"
+      ],
+      "tests": [
+        "sage_m35_test",
+        "sage_m35_prefab_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "bounded registered POD field schemas and declared headless scene fixtures"
+      },
+      "gaps": [
+        "Production project/editor workflows and Linux/Windows/KUMO execution are unverified.",
+        "M38 rig/animation schemas are not frozen; unknown component versions require explicit migration."
+      ]
+    },
+    {
+      "id": "sage_save.transactional",
+      "owner": "sage_scenes",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_save.c",
+        "src/sage_save_file.c"
+      ],
+      "tests": [
+        "sage_m35_test"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "staged participants, version-step migrations, two-slot fault injection and local POSIX filesystem adapter"
+      },
+      "gaps": [
+        "Real power-loss/device/storage qualification remains open.",
+        "Windows adapter and deployed remote filesystems require native qualification; generic core needs platform-provided durable storage."
       ]
     }
   ],

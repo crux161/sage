@@ -145,7 +145,7 @@ pins down concrete requirements that shape M1–M4:
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path + M20.5 Vibrant `.vbr` complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` and Vibrant HDDA cinematic rendering with the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
 | Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done** — `sage_flow` staggered-MAC incompressible reference with Chorin splitting, limited RK2/MacCormack transport, a damped-Jacobi pressure reference and PBF diagnostics. **M27 Done** (KUMO device timing open) — versioned `sage_pressure` interface shared with M26: Jacobi, red–black Gauss–Seidel, SOR with an operator-derived ω, an in-house periodic FFT solver, CG with diagonal, MIC(0) or multigrid preconditioning, and a Vulkan-compute multigrid CG (fp32 on the GPU inside double-precision refinement, 7× faster than the CPU at 128³–256³); per-island gauges, monitored budgets and explicit failure policies. AUTO uses FFT where eligible, else the GPU path for large grids when given a device, else CPU multigrid CG, by measured time to tolerance. **M28 Done** — `SAGE_FLUID_CPU_FLIP` hybrid PIC/FLIP liquid behind the existing `sage_fluid` API: tent-weight transfers on a staggered grid, `sage_pressure` projection with a free surface, documented blend (pure PIC as baseline), gravity and collision impulses applied once on the grid, RK2 advection, extrapolation, a volume-drift divergence target, mass-neutral reseeding, moving M19 SDF colliders as a cut-cell boundary with reaction impulses, shown in the M20 demo (L switches PBF/FLIP/PIC); exact mass, ≤ 0.4% volume drift over 10 s, 54% vs 0.9% vortex energy kept against PIC, 0.9 to 209 ms per frame from 4k to 262k particles. **M29 Done** — conservative tiled shallow water, M9/M12 integration and SAGESWE1 checkpoints. **M30 Done** — shared limited field sampling, versioned Perlin/curl noise and bounded Vulkan distance updates. |
-| Production capability & shipping qualification | **M31 diagnostic foundation implemented; qualification gaps open. M32 scoped implementation complete (scheduler, ECS access/commands, async streaming); M33 scoped graph/RHI implementation delivered; M34 scoped host content builds delivered (qualification gaps open); M35–M60 planned** — no engine-wide parity claim |
+| Production capability & shipping qualification | **M31 diagnostic foundation implemented; qualification gaps open. M32 scoped implementation complete (scheduler, ECS access/commands, async streaming); M33 scoped graph/RHI implementation delivered; M34 scoped host content builds delivered (qualification gaps open); M35 scoped managed scenes/saves delivered (qualification gaps open); M36–M60 planned** — no engine-wide parity claim |
 
 ## RAGE feature map
 
@@ -2857,18 +2857,34 @@ qualification badge is claimed.
 
 **Dependencies:** S3/S4/S5/S6, M34; coordinate with M38 before schema freeze.
 
-- [ ] Prefabs, nested instances, variants and stable override/merge rules;
+- [x] Prefabs, nested instances, variants and stable override/merge rules;
   cross-scene references, soft references, world instances and component
   registration. Separate authoring data, cooked assets, replay and saved games.
-- [ ] Versioned save schemas with explicit subsystem participation; atomic
+- [x] Versioned save schemas with explicit subsystem participation; atomic
   commit, backups, quotas, migration and recovery from partial/corrupt writes.
   Save unloaded-world changes and stable references without serializing pointers.
-- [ ] Multi-world lifecycle and persistent/session state ownership; test play/stop,
+- [x] Multi-world lifecycle and persistent/session state ownership; test play/stop,
   level transition, hot reload, undo and plugin unload against borrowed handles.
 
-**Exit:** nested prefab edits survive reimport and undo; an old release's save
+**Implementation scope (2026-12-14):** delivered bounded C99 managed worlds,
+registered pointer-free fields, stable nested prefab/variant compilation, M34 scene
+cooking, staged versioned subsystem saves and a host-only durable two-slot store.
+Reuses S3 identities/hierarchy, S4 field types, M32 component storage and M34 caches;
+legacy scene I/O and same-build replay remain separate. Runtime binding of VM,
+physics/render/audio services and editor UI remain host/domain work. See
+[`M35_SCENES_AND_SAVES.md`](M35_SCENES_AND_SAVES.md) for field/borrow/migration
+contracts, M38 coordination and qualification limits.
+
+**Exit fixtures:** nested prefab edits survive reimport and undo; an old release's save
 upgrades through a documented migration chain. Simulated power loss leaves a
 recoverable previous or new save, and unloaded-cell changes survive return.
+
+The headless exit fixtures exercise reimport/undo, unloaded-cell edits across
+save/load, play/stop isolation, reference resolution, lease/plugin guards,
+V1->V2->V3 migration, transactional prepare failure, torn/corrupt two-slot recovery
+and allocation failures. Production-project, real power-loss/device, remote storage
+and additional-platform execution remain qualification gates; these scoped checks
+do not establish engine-wide production parity.
 
 ### M36 — Production Scripting & Typed Graph Infrastructure
 

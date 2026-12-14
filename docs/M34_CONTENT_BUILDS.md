@@ -52,8 +52,8 @@ python3 tools/sage_build.py build content/manifest.json \
 ```
 
 `pin` is an explicit toolchain change. Distribute the exact pinned cooker binary,
-driver and optional shader compiler; commit the lock. A changed tool binary or
-driver fails verification until explicitly repinned. For distribution, pin the
+driver and optional shader compiler; commit the lock. A changed tool binary, driver or adjacent M35 `sage_scene.py` compiler fails
+verification until explicitly repinned. For distribution, pin the
 installed/relocated SDK tools: installation changes native loader paths and may
 change the executable hash relative to a development build. Shader-free projects
 can omit `--glslc` at pin and build time. `--offline` avoids shared-cache access and permits
@@ -64,7 +64,7 @@ dependency keys, settings, identity/path, toolchain or target, plus removed asse
 ## Import and dependency contract
 
 Supported manifest importers are `blob`, `schema`, `script` (already compiled
-SAGEWAK1), `texture`, `mesh`, `material` and `shader`. Other existing packer APIs
+SAGEWAK1), `texture`, `mesh`, `material`, `shader` and M35 `scene`. Other existing packer APIs
 remain callable directly; arbitrary commands, dynamically loaded plugins, DCC
 programs and downloaded compilers cannot be injected through a manifest.
 

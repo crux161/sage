@@ -52,6 +52,8 @@ foreach(REQ_FILE
     "include/sage/sage_ecs.h"
     "include/sage/sage_gpu.h"
     "include/sage/sage_pack.h"
+    "include/sage/sage_scenes.h"
+    "include/sage/sage_save.h"
     "include/sage/sage_trace.h"
     "include/sage/sage_gpu_ext.h"
     "include/sage/sage_render_graph.h"
@@ -60,7 +62,9 @@ foreach(REQ_FILE
     "lib/cmake/SAGE/SAGEConfig.cmake"
     "bin/sage_pack"
     "bin/sage_build.py"
+    "bin/sage_scene.py"
     "share/sage/format-spec/M34_CONTENT_BUILDS.md"
+    "share/sage/format-spec/M35_SCENES_AND_SAVES.md"
 )
     if(NOT EXISTS "${SDK_DIR}/${REQ_FILE}")
         message(FATAL_ERROR "SDK pack missing required file: ${REQ_FILE}")

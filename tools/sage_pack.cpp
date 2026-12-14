@@ -148,6 +148,10 @@ int main(int argc, char** argv) {
             const char* g3 = argv[++i];
             const char* e3 = argv[++i];
             ok = ((binary ? sage_pack_add_shader_binary : sage_pack_add_shader)(ctx, vp, st, g4, g3, e3) == SAGE_OK);
+        } else if (std::strcmp(argv[i], "--scene") == 0 && i + 2 < argc) {
+            const char* vp = argv[++i];
+            const char* src = argv[++i];
+            ok = sage_pack_add_scene(ctx, vp, src) == SAGE_OK;
         } else if (std::strcmp(argv[i], "--texture") == 0 && i + 2 < argc) {
             const char* vp = argv[++i];
             const char* img = argv[++i];

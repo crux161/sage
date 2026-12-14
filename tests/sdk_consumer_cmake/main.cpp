@@ -9,6 +9,8 @@
 #include "sage/sage_pack.h"
 #include "sage/sage_render3d.h"
 #include "sage/sage_trace.h"
+#include "sage/sage_scenes.h"
+#include "sage/sage_save.h"
 
 #include <cstdio>
 #include <cstring>
@@ -54,6 +56,12 @@ int main() {
     auto *graph=sage_graph_create(gpu,nullptr,nullptr);
     if(!graph || sage_graph_compile(graph)!=SAGE_OK || sage_graph_execute(graph)!=SAGE_OK || sage_graph_destroy(graph)!=SAGE_OK)return 1;
     sage_gpu_device_destroy(gpu);
+
+    auto* scenes = sage_scenes_create(nullptr, nullptr);
+    auto* saves = sage_save_create(nullptr, nullptr);
+    if (!scenes || !saves || sage_scenes_destroy(scenes) != SAGE_OK || sage_save_destroy(saves) != SAGE_OK) return 1;
+    /* Force the host-only adapter archive into this external link. */
+    if (sage_save_file_open("/sage/nonexistent/sdk/smoke", nullptr) != nullptr) return 1;
 
     SagePackConfig pcfg = sage_pack_config_default();
     SagePackContext* pctx = sage_pack_context_create(&pcfg);

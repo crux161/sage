@@ -2391,7 +2391,33 @@ else()
     set(SAGE_SDK_BUILT_WITH_NIMBUS_BOOL "false")
 endif()
 
+# M35 portable scene/save services; filesystem durability stays host-only.
+add_library(sage_scenes STATIC src/sage_scenes.c src/sage_save.c)
+target_compile_features(sage_scenes PUBLIC c_std_99)
+set_target_properties(sage_scenes PROPERTIES C_EXTENSIONS OFF)
+target_include_directories(sage_scenes PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
+target_link_libraries(sage_scenes PUBLIC sage_asset sage_ecs)
+if(NOT CMAKE_CROSSCOMPILING)
+    add_library(sage_save_file STATIC src/sage_save_file.c)
+    target_compile_features(sage_save_file PUBLIC c_std_99)
+    set_target_properties(sage_save_file PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(sage_save_file PUBLIC sage_scenes)
+    if(SAGE_BUILD_TESTS)
+        add_executable(sage_m35_test tests/sage_m35_test.cpp)
+        target_compile_features(sage_m35_test PRIVATE cxx_std_17)
+        target_link_libraries(sage_m35_test PRIVATE sage_scenes sage_save_file)
+        add_test(NAME sage_m35_test COMMAND sage_m35_test "${CMAKE_CURRENT_BINARY_DIR}")
+        if(Python3_Interpreter_FOUND)
+            add_test(NAME sage_m35_prefab_test COMMAND "${CMAKE_COMMAND}" -E env
+                "SAGE_M35_EXE=$<TARGET_FILE:sage_m35_test>" "SAGE_PACK_EXE=$<TARGET_FILE:sage_pack>"
+                "${Python3_EXECUTABLE}" -B -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}/tests" -p test_sage_scene.py)
+            set_tests_properties(sage_m35_prefab_test PROPERTIES TIMEOUT 120)
+        endif()
+    endif()
+endif()
+
 set(SAGE_RUNTIME_CORE_TARGETS
+    sage_scenes
     sage_ecs sage_jobs sage_profile sage_renderer sage_gpu sage_phys
     sage_audio sage_platform sage_material sage_asset sage_sky sage_render3d
     sage_vehicle sage_anim sage_radio sage_rt sage_rt_metal sage_stream
@@ -2514,6 +2540,8 @@ set(SAGE_PUBLIC_HEADERS
     include/sage/sage_gpu.h
     include/sage/sage_gpu_ext.h
     include/sage/sage_render_graph.h
+    include/sage/sage_scenes.h
+    include/sage/sage_save.h
     include/sage/sage_guid.h
     include/sage/sage_jobs.h
     include/sage/sage_material.h
@@ -2591,6 +2619,10 @@ if(TARGET sage_platform_sdl3)
     list(APPEND SAGE_EXPORT_TARGETS sage_audio_sdl3 sage_platform_sdl3)
 endif()
 
+if(TARGET sage_save_file)
+    list(APPEND SAGE_EXPORT_TARGETS sage_save_file)
+endif()
+
 install(TARGETS ${SAGE_EXPORT_TARGETS}
     EXPORT SAGETargets
     ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
@@ -2599,7 +2631,7 @@ install(TARGETS ${SAGE_EXPORT_TARGETS}
 )
 if(TARGET sage_pack)
     install(TARGETS sage_pack RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-    install(PROGRAMS tools/sage_build.py DESTINATION "${CMAKE_INSTALL_BINDIR}")
+    install(PROGRAMS tools/sage_build.py tools/sage_scene.py DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 if(TARGET sage_player)
     install(TARGETS sage_player RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
@@ -2636,7 +2668,7 @@ install(FILES vendor/README.md
 install(FILES docs/ASSET_PACK_V2.md
     DESTINATION "${CMAKE_INSTALL_DATADIR}/sage/format-spec"
 )
-install(FILES docs/M34_CONTENT_BUILDS.md
+install(FILES docs/M34_CONTENT_BUILDS.md docs/M35_SCENES_AND_SAVES.md
     DESTINATION "${CMAKE_INSTALL_DATADIR}/sage/format-spec"
 )
 

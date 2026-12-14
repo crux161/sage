@@ -12,4 +12,6 @@ target_link_libraries(sdk_consumer PRIVATE
     SAGE::sage_pack_lib
     SAGE::sage_trace
     SAGE::sage_render_graph
+    SAGE::sage_scenes
+    SAGE::sage_save_file
 )

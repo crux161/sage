@@ -84,6 +84,7 @@ string(CONCAT _json
 "    \"authoring_budget\": true,\n"
 "    \"incremental_pack\": true,\n"
 "    \"content_build\": {\"available\":@SAGE_SDK_HAS_CONTENT_BUILD_BOOL@,\"manifest_version\":1,\"cache\":\"sha256-filesystem\",\"distributed\":\"deterministic-shards\",\"production_qualified\":false},\n"
+"    \"managed_scenes\": {\"abi_version\":1,\"cooked_format\":\"SAGEWRL1\",\"persistent_world_format\":\"SAGEWSS1\",\"save_format\":\"SAGESAV2\",\"production_qualified\":false},\n"
 "    \"has_vdb1\": true,\n"
 "    \"has_probe_gi\": true,\n"
 "    \"has_vibrant\": ${_has_vibrant},\n"
