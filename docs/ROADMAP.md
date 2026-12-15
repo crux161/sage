@@ -2936,6 +2936,10 @@ runtime and desktop-only guarded compiler split in DR-W-0016 remains in force.
   gate in DR-W-0016 remains open independently of the passing exception/RTTI checks.
 - [ ] Lab companion: searchable nodes, navigation, undo, previews, readable stop/error
   locations and a DAP/transport adapter over the synchronous engine debug API.
+- [ ] Extend Odin coverage beyond scripting adapters: structured metadata for
+  world/bootstrap, allocators, callbacks and the broader public SAGE C API,
+  then qualify application lifecycle and each claimed target ABI. The initial
+  `sage.odin` needs an existing SAGE/Waka host context and does not generate it.
 - [ ] **TypeScript -> Luau/Waka feasibility:** SAGE/Waka has no bundled TypeScript
   frontend. [TypeScriptToLua](https://typescripttolua.github.io/docs/configuration/)
   lists a Luau target; pin/evaluate it, generate `.d.ts` from the host catalog,

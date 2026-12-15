@@ -66,6 +66,9 @@ def lua_type(value):
         return 'number' + suffix
     if base in {'number', 'boolean', 'string'}:
         return base + suffix
+    if base in RECORDS:
+        shape = '{' + ', '.join(f['name'] + ': number' for f in RECORDS[base]) + '}'
+        return '(' + shape + ')?' if suffix else shape
     return 'sage.' + base + suffix
 
 
@@ -111,7 +114,9 @@ def compile_graph(document, contract):
     for entry in entries.values():
         if entry['kind'] == 'type' and entry['type_kind'] == 'struct':
             records[entry['qualified_name'].rsplit('.', 1)[1]] = entry['fields']
-    supported = SCALARS | set(records) | {'Entity', 'EntityRef', 'Guid', 'AssetRef', 'Audio', 'Mesh', 'Texture', 'Prefab'}
+    referenced = {p['type'] for b in bindings.values() for p in b['parameters']}
+    referenced.update(b['returns']['type'] for b in bindings.values())
+    supported = SCALARS | set(records) | (referenced - {'void'})
 
     def valid_type(typ, allow_void=False):
         require(isinstance(typ, str) and (typ.rstrip('?') in supported or (allow_void and typ == 'void')),

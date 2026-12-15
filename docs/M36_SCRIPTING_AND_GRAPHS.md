@@ -76,8 +76,8 @@ have `next`; branches instead have `then`/`else`, and returns have no successors
 | `return` | Zero inputs for void, one assignable input for a typed return. |
 
 Types are `number`, `f32`, `i32`, `u32`, `u64`, `boolean`, `string`, builtin
-vectors/quaternion, the catalog records and named entity/GUID/asset reference
-types. `?` denotes nullable. Integer types retain range information even though
+vectors/quaternion, the catalog records and the named entity/GUID/asset reference
+types exposed by that catalog. `?` denotes nullable. Integer types retain range information even though
 Waka lowers them to numbers. `u32` may widen to `number`; other implicit numeric
 coercions and nullable-to-required conversions are rejected. Reference values
 come from typed parameters/host calls, not numeric pointer literals. Unknown

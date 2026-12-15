@@ -7,6 +7,12 @@ and direction come from
 [SEED.pdf](resources/internal/SEED.pdf). The long-range milestone plan lives in
 [docs/ROADMAP.md](docs/ROADMAP.md).
 
+Gameplay scripting uses Waka with a separately versioned
+[SAGE host contract](docs/SAGE_SCRIPTING_CONTRACT.md) and
+[generated binding reference](docs/reference/SAGE_BINDINGS.md). M36 also supplies
+[typed gameplay graph tooling](docs/M36_SCRIPTING_AND_GRAPHS.md) and generated
+[Odin foreign declarations](bindings/odin/sage.odin) for the scripting host adapters.
+
 ## Current setup
 
 - `vendor/eshi/` contains the Eshi source snapshot used as the rendering base.

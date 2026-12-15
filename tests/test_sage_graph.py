@@ -157,6 +157,28 @@ class GraphTests(unittest.TestCase):
             self.assertEqual(cli.returncode, 0, cli.stderr.decode())
             self.assertEqual((tmp / 'cli.waka').read_text(), source)
             self.assertEqual(json.loads((tmp / 'cli.map.json').read_text()), source_map)
+            # Unused vector kinds need no sage.digest export: their structural
+            # annotations still compile against a catalog using only vec3/quat.
+            doc = fixture()
+            for offset, typ in enumerate(('vec2', 'vec4')):
+                fields = graph.RECORDS[typ]
+                nodes = []
+                base = 4000 + offset * 100
+                for i, field in enumerate(fields):
+                    nodes.append({'id': uid(base+i), 'op': 'literal', 'type': 'number', 'value': i,
+                                  'out': uid(base+40+i), 'next': uid(base+i+1)})
+                nodes += [{'id': uid(base+len(fields)), 'op': 'record', 'type': typ,
+                           'inputs': [uid(base+40+i) for i in range(len(fields))],
+                           'out': uid(base+80), 'next': uid(base+len(fields)+1)},
+                          {'id': uid(base+len(fields)+1), 'op': 'return', 'inputs': [uid(base+80)]}]
+                doc['functions'].append({'id': uid(base+90), 'name': 'make_' + typ,
+                    'parameters': [], 'returns': typ, 'entry': uid(base), 'nodes': nodes})
+            vector_source, _ = self.compile(doc)
+            (tmp / 'vectors.waka').write_text(vector_source)
+            result = subprocess.run([str(fude), 'build', str(tmp / 'vectors.waka'), '--root', str(tmp),
+                '--root', str(digest.parent), '--sage-digest', digest.name, '-o', str(tmp / 'vectors.wak'),
+                '--format=json'], capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout.decode() + result.stderr.decode())
 
 
 if __name__ == '__main__':
