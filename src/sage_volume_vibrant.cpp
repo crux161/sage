@@ -453,7 +453,7 @@ void *vibrante_open(const SageVolumeConfig *cfg, const SageVolumeSource *source,
     uint64_t codec_registry_offset = rd64(h + 32);
     const uint32_t codec_count = rd32(h + 40);
     const uint32_t channel_mask = rd32(h + 20);
-    if (!frame_count || frame_count > 65536 || !isfinite(fps) || fps <= 0 || fps > 1000 ||
+    if (!frame_count || frame_count > 65536 || !std::isfinite(fps) || fps <= 0 || fps > 1000 ||
         codec_count > 64 || frame_table_offset < 64 ||
         frame_table_offset > source->size ||
         frame_count > (source->size - frame_table_offset) / 64 ||
@@ -553,7 +553,7 @@ void *vibrante_open(const SageVolumeConfig *cfg, const SageVolumeSource *source,
             const uint32_t ref_dim = (uint32_t)(ref_imax[k] - ref_imin[k] + 1);
             const float ext = ref_wmax[k] - ref_wmin[k];
             const uint32_t udim = (uint32_t)(union_max[k] - union_min[k] + 1);
-            if (ref_dim == 0 || !isfinite(ext) || ext <= 0 || udim == 0 || udim > 8192) {
+            if (ref_dim == 0 || !std::isfinite(ext) || ext <= 0 || udim == 0 || udim > 8192) {
                 vibrante_close(v);
                 return NULL;
             }
@@ -563,7 +563,7 @@ void *vibrante_open(const SageVolumeConfig *cfg, const SageVolumeSource *source,
             scale_sum += (double)ext / ref_dim;
         }
         v->voxel = (float)(scale_sum / 3.0);
-        if (!isfinite(v->voxel) || v->voxel < 1e-6f || v->voxel > 1e4f) {
+        if (!std::isfinite(v->voxel) || v->voxel < 1e-6f || v->voxel > 1e4f) {
             vibrante_close(v);
             return NULL;
         }

@@ -1051,11 +1051,19 @@ if(NOT CMAKE_CROSSCOMPILING)
             ASTCENC_NEON=1 ASTCENC_SSE=0 ASTCENC_AVX=0 ASTCENC_SVE=0 ASTCENC_POPCNT=0 ASTCENC_F16C=0)
     elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
         target_compile_definitions(sage_astcenc PRIVATE
-            ASTCENC_NEON=0 ASTCENC_SSE=20 ASTCENC_AVX=0 ASTCENC_SVE=0 ASTCENC_POPCNT=0 ASTCENC_F16C=0)
+            ASTCENC_NEON=0 ASTCENC_SSE=41 ASTCENC_AVX=0 ASTCENC_SVE=0 ASTCENC_POPCNT=0 ASTCENC_F16C=0)
     else()
         target_compile_definitions(sage_astcenc PRIVATE
             ASTCENC_NEON=0 ASTCENC_SSE=0 ASTCENC_AVX=0 ASTCENC_SVE=0 ASTCENC_POPCNT=0 ASTCENC_F16C=0)
     endif()
+
+
+    # SSE4.1 supernag
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+	    target_compile_options(sage_astcenc PRIVATE -msse4.1 -mpopcnt)
+	    target_compile_options(sage_bc7enc PRIVATE -msse4.1 -mpopcnt)
+    endif()
+
 
     # Embeddable host-only incremental build library (libsage_pack.a)
     add_library(sage_pack_lib STATIC src/sage_pack_lib.cpp src/sage_volume_pack.c)

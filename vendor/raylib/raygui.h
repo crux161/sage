@@ -456,9 +456,11 @@
 //----------------------------------------------------------------------------------
 #if defined(RAYGUI_STANDALONE)
     #ifndef __cplusplus
-    // Boolean type
-        #ifndef true
-            typedef enum { false, true } bool;
+    // Boolean type (C23 and later provide bool/true/false as keywords)
+        #if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L
+            #ifndef true
+                typedef enum { false, true } bool;
+            #endif
         #endif
     #endif
 
