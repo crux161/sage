@@ -2448,6 +2448,130 @@ SageResult sage_r3d_mesh_create_sphere(SageRender3D* r3d,
     return res;
 }
 
+SageResult sage_r3d_mesh_create_cylinder(SageRender3D* r3d,
+                                         float radius,
+                                         float height,
+                                         uint32_t segments,
+                                         SageMesh3D* out_mesh) {
+    uint32_t vcount, icount, s, vi = 0u, ii = 0u;
+    uint32_t side_v, cap_v, row;
+    SageMeshVertex* verts;
+    uint32_t* idx;
+    float hh = 0.5f * height;
+    float mn[3], mx[3];
+    SageResult res;
+
+    if (!r3d || !out_mesh || radius <= 0.0f || height <= 0.0f) return SAGE_ERR_ARGUMENT;
+    if (segments < 3u) segments = 24u;
+    if (segments > 256u) segments = 256u;
+    side_v = 2u * (segments + 1u);
+    cap_v = 2u * (segments + 1u) + 2u; /* top ring+center, bottom ring+center */
+    vcount = side_v + cap_v;
+    icount = segments * 6u + segments * 3u * 2u;
+
+    verts = (SageMeshVertex*)sage_alloc(&r3d->allocator, (size_t)vcount * sizeof(SageMeshVertex));
+    idx = (uint32_t*)sage_alloc(&r3d->allocator, (size_t)icount * sizeof(uint32_t));
+    if (!verts || !idx) {
+        sage_free(&r3d->allocator, verts);
+        sage_free(&r3d->allocator, idx);
+        return SAGE_ERR_NOMEM;
+    }
+
+    /* Side rows: row 0 = top (+Y), row 1 = bottom (-Y); smooth radial normals. */
+    for (row = 0u; row < 2u; ++row) {
+        float y = row == 0u ? hh : -hh;
+        float v = row == 0u ? 0.0f : 1.0f;
+        for (s = 0u; s <= segments; ++s) {
+            float u = (float)s / (float)segments;
+            float theta = u * 2.0f * SAGE_R3D_PI;
+            float nx = cosf(theta);
+            float nz = sinf(theta);
+            verts[vi].position[0] = nx * radius;
+            verts[vi].position[1] = y;
+            verts[vi].position[2] = nz * radius;
+            verts[vi].normal[0] = nx;
+            verts[vi].normal[1] = 0.0f;
+            verts[vi].normal[2] = nz;
+            verts[vi].uv[0] = u;
+            verts[vi].uv[1] = v;
+            vi++;
+        }
+    }
+    for (s = 0u; s < segments; ++s) {
+        uint32_t a = s;
+        uint32_t b = s + segments + 1u;
+        idx[ii++] = a; idx[ii++] = b; idx[ii++] = a + 1u;
+        idx[ii++] = a + 1u; idx[ii++] = b; idx[ii++] = b + 1u;
+    }
+    /* Top cap (+Y): ring with up normals, center last. */
+    {
+        uint32_t top_ring = vi;
+        uint32_t top_center;
+        for (s = 0u; s <= segments; ++s) {
+            float u = (float)s / (float)segments;
+            float theta = u * 2.0f * SAGE_R3D_PI;
+            float nx = cosf(theta);
+            float nz = sinf(theta);
+            verts[vi].position[0] = nx * radius;
+            verts[vi].position[1] = hh;
+            verts[vi].position[2] = nz * radius;
+            verts[vi].normal[0] = 0.0f;
+            verts[vi].normal[1] = 1.0f;
+            verts[vi].normal[2] = 0.0f;
+            verts[vi].uv[0] = 0.5f + 0.5f * nx;
+            verts[vi].uv[1] = 0.5f + 0.5f * nz;
+            vi++;
+        }
+        top_center = vi;
+        verts[vi].position[0] = 0.0f; verts[vi].position[1] = hh; verts[vi].position[2] = 0.0f;
+        verts[vi].normal[0] = 0.0f; verts[vi].normal[1] = 1.0f; verts[vi].normal[2] = 0.0f;
+        verts[vi].uv[0] = 0.5f; verts[vi].uv[1] = 0.5f;
+        vi++;
+        for (s = 0u; s < segments; ++s) {
+            idx[ii++] = top_center;
+            idx[ii++] = top_ring + s + 1u;
+            idx[ii++] = top_ring + s;
+        }
+    }
+    /* Bottom cap (-Y): ring with down normals, center last. */
+    {
+        uint32_t bot_ring = vi;
+        uint32_t bot_center;
+        for (s = 0u; s <= segments; ++s) {
+            float u = (float)s / (float)segments;
+            float theta = u * 2.0f * SAGE_R3D_PI;
+            float nx = cosf(theta);
+            float nz = sinf(theta);
+            verts[vi].position[0] = nx * radius;
+            verts[vi].position[1] = -hh;
+            verts[vi].position[2] = nz * radius;
+            verts[vi].normal[0] = 0.0f;
+            verts[vi].normal[1] = -1.0f;
+            verts[vi].normal[2] = 0.0f;
+            verts[vi].uv[0] = 0.5f + 0.5f * nx;
+            verts[vi].uv[1] = 0.5f - 0.5f * nz;
+            vi++;
+        }
+        bot_center = vi;
+        verts[vi].position[0] = 0.0f; verts[vi].position[1] = -hh; verts[vi].position[2] = 0.0f;
+        verts[vi].normal[0] = 0.0f; verts[vi].normal[1] = -1.0f; verts[vi].normal[2] = 0.0f;
+        verts[vi].uv[0] = 0.5f; verts[vi].uv[1] = 0.5f;
+        vi++;
+        for (s = 0u; s < segments; ++s) {
+            idx[ii++] = bot_center;
+            idx[ii++] = bot_ring + s;
+            idx[ii++] = bot_ring + s + 1u;
+        }
+    }
+
+    mn[0] = -radius; mn[1] = -hh; mn[2] = -radius;
+    mx[0] = radius; mx[1] = hh; mx[2] = radius;
+    res = create_mesh_raw(r3d, verts, vcount, idx, icount, mn, mx, out_mesh);
+    sage_free(&r3d->allocator, verts);
+    sage_free(&r3d->allocator, idx);
+    return res;
+}
+
 void sage_r3d_mesh_destroy(SageRender3D* r3d, SageMesh3D mesh) {
     if (!r3d || mesh == 0u || mesh > SAGE_R3D_MAX_MESHES) return;
     {

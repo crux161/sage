@@ -1,0 +1,56 @@
+# MarbleCourse project manifest (authoring source).
+# build_marble.py cooks the cooked manifest blob packed at app/manifest.
+[app]
+id = "dev.sage.marble_course"
+pack = "marble_course.sagepack"
+scene = "scenes/course_01"
+manifest = "app/manifest"
+
+[scene]
+source = "scenes/course_01.scene.json"
+guid_seed = 1181646973859864575
+
+[scripts]
+# Project modules. ".waka" files compile as Waka; ".luau" files compile as
+# pure-Luau packages (the React-Lua HUD). Each container is packed at its own
+# vpath, so relative require("./name") resolves at runtime.
+sources = [
+  "scripts/course_manager.waka",
+  "scripts/course_elements.waka",
+  "scripts/marble_player.waka",
+  "scripts/chase_camera.waka",
+  "scripts/audio_director.waka",
+  "scripts/hud_driver.waka",
+  "scripts/marble_hud.luau",
+]
+# World-owned fibers spawned at boot: "module:function".
+spawn = [
+  "scripts/course_manager:on_spawn",
+  "scripts/audio_director:on_spawn",
+  "scripts/hud_driver:on_spawn",
+  "scripts/marble_player:on_spawn",
+]
+# Fixed-step hooks registered as on_fixed(dt): "module:function".
+fixed = [
+  "scripts/course_manager:on_fixed",
+  "scripts/chase_camera:on_fixed",
+  "scripts/marble_player:on_fixed",
+  "scripts/audio_director:on_fixed",
+]
+# Waka component attachment: "schema:module:entity-tag". Every scene entity
+# carrying the tag gets the component attached, its on_spawn fiber and an
+# on_fixed(dt) hook.
+attach = [
+  "Bumper:scripts/course_elements:bumper",
+  "BoostPad:scripts/course_elements:boost",
+  "MovingPlatform:scripts/course_elements:moving",
+  "Coin:scripts/course_elements:coin",
+  "Checkpoint:scripts/course_elements:checkpoint",
+  "GoalGate:scripts/course_elements:goal",
+]
+# Runtime module aliases: "@alias:module". `@hud` resolves to the compiled
+# React-Lua HUD at runtime; at compile time hud_driver.waka checks against the
+# declaration stub scripts/hud_api.luau.
+alias = [
+  "@hud:scripts/marble_hud",
+]

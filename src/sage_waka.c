@@ -56,7 +56,13 @@ typedef struct SageWakaInventoryEntry {
 typedef enum SageWakaUndoKind {
     SAGE_UNDO_TRANSFORM = 1,
     SAGE_UNDO_INVENTORY = 2,
-    SAGE_UNDO_RNG = 3
+    SAGE_UNDO_RNG = 3,
+    SAGE_UNDO_VELOCITY = 4,
+    SAGE_UNDO_DAMPING = 5,
+    SAGE_UNDO_BODY_RESET = 6,
+    SAGE_UNDO_CAMERA_POSE = 7,
+    SAGE_UNDO_CAMERA_FOV = 8,
+    SAGE_UNDO_RENDER_VISIBLE = 9
 } SageWakaUndoKind;
 
 typedef struct SageWakaUndoRecord {
@@ -67,6 +73,11 @@ typedef struct SageWakaUndoRecord {
     char item[64];
     uint32_t prev_count;
     uint64_t prev_rng_state;
+    /* M37 body/camera controls: previous values captured for rollback. */
+    float prev_scalars[6]; /* linear+angular velocity, or damping pair */
+    SagePhysBodyState prev_body_state;
+    SageWakaCamera prev_camera;
+    uint32_t prev_render_flags;
 } SageWakaUndoRecord;
 
 struct SageWakaWorld {
@@ -120,6 +131,23 @@ struct SageWakaWorld {
     /* Per-tick drained sage_ui events (Ω17 zero-re-entry FIFO snapshot). */
     SageUiEvent tick_ui_events[SAGE_UI_DEFAULT_MAX_EVENTS];
     uint32_t tick_ui_event_count;
+
+    /* Host services bound for gameplay bindings (borrowed, host-owned). */
+    const SageActionMap* input_actions;
+    const SageInput* input;
+    int32_t input_edges_valid; /* pressed/released visible until the next step */
+    SageWakaCamera* camera;
+    int32_t viewport_w; /* presentation viewport bound by the host (0 = unbound) */
+    int32_t viewport_h;
+
+    /* Contact observations: host queues after each physics step; the next
+     * sage_waka_step publishes them as the visible snapshot for that step. */
+    SageContactEvent* contacts_pending;
+    size_t contact_pending_count;
+    size_t contact_pending_cap;
+    SageContactEvent* contacts_visible;
+    size_t contact_visible_count;
+    size_t contact_visible_cap;
 };
 
 /* =========================================================================
@@ -519,6 +547,22 @@ WakaBindStatus sage_waka_ecs_entity_guid(void* host, WakaEntity entity,
     return WAKA_BIND_OK;
 }
 
+WakaBindStatus sage_waka_ecs_find_by_label(void* host, const char* label,
+                                           WakaEntity* out_val, int* out_present) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageEntity e;
+    if (!w || !w->world || !label || !out_val || !out_present) return WAKA_BIND_ERR_ARGUMENT;
+    e = sage_ecs_find_by_label(w->world, label);
+    if (e == SAGE_NULL_ENTITY) {
+        *out_val = WAKA_NULL_ENTITY;
+        *out_present = 0;
+    } else {
+        *out_val = (WakaEntity)e;
+        *out_present = 1;
+    }
+    return WAKA_BIND_OK;
+}
+
 WakaBindStatus sage_waka_phys_raycast(void* host, WakaVec3 origin, WakaVec3 dir, double max_dist,
                                       SageWakaRayHit* out_val, int* out_present) {
     SageWakaWorld* w = (SageWakaWorld*)host;
@@ -598,6 +642,604 @@ WakaBindStatus sage_waka_phys_apply_impulse(void* host, WakaEntity entity, WakaV
     return WAKA_BIND_OK;
 }
 
+static WakaBindStatus sw_map_phys_status(SageResult r) {
+    switch (r) {
+        case SAGE_OK: return WAKA_BIND_OK;
+        case SAGE_ERR_ARGUMENT: return WAKA_BIND_ERR_ARGUMENT;
+        case SAGE_ERR_INVALID_ENTITY: return WAKA_BIND_ERR_INVALID_HANDLE;
+        case SAGE_ERR_NOT_FOUND: return WAKA_BIND_ERR_NOT_FOUND;
+        case SAGE_ERR_BUSY: return WAKA_BIND_ERR_UNSUPPORTED;
+        case SAGE_ERR_UNSUPPORTED: return WAKA_BIND_ERR_UNSUPPORTED;
+        default: return WAKA_BIND_ERR_ARGUMENT;
+    }
+}
+
+static int sw_entity_ok(SageWakaWorld* w, WakaEntity entity) {
+    if (!w || !w->world) return 0;
+    if (entity == WAKA_NULL_ENTITY) return 0;
+    return sage_ecs_entity_alive(w->world, (SageEntity)entity) ? 1 : 0;
+}
+
+/* Reads a live body's velocity; returns 0 when present, 1 when absent. */
+static int sw_read_velocity(SageWakaWorld* w, SageEntity entity, SageWakaVelocity* out) {
+    float lin[3] = { 0.0f, 0.0f, 0.0f };
+    float ang[3] = { 0.0f, 0.0f, 0.0f };
+    if (!w || !w->physics) return 1;
+    if (sage_phys_body_get_velocity(w->physics, entity, lin, ang) != SAGE_OK) return 1;
+    out->linear.x = lin[0]; out->linear.y = lin[1]; out->linear.z = lin[2];
+    out->angular.x = ang[0]; out->angular.y = ang[1]; out->angular.z = ang[2];
+    return 0;
+}
+
+WakaBindStatus sage_waka_phys_get_velocity(void* host, WakaEntity entity,
+                                           SageWakaVelocity* out_val, int* out_present) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val || !out_present) return WAKA_BIND_ERR_ARGUMENT;
+    if (!sw_entity_ok(w, entity)) return WAKA_BIND_ERR_INVALID_HANDLE;
+    if (!w->physics) return WAKA_BIND_ERR_UNSUPPORTED;
+    if (sw_read_velocity(w, (SageEntity)entity, out_val) != 0) {
+        *out_present = 0;
+        return WAKA_BIND_OK;
+    }
+    *out_present = 1;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_phys_set_velocity(void* host, WakaEntity entity,
+                                           WakaVec3 linear, WakaVec3 angular) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    float lin[3], ang[3];
+    SageResult r;
+    if (!w) return WAKA_BIND_ERR_ARGUMENT;
+    if (!sw_entity_ok(w, entity)) return WAKA_BIND_ERR_INVALID_HANDLE;
+    if (!w->physics) return WAKA_BIND_ERR_UNSUPPORTED;
+    lin[0] = linear.x; lin[1] = linear.y; lin[2] = linear.z;
+    ang[0] = angular.x; ang[1] = angular.y; ang[2] = angular.z;
+    if (w->tx_depth > 0u) {
+        SageWakaVelocity prev;
+        SageWakaUndoRecord rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.kind = SAGE_UNDO_VELOCITY;
+        rec.entity = (SageEntity)entity;
+        if (sw_read_velocity(w, (SageEntity)entity, &prev) == 0) {
+            rec.prev_scalars[0] = prev.linear.x; rec.prev_scalars[1] = prev.linear.y;
+            rec.prev_scalars[2] = prev.linear.z; rec.prev_scalars[3] = prev.angular.x;
+            rec.prev_scalars[4] = prev.angular.y; rec.prev_scalars[5] = prev.angular.z;
+        }
+        if (undo_push(w, &rec) != 0) return WAKA_BIND_ERR_ARGUMENT;
+    }
+    r = sage_phys_body_set_velocity(w->physics, (SageEntity)entity, lin, ang);
+    if (r != SAGE_OK && w->tx_depth > 0u) {
+        SageWakaUndoRecord dropped;
+        (void)undo_pop_kind(w, SAGE_UNDO_VELOCITY, &dropped);
+    }
+    return sw_map_phys_status(r);
+}
+
+WakaBindStatus sage_waka_phys_undo_set_velocity(void* host, uint64_t undo_token) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageWakaUndoRecord rec;
+    (void)undo_token;
+    if (!w || !w->physics) return WAKA_BIND_ERR_ARGUMENT;
+    if (!undo_pop_kind(w, SAGE_UNDO_VELOCITY, &rec)) return WAKA_BIND_OK;
+    if (!sage_ecs_entity_alive(w->world, rec.entity)) return WAKA_BIND_OK;
+    {
+        const float lin[3] = { rec.prev_scalars[0], rec.prev_scalars[1], rec.prev_scalars[2] };
+        const float ang[3] = { rec.prev_scalars[3], rec.prev_scalars[4], rec.prev_scalars[5] };
+        (void)sage_phys_body_set_velocity(w->physics, rec.entity, lin, ang);
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_phys_apply_torque(void* host, WakaEntity entity, WakaVec3 torque) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    float t[3];
+    if (!w) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->world && !sage_ecs_entity_alive(w->world, (SageEntity)entity)) {
+        return WAKA_BIND_ERR_INVALID_HANDLE;
+    }
+    t[0] = torque.x; t[1] = torque.y; t[2] = torque.z;
+    if (w->physics) {
+        (void)sage_phys_body_apply_torque(w->physics, (SageEntity)entity, t);
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_phys_apply_force_at_point(void* host, WakaEntity entity,
+                                                    WakaVec3 force, WakaVec3 point) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    float f[3], p[3];
+    if (!w) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->world && !sage_ecs_entity_alive(w->world, (SageEntity)entity)) {
+        return WAKA_BIND_ERR_INVALID_HANDLE;
+    }
+    f[0] = force.x; f[1] = force.y; f[2] = force.z;
+    p[0] = point.x; p[1] = point.y; p[2] = point.z;
+    if (w->physics) {
+        (void)sage_phys_body_apply_force_at_point(w->physics, (SageEntity)entity, f, p);
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_phys_apply_impulse_at_point(void* host, WakaEntity entity,
+                                                      WakaVec3 impulse, WakaVec3 point) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    float imp[3], p[3];
+    if (!w) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->world && !sage_ecs_entity_alive(w->world, (SageEntity)entity)) {
+        return WAKA_BIND_ERR_INVALID_HANDLE;
+    }
+    imp[0] = impulse.x; imp[1] = impulse.y; imp[2] = impulse.z;
+    p[0] = point.x; p[1] = point.y; p[2] = point.z;
+    if (w->physics) {
+        (void)sage_phys_body_apply_impulse_at_point(w->physics, (SageEntity)entity, imp, p);
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_phys_set_damping(void* host, WakaEntity entity,
+                                          double linear, double angular) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageResult r;
+    if (!w) return WAKA_BIND_ERR_ARGUMENT;
+    if (!isfinite(linear) || !isfinite(angular) || linear < 0.0 || linear > 10.0 ||
+        angular < 0.0 || angular > 10.0) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (!sw_entity_ok(w, entity)) return WAKA_BIND_ERR_INVALID_HANDLE;
+    if (!w->physics) return WAKA_BIND_ERR_UNSUPPORTED;
+    if (w->tx_depth > 0u) {
+        float prev_lin = 0.0f, prev_ang = 0.0f;
+        SageWakaUndoRecord rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.kind = SAGE_UNDO_DAMPING;
+        rec.entity = (SageEntity)entity;
+        (void)sage_phys_body_get_damping(w->physics, (SageEntity)entity, &prev_lin, &prev_ang);
+        rec.prev_scalars[0] = prev_lin;
+        rec.prev_scalars[1] = prev_ang;
+        if (undo_push(w, &rec) != 0) return WAKA_BIND_ERR_ARGUMENT;
+    }
+    r = sage_phys_body_set_damping(w->physics, (SageEntity)entity, (float)linear, (float)angular);
+    if (r != SAGE_OK && w->tx_depth > 0u) {
+        SageWakaUndoRecord dropped;
+        (void)undo_pop_kind(w, SAGE_UNDO_DAMPING, &dropped);
+    }
+    return sw_map_phys_status(r);
+}
+
+WakaBindStatus sage_waka_phys_undo_set_damping(void* host, uint64_t undo_token) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageWakaUndoRecord rec;
+    (void)undo_token;
+    if (!w || !w->physics) return WAKA_BIND_ERR_ARGUMENT;
+    if (!undo_pop_kind(w, SAGE_UNDO_DAMPING, &rec)) return WAKA_BIND_OK;
+    if (!sage_ecs_entity_alive(w->world, rec.entity)) return WAKA_BIND_OK;
+    (void)sage_phys_body_set_damping(w->physics, rec.entity,
+                                     rec.prev_scalars[0], rec.prev_scalars[1]);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_phys_get_body_state(void* host, WakaEntity entity,
+                                             SageWakaBodyState* out_val, int* out_present) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SagePhysBodyState st;
+    SageResult r;
+    if (!w || !out_val || !out_present) return WAKA_BIND_ERR_ARGUMENT;
+    if (!sw_entity_ok(w, entity)) return WAKA_BIND_ERR_INVALID_HANDLE;
+    if (!w->physics) return WAKA_BIND_ERR_UNSUPPORTED;
+    r = sage_phys_body_get_state(w->physics, (SageEntity)entity, &st);
+    if (r == SAGE_ERR_NOT_FOUND) {
+        *out_present = 0;
+        return WAKA_BIND_OK;
+    }
+    if (r != SAGE_OK) return sw_map_phys_status(r);
+    out_val->position.x = st.position_m[0];
+    out_val->position.y = st.position_m[1];
+    out_val->position.z = st.position_m[2];
+    out_val->rotation.x = st.rotation_xyzw[0];
+    out_val->rotation.y = st.rotation_xyzw[1];
+    out_val->rotation.z = st.rotation_xyzw[2];
+    out_val->rotation.w = st.rotation_xyzw[3];
+    out_val->linear_velocity.x = st.linear_velocity_mps[0];
+    out_val->linear_velocity.y = st.linear_velocity_mps[1];
+    out_val->linear_velocity.z = st.linear_velocity_mps[2];
+    out_val->angular_velocity.x = st.angular_velocity_rps[0];
+    out_val->angular_velocity.y = st.angular_velocity_rps[1];
+    out_val->angular_velocity.z = st.angular_velocity_rps[2];
+    *out_present = 1;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_phys_reset_body(void* host, WakaEntity entity,
+                                         const SageWakaBodyState* state) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SagePhysBodyState next;
+    SagePhysBodyState prev;
+    SageResult r;
+    if (!w || !state) return WAKA_BIND_ERR_ARGUMENT;
+    if (!sw_entity_ok(w, entity)) return WAKA_BIND_ERR_INVALID_HANDLE;
+    if (!w->physics) return WAKA_BIND_ERR_UNSUPPORTED;
+    memset(&next, 0, sizeof(next));
+    next.position_m[0] = state->position.x;
+    next.position_m[1] = state->position.y;
+    next.position_m[2] = state->position.z;
+    next.rotation_xyzw[0] = state->rotation.x;
+    next.rotation_xyzw[1] = state->rotation.y;
+    next.rotation_xyzw[2] = state->rotation.z;
+    next.rotation_xyzw[3] = state->rotation.w;
+    next.linear_velocity_mps[0] = state->linear_velocity.x;
+    next.linear_velocity_mps[1] = state->linear_velocity.y;
+    next.linear_velocity_mps[2] = state->linear_velocity.z;
+    next.angular_velocity_rps[0] = state->angular_velocity.x;
+    next.angular_velocity_rps[1] = state->angular_velocity.y;
+    next.angular_velocity_rps[2] = state->angular_velocity.z;
+    memset(&prev, 0, sizeof(prev));
+    if (w->tx_depth > 0u) {
+        SageWakaUndoRecord rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.kind = SAGE_UNDO_BODY_RESET;
+        rec.entity = (SageEntity)entity;
+        /* Capture before mutation so a rollback restores the pre-reset state. */
+        if (sage_phys_body_get_state(w->physics, (SageEntity)entity, &prev) != SAGE_OK) {
+            return WAKA_BIND_ERR_NOT_FOUND;
+        }
+        rec.prev_body_state = prev;
+        if (undo_push(w, &rec) != 0) return WAKA_BIND_ERR_ARGUMENT;
+    }
+    r = sage_phys_body_reset(w->physics, (SageEntity)entity, &next, NULL);
+    if (r != SAGE_OK) {
+        if (w->tx_depth > 0u) {
+            SageWakaUndoRecord dropped;
+            (void)undo_pop_kind(w, SAGE_UNDO_BODY_RESET, &dropped);
+        }
+        return sw_map_phys_status(r);
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_phys_undo_reset_body(void* host, uint64_t undo_token) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageWakaUndoRecord rec;
+    (void)undo_token;
+    if (!w || !w->physics) return WAKA_BIND_ERR_ARGUMENT;
+    if (!undo_pop_kind(w, SAGE_UNDO_BODY_RESET, &rec)) return WAKA_BIND_OK;
+    if (!sage_ecs_entity_alive(w->world, rec.entity)) return WAKA_BIND_OK;
+    (void)sage_phys_body_reset(w->physics, rec.entity, &rec.prev_body_state, NULL);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_phys_raycast_filtered(void* host, WakaVec3 origin, WakaVec3 dir,
+                                                double max_dist, uint32_t layer_mask,
+                                                const WakaEntity* ignore,
+                                                SageWakaRayHit* out_val, int* out_present) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    float from_m[3], to_m[3], dir_f[3];
+    SageEntity ignore_entity = ignore ? (SageEntity)(*ignore) : SAGE_NULL_ENTITY;
+    if (!w || !out_val || !out_present || !isfinite(max_dist) || max_dist <= 0.0) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    from_m[0] = origin.x; from_m[1] = origin.y; from_m[2] = origin.z;
+    dir_f[0] = dir.x; dir_f[1] = dir.y; dir_f[2] = dir.z;
+    if (w->physics) {
+        SageRayHit hit;
+        float len = sqrtf(dir_f[0] * dir_f[0] + dir_f[1] * dir_f[1] + dir_f[2] * dir_f[2]);
+        float inv;
+        if (len <= 1e-6f) return WAKA_BIND_ERR_ARGUMENT;
+        inv = (float)max_dist / len;
+        to_m[0] = from_m[0] + dir_f[0] * inv;
+        to_m[1] = from_m[1] + dir_f[1] * inv;
+        to_m[2] = from_m[2] + dir_f[2] * inv;
+        if (sage_phys_raycast_filtered(w->physics, from_m, to_m, layer_mask, ignore_entity, &hit) == SAGE_OK) {
+            out_val->entity = (WakaEntity)hit.entity;
+            out_val->point.x = hit.point_m[0];
+            out_val->point.y = hit.point_m[1];
+            out_val->point.z = hit.point_m[2];
+            out_val->normal.x = hit.normal[0];
+            out_val->normal.y = hit.normal[1];
+            out_val->normal.z = hit.normal[2];
+            out_val->fraction = hit.fraction;
+            out_val->material_tag = hit.material_tag;
+            *out_present = 1;
+            return WAKA_BIND_OK;
+        }
+    } else if (w->world) {
+        SagePickHit pick;
+        if (sage_ecs_pick_ray(w->world, from_m, dir_f, (float)max_dist, layer_mask, &pick) == SAGE_OK &&
+            pick.entity != ignore_entity) {
+            out_val->entity = (WakaEntity)pick.entity;
+            out_val->point.x = pick.point_m[0];
+            out_val->point.y = pick.point_m[1];
+            out_val->point.z = pick.point_m[2];
+            out_val->normal.x = pick.normal[0];
+            out_val->normal.y = pick.normal[1];
+            out_val->normal.z = pick.normal[2];
+            out_val->fraction = (float)max_dist > 0.0f ? (pick.distance_m / (float)max_dist) : 0.0f;
+            out_val->material_tag = 0u;
+            *out_present = 1;
+            return WAKA_BIND_OK;
+        }
+    }
+    *out_present = 0;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_phys_contact_count(void* host, uint32_t* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    *out_val = w->contact_visible_count > 0xFFFFFFFFu
+                   ? 0xFFFFFFFFu
+                   : (uint32_t)w->contact_visible_count;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_phys_contact(void* host, uint32_t index,
+                                      SageWakaContact* out_val, int* out_present) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    const SageContactEvent* ev;
+    if (!w || !out_val || !out_present) return WAKA_BIND_ERR_ARGUMENT;
+    if ((size_t)index >= w->contact_visible_count) {
+        *out_present = 0;
+        return WAKA_BIND_OK;
+    }
+    ev = &w->contacts_visible[index];
+    out_val->entity_a = (WakaEntity)ev->entity_a;
+    out_val->entity_b = (WakaEntity)ev->entity_b;
+    out_val->point.x = ev->point_a_m[0];
+    out_val->point.y = ev->point_a_m[1];
+    out_val->point.z = ev->point_a_m[2];
+    out_val->normal.x = ev->normal_world_on_b[0];
+    out_val->normal.y = ev->normal_world_on_b[1];
+    out_val->normal.z = ev->normal_world_on_b[2];
+    out_val->relative_speed = ev->relative_speed_mps;
+    out_val->impulse = ev->applied_impulse_ns;
+    out_val->material_tag_a = ev->material_tag_a;
+    out_val->material_tag_b = ev->material_tag_b;
+    *out_present = 1;
+    return WAKA_BIND_OK;
+}
+
+/* =========================================================================
+ * sage.input adapters
+ * =========================================================================*/
+WakaBindStatus sage_waka_input_action_down(void* host, const char* name, int* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageActionId id;
+    if (!w || !name || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->input_actions) return WAKA_BIND_ERR_UNSUPPORTED;
+    id = sage_action_find(w->input_actions, name);
+    if (id == SAGE_INVALID_BINDING_ID) return WAKA_BIND_ERR_NOT_FOUND;
+    *out_val = sage_action_down(w->input_actions, id) ? 1 : 0;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_input_action_pressed(void* host, const char* name, int* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageActionId id;
+    if (!w || !name || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->input_actions) return WAKA_BIND_ERR_UNSUPPORTED;
+    id = sage_action_find(w->input_actions, name);
+    if (id == SAGE_INVALID_BINDING_ID) return WAKA_BIND_ERR_NOT_FOUND;
+    *out_val = (w->input_edges_valid && sage_action_pressed(w->input_actions, id)) ? 1 : 0;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_input_action_released(void* host, const char* name, int* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageActionId id;
+    if (!w || !name || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->input_actions) return WAKA_BIND_ERR_UNSUPPORTED;
+    id = sage_action_find(w->input_actions, name);
+    if (id == SAGE_INVALID_BINDING_ID) return WAKA_BIND_ERR_NOT_FOUND;
+    *out_val = (w->input_edges_valid && sage_action_released(w->input_actions, id)) ? 1 : 0;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_input_axis(void* host, const char* name, double* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageAxisId id;
+    if (!w || !name || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->input_actions) return WAKA_BIND_ERR_UNSUPPORTED;
+    id = sage_axis_find(w->input_actions, name);
+    if (id == SAGE_INVALID_BINDING_ID) return WAKA_BIND_ERR_NOT_FOUND;
+    *out_val = (double)sage_axis_value(w->input_actions, id);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_input_mouse_dx(void* host, double* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->input) return WAKA_BIND_ERR_UNSUPPORTED;
+    *out_val = (double)w->input->mouse_dx;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_input_mouse_dy(void* host, double* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->input) return WAKA_BIND_ERR_UNSUPPORTED;
+    *out_val = (double)w->input->mouse_dy;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_input_mouse_wheel(void* host, double* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->input) return WAKA_BIND_ERR_UNSUPPORTED;
+    *out_val = (double)w->input->mouse_wheel;
+    return WAKA_BIND_OK;
+}
+
+/* =========================================================================
+ * sage.camera adapters
+ * =========================================================================*/
+WakaBindStatus sage_waka_camera_set_pose(void* host, WakaVec3 position, WakaVec3 target) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    double dx, dy, dz;
+    if (!w || !w->camera) return WAKA_BIND_ERR_UNSUPPORTED;
+    dx = (double)target.x - (double)position.x;
+    dy = (double)target.y - (double)position.y;
+    dz = (double)target.z - (double)position.z;
+    if (dx * dx + dy * dy + dz * dz < 1e-8) return WAKA_BIND_ERR_ARGUMENT;
+    if (w->tx_depth > 0u) {
+        SageWakaUndoRecord rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.kind = SAGE_UNDO_CAMERA_POSE;
+        rec.prev_camera = *w->camera;
+        if (undo_push(w, &rec) != 0) return WAKA_BIND_ERR_ARGUMENT;
+    }
+    w->camera->position[0] = position.x;
+    w->camera->position[1] = position.y;
+    w->camera->position[2] = position.z;
+    w->camera->target[0] = target.x;
+    w->camera->target[1] = target.y;
+    w->camera->target[2] = target.z;
+    w->camera->valid = 1;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_camera_undo_pose(void* host, uint64_t undo_token) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageWakaUndoRecord rec;
+    (void)undo_token;
+    if (!w || !w->camera) return WAKA_BIND_ERR_UNSUPPORTED;
+    if (!undo_pop_kind(w, SAGE_UNDO_CAMERA_POSE, &rec)) return WAKA_BIND_OK;
+    memcpy(w->camera->position, rec.prev_camera.position, sizeof(w->camera->position));
+    memcpy(w->camera->target, rec.prev_camera.target, sizeof(w->camera->target));
+    w->camera->valid = rec.prev_camera.valid;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_camera_set_fov(void* host, double fov_y_degrees) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !w->camera) return WAKA_BIND_ERR_UNSUPPORTED;
+    if (!isfinite(fov_y_degrees) || fov_y_degrees < 10.0 || fov_y_degrees > 160.0) {
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (w->tx_depth > 0u) {
+        SageWakaUndoRecord rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.kind = SAGE_UNDO_CAMERA_FOV;
+        rec.prev_camera = *w->camera;
+        if (undo_push(w, &rec) != 0) return WAKA_BIND_ERR_ARGUMENT;
+    }
+    w->camera->fov_y_degrees = (float)fov_y_degrees;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_camera_undo_fov(void* host, uint64_t undo_token) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageWakaUndoRecord rec;
+    (void)undo_token;
+    if (!w || !w->camera) return WAKA_BIND_ERR_UNSUPPORTED;
+    if (!undo_pop_kind(w, SAGE_UNDO_CAMERA_FOV, &rec)) return WAKA_BIND_OK;
+    w->camera->fov_y_degrees = rec.prev_camera.fov_y_degrees;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_camera_get_position(void* host, WakaVec3* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->camera || !w->camera->valid) return WAKA_BIND_ERR_UNSUPPORTED;
+    out_val->x = w->camera->position[0];
+    out_val->y = w->camera->position[1];
+    out_val->z = w->camera->position[2];
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_camera_get_target(void* host, WakaVec3* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->camera || !w->camera->valid) return WAKA_BIND_ERR_UNSUPPORTED;
+    out_val->x = w->camera->target[0];
+    out_val->y = w->camera->target[1];
+    out_val->z = w->camera->target[2];
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_camera_get_fov(void* host, double* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->camera || !w->camera->valid) return WAKA_BIND_ERR_UNSUPPORTED;
+    *out_val = (double)w->camera->fov_y_degrees;
+    return WAKA_BIND_OK;
+}
+
+/* =========================================================================
+ * sage.render adapters (render-binding visibility flag)
+ * =========================================================================*/
+WakaBindStatus sage_waka_render_set_visible(void* host, WakaEntity entity, int visible) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    const SageRenderBinding* rb;
+    SageRenderBinding next;
+    if (!w || !w->world) return WAKA_BIND_ERR_ARGUMENT;
+    if (!sw_entity_ok(w, entity)) return WAKA_BIND_ERR_INVALID_HANDLE;
+    rb = sage_ecs_render_binding_get(w->world, (SageEntity)entity);
+    if (!rb) return WAKA_BIND_ERR_NOT_FOUND;
+    next = *rb;
+    if (visible) next.flags &= ~(uint32_t)SAGE_RENDER_BINDING_HIDDEN;
+    else next.flags |= (uint32_t)SAGE_RENDER_BINDING_HIDDEN;
+    if (w->tx_depth > 0u) {
+        SageWakaUndoRecord rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.kind = SAGE_UNDO_RENDER_VISIBLE;
+        rec.entity = (SageEntity)entity;
+        rec.prev_render_flags = rb->flags;
+        if (undo_push(w, &rec) != 0) return WAKA_BIND_ERR_ARGUMENT;
+    }
+    if (sage_ecs_render_binding_set(w->world, (SageEntity)entity, &next) != SAGE_OK) {
+        if (w->tx_depth > 0u) {
+            SageWakaUndoRecord dropped;
+            (void)undo_pop_kind(w, SAGE_UNDO_RENDER_VISIBLE, &dropped);
+        }
+        return WAKA_BIND_ERR_ARGUMENT;
+    }
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_render_undo_visibility(void* host, uint64_t undo_token) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    SageWakaUndoRecord rec;
+    const SageRenderBinding* rb;
+    SageRenderBinding next;
+    (void)undo_token;
+    if (!w || !w->world) return WAKA_BIND_ERR_ARGUMENT;
+    if (!undo_pop_kind(w, SAGE_UNDO_RENDER_VISIBLE, &rec)) return WAKA_BIND_OK;
+    if (!sage_ecs_entity_alive(w->world, rec.entity)) return WAKA_BIND_OK;
+    rb = sage_ecs_render_binding_get(w->world, rec.entity);
+    if (!rb) return WAKA_BIND_OK;
+    next = *rb;
+    next.flags = rec.prev_render_flags;
+    (void)sage_ecs_render_binding_set(w->world, rec.entity, &next);
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_render_is_visible(void* host, WakaEntity entity, int* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    const SageRenderBinding* rb;
+    if (!w || !w->world || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    if (!sw_entity_ok(w, entity)) return WAKA_BIND_ERR_INVALID_HANDLE;
+    rb = sage_ecs_render_binding_get(w->world, (SageEntity)entity);
+    *out_val = (rb && (rb->flags & SAGE_RENDER_BINDING_HIDDEN) == 0u) ? 1 : 0;
+    return WAKA_BIND_OK;
+}
+
+/* =========================================================================
+ * sage.ui viewport adapters
+ * =========================================================================*/
+WakaBindStatus sage_waka_ui_viewport_width(void* host, double* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    *out_val = (double)w->viewport_w;
+    return WAKA_BIND_OK;
+}
+
+WakaBindStatus sage_waka_ui_viewport_height(void* host, double* out_val) {
+    SageWakaWorld* w = (SageWakaWorld*)host;
+    if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
+    *out_val = (double)w->viewport_h;
+    return WAKA_BIND_OK;
+}
+
 static int sw_parse_audio_quantize(const char* q, SageAudioQuantize* out_q) {
     if (!q || !out_q) return 0;
     if (strcmp(q, "immediate") == 0) { *out_q = SAGE_AUDIO_QUANTIZE_IMMEDIATE; return 1; }
@@ -634,9 +1276,11 @@ WakaBindStatus sage_waka_audio_music_set_tempo(void* host, double bpm, uint32_t 
         beats_per_bar == 0u || beats_per_bar > 16u) {
         return WAKA_BIND_ERR_ARGUMENT;
     }
-    if (w->audio) {
-        SageResult r = sage_audio_music_set_tempo(w->audio, (float)bpm, beats_per_bar);
-        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
+    /* A missing audio service is not a silent no-op: callers must guard or
+     * register placeholder resources before emitting audio. */
+    if (!w->audio) return WAKA_BIND_ERR_UNSUPPORTED;
+    if (sage_audio_music_set_tempo(w->audio, (float)bpm, beats_per_bar) != SAGE_OK) {
+        return WAKA_BIND_ERR_ARGUMENT;
     }
     return WAKA_BIND_OK;
 }
@@ -644,9 +1288,9 @@ WakaBindStatus sage_waka_audio_music_set_tempo(void* host, double bpm, uint32_t 
 WakaBindStatus sage_waka_audio_music_start(void* host, int restart_transport) {
     SageWakaWorld* w = (SageWakaWorld*)host;
     if (!w) return WAKA_BIND_ERR_ARGUMENT;
-    if (w->audio) {
-        SageResult r = sage_audio_music_start(w->audio, restart_transport ? 1 : 0);
-        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->audio) return WAKA_BIND_ERR_UNSUPPORTED;
+    if (sage_audio_music_start(w->audio, restart_transport ? 1 : 0) != SAGE_OK) {
+        return WAKA_BIND_ERR_ARGUMENT;
     }
     return WAKA_BIND_OK;
 }
@@ -654,10 +1298,8 @@ WakaBindStatus sage_waka_audio_music_start(void* host, int restart_transport) {
 WakaBindStatus sage_waka_audio_music_pause(void* host) {
     SageWakaWorld* w = (SageWakaWorld*)host;
     if (!w) return WAKA_BIND_ERR_ARGUMENT;
-    if (w->audio) {
-        SageResult r = sage_audio_music_pause(w->audio);
-        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
-    }
+    if (!w->audio) return WAKA_BIND_ERR_UNSUPPORTED;
+    if (sage_audio_music_pause(w->audio) != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
     return WAKA_BIND_OK;
 }
 
@@ -665,7 +1307,8 @@ WakaBindStatus sage_waka_audio_music_bar(void* host, uint32_t* out_val) {
     SageWakaWorld* w = (SageWakaWorld*)host;
     uint32_t bar = 0u;
     if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
-    if (w->audio) sage_audio_music_position(w->audio, &bar, NULL, NULL);
+    if (!w->audio) return WAKA_BIND_ERR_UNSUPPORTED;
+    sage_audio_music_position(w->audio, &bar, NULL, NULL);
     *out_val = bar;
     return WAKA_BIND_OK;
 }
@@ -674,7 +1317,8 @@ WakaBindStatus sage_waka_audio_music_beat(void* host, uint32_t* out_val) {
     SageWakaWorld* w = (SageWakaWorld*)host;
     uint32_t beat = 0u;
     if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
-    if (w->audio) sage_audio_music_position(w->audio, NULL, &beat, NULL);
+    if (!w->audio) return WAKA_BIND_ERR_UNSUPPORTED;
+    sage_audio_music_position(w->audio, NULL, &beat, NULL);
     *out_val = beat;
     return WAKA_BIND_OK;
 }
@@ -683,7 +1327,8 @@ WakaBindStatus sage_waka_audio_music_beat_fraction(void* host, double* out_val) 
     SageWakaWorld* w = (SageWakaWorld*)host;
     float frac = 0.0f;
     if (!w || !out_val) return WAKA_BIND_ERR_ARGUMENT;
-    if (w->audio) sage_audio_music_position(w->audio, NULL, NULL, &frac);
+    if (!w->audio) return WAKA_BIND_ERR_UNSUPPORTED;
+    sage_audio_music_position(w->audio, NULL, NULL, &frac);
     *out_val = (double)frac;
     return WAKA_BIND_OK;
 }
@@ -693,9 +1338,9 @@ WakaBindStatus sage_waka_audio_stem_fade(void* host, uint32_t stem, double gain,
     if (!w || !isfinite(gain) || gain < 0.0 || !isfinite(duration_seconds) || duration_seconds < 0.0) {
         return WAKA_BIND_ERR_ARGUMENT;
     }
-    if (w->audio) {
-        SageResult r = sage_audio_stem_fade(w->audio, (SageAudioStem)stem, (float)gain, (float)duration_seconds);
-        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->audio) return WAKA_BIND_ERR_UNSUPPORTED;
+    if (sage_audio_stem_fade(w->audio, (SageAudioStem)stem, (float)gain, (float)duration_seconds) != SAGE_OK) {
+        return WAKA_BIND_ERR_ARGUMENT;
     }
     return WAKA_BIND_OK;
 }
@@ -708,10 +1353,11 @@ WakaBindStatus sage_waka_audio_stem_fade_quantized(void* host, uint32_t stem, do
         !sw_parse_audio_quantize(quantize, &q)) {
         return WAKA_BIND_ERR_ARGUMENT;
     }
-    if (w->audio) {
-        SageResult r = sage_audio_stem_fade_quantized(w->audio, (SageAudioStem)stem,
-                                                      (float)gain, (float)duration_seconds, q);
-        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->audio) return WAKA_BIND_ERR_UNSUPPORTED;
+    if (sage_audio_stem_fade_quantized(w->audio, (SageAudioStem)stem,
+                                       (float)gain, (float)duration_seconds, q) != SAGE_OK) {
+        /* Unknown stem handles are rejected, never silently ignored. */
+        return WAKA_BIND_ERR_ARGUMENT;
     }
     return WAKA_BIND_OK;
 }
@@ -722,9 +1368,9 @@ WakaBindStatus sage_waka_audio_stinger_queue(void* host, uint32_t event, double 
     if (!w || !isfinite(intensity) || intensity < 0.0 || !sw_parse_audio_quantize(quantize, &q)) {
         return WAKA_BIND_ERR_ARGUMENT;
     }
-    if (w->audio) {
-        SageResult r = sage_audio_stinger_queue(w->audio, (SageAudioEvent)event, (float)intensity, q);
-        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->audio) return WAKA_BIND_ERR_UNSUPPORTED;
+    if (sage_audio_stinger_queue(w->audio, (SageAudioEvent)event, (float)intensity, q) != SAGE_OK) {
+        return WAKA_BIND_ERR_ARGUMENT;
     }
     return WAKA_BIND_OK;
 }
@@ -734,10 +1380,10 @@ WakaBindStatus sage_waka_audio_parameter_fade(void* host, uint32_t parameter, do
     if (!w || !isfinite(value) || !isfinite(duration_seconds) || duration_seconds < 0.0) {
         return WAKA_BIND_ERR_ARGUMENT;
     }
-    if (w->audio) {
-        SageResult r = sage_audio_parameter_fade(w->audio, (SageAudioParameter)parameter,
-                                                 (float)value, (float)duration_seconds);
-        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->audio) return WAKA_BIND_ERR_UNSUPPORTED;
+    if (sage_audio_parameter_fade(w->audio, (SageAudioParameter)parameter,
+                                  (float)value, (float)duration_seconds) != SAGE_OK) {
+        return WAKA_BIND_ERR_ARGUMENT;
     }
     return WAKA_BIND_OK;
 }
@@ -747,9 +1393,9 @@ WakaBindStatus sage_waka_audio_bus_fade(void* host, uint32_t bus, double gain, d
     if (!w || !isfinite(gain) || gain < 0.0 || !isfinite(duration_seconds) || duration_seconds < 0.0) {
         return WAKA_BIND_ERR_ARGUMENT;
     }
-    if (w->audio) {
-        SageResult r = sage_audio_bus_fade(w->audio, (SageAudioBus)bus, (float)gain, (float)duration_seconds);
-        if (r != SAGE_OK) return WAKA_BIND_ERR_ARGUMENT;
+    if (!w->audio) return WAKA_BIND_ERR_UNSUPPORTED;
+    if (sage_audio_bus_fade(w->audio, (SageAudioBus)bus, (float)gain, (float)duration_seconds) != SAGE_OK) {
+        return WAKA_BIND_ERR_ARGUMENT;
     }
     return WAKA_BIND_OK;
 }
@@ -1424,6 +2070,8 @@ void sage_waka_destroy(SageWakaWorld* w) {
     sw_free(w, w->waits);
     sw_free(w, w->inv);
     sw_free(w, w->undo_log);
+    sw_free(w, w->contacts_pending);
+    sw_free(w, w->contacts_visible);
     alloc.free(w, alloc.user_data);
 }
 
@@ -1443,6 +2091,46 @@ void sage_waka_set_audio(SageWakaWorld* w, SageAudioMixer* audio) {
 
 void sage_waka_set_ui(SageWakaWorld* w, SageUiContext* ui) {
     if (w) w->ui = ui;
+}
+
+SageResult sage_waka_set_camera(SageWakaWorld* w, SageWakaCamera* camera) {
+    if (!w) return SAGE_ERR_ARGUMENT;
+    w->camera = camera;
+    return SAGE_OK;
+}
+
+SageResult sage_waka_set_viewport(SageWakaWorld* w, int32_t width, int32_t height) {
+    if (!w) return SAGE_ERR_ARGUMENT;
+    if (width < 0 || height < 0) return SAGE_ERR_ARGUMENT;
+    w->viewport_w = width;
+    w->viewport_h = height;
+    return SAGE_OK;
+}
+
+SageResult sage_waka_set_input(SageWakaWorld* w,
+                               const SageActionMap* actions,
+                               const SageInput* input) {
+    if (!w) return SAGE_ERR_ARGUMENT;
+    w->input_actions = actions;
+    w->input = input;
+    /* A new host sample re-arms pressed/released edges for the next step. */
+    w->input_edges_valid = (actions || input) ? 1 : 0;
+    return SAGE_OK;
+}
+
+SageResult sage_waka_queue_contact(SageWakaWorld* w, const SageContactEvent* event) {
+    if (!w || !event) return SAGE_ERR_ARGUMENT;
+    if (w->contact_pending_count >= 65536u) return SAGE_ERR_LIMIT;
+    if (w->contact_pending_count == w->contact_pending_cap) {
+        size_t ncap = w->contact_pending_cap ? w->contact_pending_cap * 2u : 16u;
+        SageContactEvent* next = (SageContactEvent*)sw_realloc(
+            w, w->contacts_pending, ncap * sizeof(*next));
+        if (!next) return SAGE_ERR_NOMEM;
+        w->contacts_pending = next;
+        w->contact_pending_cap = ncap;
+    }
+    w->contacts_pending[w->contact_pending_count++] = *event;
+    return SAGE_OK;
 }
 
 SageWorld* sage_waka_world(const SageWakaWorld* w) { return w ? w->world : NULL; }
@@ -1649,8 +2337,23 @@ SageResult sage_waka_step(SageWakaWorld* w, char* err_buf, size_t err_cap) {
         }
     }
 
+    /* Publish contacts queued since the previous step as this step's visible
+     * observation snapshot; the previous snapshot is dropped. */
+    {
+        SageContactEvent* tmp_events = w->contacts_visible;
+        size_t tmp_cap = w->contact_visible_cap;
+        w->contacts_visible = w->contacts_pending;
+        w->contact_visible_count = w->contact_pending_count;
+        w->contact_visible_cap = w->contact_pending_cap;
+        w->contacts_pending = tmp_events;
+        w->contact_pending_cap = tmp_cap;
+        w->contact_pending_count = 0u;
+    }
+
     w->ticks++;
     rc = waka_vm_step(w->vm, local_err, sizeof(local_err));
+    /* Pressed/released edges are single-tick observations. */
+    w->input_edges_valid = 0;
     if (rc != 0) {
         w->last_result = SAGE_ERR_ARGUMENT;
         copy_str(w->last_error, sizeof(w->last_error), local_err);

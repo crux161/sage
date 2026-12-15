@@ -788,6 +788,31 @@ if(TARGET sage_waka_digests AND Python3_Interpreter_FOUND AND NOT CMAKE_CROSSCOM
 endif()
 
 # ---------------------------------------------------------------------------
+# M37 / MarbleCourse slice: SAGE 3D gameplay host core + S3 scene cooker
+# ---------------------------------------------------------------------------
+if(TARGET sage_waka)
+    add_library(sage_host3d STATIC src/sage_host3d.c)
+    target_include_directories(sage_host3d
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+    )
+    target_compile_features(sage_host3d PUBLIC c_std_99)
+    set_target_properties(sage_host3d PROPERTIES C_EXTENSIONS OFF)
+    target_link_libraries(sage_host3d
+        PUBLIC sage_asset sage_ecs sage_phys sage_platform sage_waka
+    )
+endif()
+
+if(NOT CMAKE_CROSSCOMPILING)
+    add_executable(sage_scene_cook tools/sage_scene_cook.cpp)
+    target_compile_features(sage_scene_cook PRIVATE cxx_std_17)
+    set_target_properties(sage_scene_cook PROPERTIES CXX_EXTENSIONS OFF)
+    sage_apply_cxx_portability(sage_scene_cook)
+    target_link_libraries(sage_scene_cook PRIVATE sage_asset sage_ecs sage_platform)
+endif()
+
+# ---------------------------------------------------------------------------
 # M20.5: optional Vibrant (.vbr / VBR1) tier-3 cinematic volume backend.
 #
 # Apache-2.0 sibling snapshot in vendor/vibrant (override -DSAGE_VIBRANT_DIR=...).
@@ -1561,6 +1586,15 @@ if(SAGE_BUILD_SDL3_DEMO)
         add_dependencies(sage_arena3d_demo sage_demo_pack)
     endif()
 
+    if(TARGET sage_host3d)
+        add_executable(sage_player3d tools/sage_player3d.cpp)
+        target_compile_features(sage_player3d PRIVATE cxx_std_17)
+        set_target_properties(sage_player3d PROPERTIES CXX_EXTENSIONS OFF)
+        sage_apply_cxx_portability(sage_player3d)
+        target_link_libraries(sage_player3d PRIVATE
+            sage_host3d sage_platform_sdl3 sage_render3d sage_asset sage_ui sage_audio sage_platform)
+    endif()
+
     add_executable(sage_sky_demo examples/raylib/sky_demo.cpp)
     target_compile_features(sage_sky_demo PRIVATE cxx_std_11)
     set_target_properties(sage_sky_demo PROPERTIES CXX_EXTENSIONS OFF)
@@ -2061,6 +2095,49 @@ if(SAGE_BUILD_TESTS)
         target_link_libraries(sage_waka_test PRIVATE sage_waka sage_waka_shared sage_phys sage_ecs sage_platform)
         add_dependencies(sage_waka_test sage_waka_digests)
         add_test(NAME sage_waka_test COMMAND sage_waka_test "${SAGE_WAKA_GEN_DIGEST}")
+
+        if(TARGET sage_host3d)
+            add_executable(sage_marble_slice_test tests/sage_marble_slice_test.c)
+            target_compile_features(sage_marble_slice_test PRIVATE c_std_99)
+            set_target_properties(sage_marble_slice_test PROPERTIES C_EXTENSIONS OFF)
+            target_include_directories(sage_marble_slice_test PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/bindings
+                ${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka/include
+            )
+            target_link_libraries(sage_marble_slice_test PRIVATE
+                sage_host3d sage_waka sage_waka_shared sage_phys sage_ecs sage_platform)
+            add_dependencies(sage_marble_slice_test sage_waka_digests)
+            add_test(NAME sage_marble_slice_test COMMAND sage_marble_slice_test "${SAGE_WAKA_GEN_DIGEST}")
+            set_tests_properties(sage_marble_slice_test PROPERTIES TIMEOUT 120)
+
+            add_executable(sage_marble_game_test tests/sage_marble_game_test.c)
+            target_compile_features(sage_marble_game_test PRIVATE c_std_99)
+            set_target_properties(sage_marble_game_test PROPERTIES C_EXTENSIONS OFF)
+            target_include_directories(sage_marble_game_test PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/bindings
+                ${CMAKE_CURRENT_SOURCE_DIR}/vendor/waka/include
+            )
+            target_link_libraries(sage_marble_game_test PRIVATE
+                sage_host3d sage_waka sage_waka_shared sage_phys sage_ecs sage_platform sage_audio sage_ui)
+            add_dependencies(sage_marble_game_test sage_waka_digests)
+            if(Python3_Interpreter_FOUND)
+                if(TARGET sage_player3d)
+                    set(_sage_marble_player "${CMAKE_BINARY_DIR}/sage_player3d")
+                else()
+                    set(_sage_marble_player "")
+                endif()
+                if(TARGET sage_scene_cook AND TARGET sage_pack AND TARGET fude)
+                    add_test(NAME sage_marble_course_test COMMAND "${CMAKE_COMMAND}" -E env
+                        "SAGE_BUILD=${CMAKE_CURRENT_BINARY_DIR}"
+                        "SAGE_SLICE_TEST=$<TARGET_FILE:sage_marble_slice_test>"
+                        "SAGE_GAME_TEST=$<TARGET_FILE:sage_marble_game_test>"
+                        "SAGE_PLAYER3D=${_sage_marble_player}"
+                        "SAGE_MARBLE_PROJECT=${CMAKE_CURRENT_SOURCE_DIR}/MarbleCourse"
+                        "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_marble_course.py")
+                    set_tests_properties(sage_marble_course_test PROPERTIES TIMEOUT 300)
+                endif()
+            endif()
+        endif()
 
         add_executable(sage_react_ui_test tests/sage_react_ui_test.cpp)
         target_compile_features(sage_react_ui_test PRIVATE cxx_std_17)

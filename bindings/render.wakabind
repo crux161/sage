@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[module]
+name = "sage.render"
+header = "sage_waka_bindings.h"
+version = 1
+doc = "Entity presentation controls for 3D hosts rendering ECS entities with render bindings."
+
+[[fn]]
+waka = "set_visible(entity: Entity, visible: boolean)"
+c = "sage_waka_render_set_visible"
+effect = "write"
+undo = "sage_waka_render_undo_visibility"
+doc = "Show or hide an entity's render binding (SAGE_RENDER_BINDING_HIDDEN flag), with transactional undo support."
+stability = "stable"
+capability = "render.visibility"
+
+[[fn]]
+waka = "is_visible(entity: Entity): boolean"
+c = "sage_waka_render_is_visible"
+effect = "read"
+doc = "Whether an entity carries a render binding that is not marked hidden."
+stability = "stable"
+capability = "render.visibility"

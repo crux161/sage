@@ -1,0 +1,395 @@
+--!strict
+-- MarbleCourse run manager: committed run state plus structured run/restart
+-- lifetimes.
+--
+-- Policy (see MarbleCourse/README.md):
+--   * R starts a fresh run at any time (new run id, countdown, timer/coins/
+--     checkpoint/obstacle state reset via the run-id broadcast).
+--   * Countdown 3-2-1-GO locks movement input; the timer starts at GO.
+--   * Falling out preserves elapsed time and coins of the current run and
+--     restores the marble at the latest checkpoint.
+--   * Goal completion freezes the timer and shows a summary until R.
+--
+-- Committed state lives in a transactional waka.Map so component `var`
+-- fields and module helpers can share it and rollback stays coherent.
+local sage = require("@sage")
+
+local M = {}
+
+local state = waka.Map.new()
+
+-- Tuning (documented in MarbleCourse/README.md).
+local COUNTDOWN_TICKS = 180       -- 3 s at 60 Hz
+local COUNTDOWN_STEP_TICKS = 60   -- ticks per displayed countdown digit
+local GO_BANNER_TICKS = 40        -- "GO!" banner duration after the lock releases
+local FALL_OUT_MESSAGE_TICKS = 60 -- ~1 s fall-out message
+local CHECKPOINT_MESSAGE_TICKS = 45
+local BOOST_MESSAGE_TICKS = 90
+local START_X = 0.0
+local START_Y = 0.5
+local START_Z = 0.0
+
+local function num(key: string, fallback: number): number
+    local v = state:get(key)
+    if type(v) == "number" then
+        return v
+    end
+    return fallback
+end
+
+local function str(key: string): string
+    local v = state:get(key)
+    if type(v) == "string" then
+        return v
+    end
+    return ""
+end
+
+local function format_time(seconds: number): string
+    local tenths = math.floor(seconds * 10.0 + 0.0001)
+    local minutes = math.floor(tenths / 600.0)
+    local rest = tenths - minutes * 600.0
+    local secs = math.floor(rest / 10.0)
+    local frac = rest - secs * 10.0
+    return string.format("%02d:%02d.%d", minutes, secs, frac)
+end
+
+-- Initializes every committed field once (idempotent; order-independent for
+-- component on_spawn fibers).
+@transacts
+function M.ensure()
+    if state:has("run_id") then
+        return
+    end
+    state:set("run_id", 0)
+    state:set("phase", "idle")
+    state:set("countdown_end", 0)
+    state:set("go_until", 0)
+    state:set("elapsed", 0.0)
+    state:set("coins", 0)
+    state:set("coins_total", 0)
+    state:set("spawn_x", START_X)
+    state:set("spawn_y", START_Y)
+    state:set("spawn_z", START_Z)
+    state:set("message", "")
+    state:set("message_until", 0)
+    state:set("boost_ticks", 0)
+    state:set("finish_time", 0.0)
+    state:set("finish_coins", 0)
+    state:set("best_time", 0.0)
+    state:set("new_best", false)
+    state:set("runs_started", 0)
+    state:set("runs_finished", 0)
+end
+
+-- ---------------------------------------------------------------------------
+-- Committed state readers (safe from every effect context)
+-- ---------------------------------------------------------------------------
+function M.run_id(): number
+    return num("run_id", 0)
+end
+
+function M.phase(): string
+    return str("phase")
+end
+
+function M.elapsed(): number
+    return num("elapsed", 0.0)
+end
+
+function M.coins(): number
+    return num("coins", 0)
+end
+
+function M.coins_total(): number
+    return num("coins_total", 0)
+end
+
+function M.spawn_x(): number
+    return num("spawn_x", START_X)
+end
+
+function M.spawn_y(): number
+    return num("spawn_y", START_Y)
+end
+
+function M.spawn_z(): number
+    return num("spawn_z", START_Z)
+end
+
+function M.best_time(): number
+    return num("best_time", 0.0)
+end
+
+function M.finish_time(): number
+    return num("finish_time", 0.0)
+end
+
+function M.finish_coins(): number
+    return num("finish_coins", 0)
+end
+
+function M.new_best(): boolean
+    local v = state:get("new_best")
+    return v == true
+end
+
+function M.runs_started(): number
+    return num("runs_started", 0)
+end
+
+function M.runs_finished(): number
+    return num("runs_finished", 0)
+end
+
+-- Movement input is enabled only while the timer is running (locked during
+-- the countdown and after the goal summary).
+function M.control_enabled(): boolean
+    return M.phase() == "running"
+end
+
+function M.countdown_label(): string
+    local phase = M.phase()
+    local now = sage.time.ticks()
+    if phase == "countdown" then
+        local left = num("countdown_end", 0) - now
+        if left <= 0 then
+            return "GO!"
+        end
+        local digit = math.ceil(left / COUNTDOWN_STEP_TICKS)
+        if digit < 1 then
+            digit = 1
+        end
+        if digit > 3 then
+            digit = 3
+        end
+        return tostring(digit)
+    end
+    if phase == "running" and now < num("go_until", 0) then
+        return "GO!"
+    end
+    return ""
+end
+
+function M.timer_text(): string
+    if M.phase() == "finished" then
+        return format_time(M.finish_time())
+    end
+    return format_time(M.elapsed())
+end
+
+function M.summary_time_text(): string
+    return format_time(M.finish_time())
+end
+
+function M.best_text(): string
+    local best = M.best_time()
+    if best <= 0.0 then
+        return "--:--.-"
+    end
+    return format_time(best)
+end
+
+function M.message(): string
+    if sage.time.ticks() >= num("message_until", 0) then
+        return ""
+    end
+    return str("message")
+end
+
+function M.boost_active(): boolean
+    return num("boost_ticks", 0) > 0
+end
+
+-- ---------------------------------------------------------------------------
+-- Committed state writers (called from gameplay systems)
+-- ---------------------------------------------------------------------------
+@transacts
+function M.register_coin()
+    M.ensure()
+    state:set("coins_total", num("coins_total", 0) + 1)
+end
+
+@transacts
+function M.add_coin(): boolean
+    M.ensure()
+    if str("phase") ~= "running" then
+        return false
+    end
+    state:set("coins", num("coins", 0) + 1)
+    return true
+end
+
+@transacts
+function M.set_checkpoint(x: number, y: number, z: number): boolean
+    M.ensure()
+    if str("phase") ~= "running" then
+        return false
+    end
+    if num("spawn_x", START_X) == x and num("spawn_y", START_Y) == y and num("spawn_z", START_Z) == z then
+        return false
+    end
+    state:set("spawn_x", x)
+    state:set("spawn_y", y)
+    state:set("spawn_z", z)
+    state:set("message", "CHECKPOINT")
+    state:set("message_until", sage.time.ticks() + CHECKPOINT_MESSAGE_TICKS)
+    return true
+end
+
+@transacts
+function M.note_fall_out()
+    M.ensure()
+    if str("phase") ~= "running" then
+        return
+    end
+    state:set("message", "FELL OUT - RESPAWNING")
+    state:set("message_until", sage.time.ticks() + FALL_OUT_MESSAGE_TICKS)
+end
+
+@transacts
+function M.note_boost()
+    M.ensure()
+    state:set("boost_ticks", BOOST_MESSAGE_TICKS)
+end
+
+@transacts
+function M.complete_run(): boolean
+    M.ensure()
+    if str("phase") ~= "running" then
+        return false
+    end
+    local elapsed = num("elapsed", 0.0)
+    local best = num("best_time", 0.0)
+    local is_best = best <= 0.0 or elapsed < best
+    if is_best then
+        state:set("best_time", elapsed)
+    end
+    state:set("phase", "finished")
+    state:set("new_best", is_best)
+    state:set("finish_time", elapsed)
+    state:set("finish_coins", num("coins", 0))
+    state:set("runs_finished", num("runs_finished", 0) + 1)
+    state:set("message", "")
+    state:set("message_until", 0)
+    -- Wakes the run-lifetime arm, which keeps the summary frozen until R.
+    sage.events.post("run.goal_reached", nil)
+    return true
+end
+
+-- Starts a completely fresh run: new run id (elements reset lazily on the id
+-- change), countdown lock, zeroed timer/coins, start-pad spawn, no boosts.
+@transacts
+function M.start_run()
+    M.ensure()
+    local now = sage.time.ticks()
+    state:set("run_id", num("run_id", 0) + 1)
+    state:set("phase", "countdown")
+    state:set("countdown_end", now + COUNTDOWN_TICKS)
+    state:set("go_until", 0)
+    state:set("elapsed", 0.0)
+    state:set("coins", 0)
+    state:set("spawn_x", START_X)
+    state:set("spawn_y", START_Y)
+    state:set("spawn_z", START_Z)
+    state:set("message", "")
+    state:set("message_until", 0)
+    state:set("boost_ticks", 0)
+    state:set("finish_time", 0.0)
+    state:set("finish_coins", 0)
+    state:set("new_best", false)
+    state:set("runs_started", num("runs_started", 0) + 1)
+end
+
+@transacts
+function M.begin_running()
+    M.ensure()
+    if str("phase") ~= "countdown" then
+        return
+    end
+    local now = sage.time.ticks()
+    state:set("phase", "running")
+    state:set("elapsed", 0.0)
+    state:set("go_until", now + GO_BANNER_TICKS)
+end
+
+-- Cleanup run by the run-lifetime arm's `defer` when the arm exits (restart
+-- cancellation or normal exit): drops transient message/boost effects and
+-- re-arms the countdown lock. The next cycle immediately calls start_run.
+@transacts
+function M.cleanup_run_arm()
+    M.ensure()
+    state:set("message", "")
+    state:set("message_until", 0)
+    state:set("boost_ticks", 0)
+    if str("phase") == "running" or str("phase") == "countdown" then
+        state:set("phase", "countdown")
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Fixed-step driver: restart requests and committed clock/boost ticks.
+-- ---------------------------------------------------------------------------
+@transacts
+function M:on_fixed(dt: number)
+    M.ensure()
+    if sage.input.action_pressed("restart") then
+        -- Consumed by the run-cycle `race` below; a restart during the goal
+        -- summary, countdown or boost cancels the old run arm first.
+        sage.events.post("run.restart_requested", nil)
+    end
+    if str("phase") == "running" then
+        state:set("elapsed", num("elapsed", 0.0) + dt)
+    end
+    if num("boost_ticks", 0) > 0 then
+        state:set("boost_ticks", num("boost_ticks", 0) - 1)
+    end
+    local until_tick = num("message_until", 0)
+    if until_tick > 0 and sage.time.ticks() >= until_tick then
+        state:set("message", "")
+        state:set("message_until", 0)
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Structured run lifetime: `race` a run arm against restart requests. The
+-- run arm owns the countdown and completion wait; its `defer` cleanup runs
+-- whenever the arm is cancelled (restart during countdown, running, boost,
+-- fall-out or the frozen goal summary). The old arm is always cancelled
+-- before the new run starts, so no stale task can touch the next run.
+-- ---------------------------------------------------------------------------
+@suspends
+function M:run_cycle()
+    while true do
+        race
+            do
+                defer
+                    M.cleanup_run_arm()
+                end
+                sage.wait(3.0)
+                if M.phase() == "countdown" then
+                    M.begin_running()
+                end
+                -- Running: wait for the goal gate to complete the run.
+                sage.events.await_event("run.goal_reached")
+                -- Completion summary stays frozen until a restart cancels us.
+                sage.events.await_event("run.never")
+            end
+            do
+                sage.events.await_event("run.restart_requested")
+            end
+        end
+        -- Reached on restart: the run arm was cancelled (its defer cleanup
+        -- ran) or was already finished. A brand new run begins.
+        M.start_run()
+    end
+end
+
+@suspends
+function M:on_spawn()
+    M.ensure()
+    M.start_run()
+    self:run_cycle()
+end
+
+return M

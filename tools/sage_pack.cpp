@@ -211,6 +211,10 @@ int main(int argc, char** argv) {
         } else if (std::strcmp(argv[i], "--volume") == 0 && i + 2 < argc) {
             const char* vp=argv[++i];const char* fp=argv[++i];
             ok=sage_pack_add_volume(ctx,vp,fp)==SAGE_OK;
+        } else if (std::strcmp(argv[i], "--script") == 0 && i + 2 < argc) {
+            const char* vp = argv[++i];
+            const char* fp = argv[++i];
+            ok = (sage_pack_add_script(ctx, vp, fp) == SAGE_OK);
         } else if (std::strcmp(argv[i], "--blob") == 0 && i + 2 < argc) {
             const char* vp = argv[++i];
             const char* fp = argv[++i];
@@ -261,7 +265,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                 "Usage: sage_pack --output <out.sagepack> [--cache-dir <dir>] [--glslc <path>] [--jobs <N>] "
                 "[--shader|--shader-binary|--s2l|--texture|--mesh|--collider-mesh|--collider-hull|--collider-dynamic|--audio-bank|--schema|--material|--bsdf-lut|--ibl|--probe|--volume|--blob|--pong-scene|--subpack|--patch-base|--delta-patch|--budget] [--strip-meta] "
-                "[--cooked <pack>|--cooked-list <file>] [--asset-id <vpath> <32hex>] [--mesh-units <vpath> <scale>]\n");
+                "[--script <vpath> <file.wak>] [--cooked <pack>|--cooked-list <file>] [--asset-id <vpath> <32hex>] [--mesh-units <vpath> <scale>]\n");
         }
         return 1;
     }

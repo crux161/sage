@@ -57,3 +57,11 @@ effect = "read"
 doc = "Query an entity's persistent EntityRef (SageGuid)."
 stability = "stable"
 capability = "ecs.guid"
+
+[[fn]]
+waka = "find_by_label(label: string): Entity?"
+c = "sage_waka_ecs_find_by_label"
+effect = "read"
+doc = "Find the first live entity carrying the given cold outliner label (for example a scene-authored entity role)."
+stability = "stable"
+capability = "ecs.label"

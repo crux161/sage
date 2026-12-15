@@ -133,6 +133,9 @@ void sage_transform_lerp(const SageTransform* a,
                          float t,
                          SageTransform* out);
 
+/* SageRenderBinding.flags bits (host presentation controls). */
+#define SAGE_RENDER_BINDING_HIDDEN (1u << 0) /* entity hidden from 3D presentation */
+
 typedef struct SageRenderBinding {
     uint32_t shader_id;
     uint32_t material_id;
@@ -269,6 +272,10 @@ SageResult sage_ecs_transform_world_get(const SageWorld* world,
  * =========================================================================*/
 SageResult sage_ecs_entity_set_label(SageWorld* world, SageEntity entity, const char* label);
 const char* sage_ecs_entity_label(const SageWorld* world, SageEntity entity);
+/* Finds the first live entity whose label equals `label` (labels are cold
+ * outliner metadata; duplicate labels resolve to the earliest created entry).
+ * Returns SAGE_NULL_ENTITY when no live entity carries the label. */
+SageEntity sage_ecs_find_by_label(const SageWorld* world, const char* label);
 SageResult sage_ecs_entity_add_tag(SageWorld* world, SageEntity entity, const char* tag);
 SageResult sage_ecs_entity_remove_tag(SageWorld* world, SageEntity entity, const char* tag);
 int sage_ecs_entity_has_tag(const SageWorld* world, SageEntity entity, const char* tag);

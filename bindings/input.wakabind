@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: Apache-2.0
+[module]
+name = "sage.input"
+header = "sage_waka_bindings.h"
+version = 1
+doc = "Named host input actions/axes and pointer deltas. The host samples devices once per frame; queried state is the most recent sample."
+
+[[fn]]
+waka = "action_down(name: string): boolean"
+c = "sage_waka_input_action_down"
+effect = "read"
+doc = "Whether the named action is held down in the current host input sample."
+stability = "stable"
+capability = "input.action"
+
+[[fn]]
+waka = "action_pressed(name: string): boolean"
+c = "sage_waka_input_action_pressed"
+effect = "read"
+doc = "Whether the named action was pressed since the previous host sample. Edge queries are visible to exactly one fixed step: the first Waka step after the sample."
+stability = "stable"
+capability = "input.action"
+
+[[fn]]
+waka = "action_released(name: string): boolean"
+c = "sage_waka_input_action_released"
+effect = "read"
+doc = "Whether the named action was released since the previous host sample (visible to the first Waka step after the sample)."
+stability = "stable"
+capability = "input.action"
+
+[[fn]]
+waka = "axis(name: string): number"
+c = "sage_waka_input_axis"
+effect = "read"
+doc = "Signed value in [-1, 1] of the named host axis for the current sample."
+stability = "stable"
+capability = "input.axis"
+
+[[fn]]
+waka = "mouse_dx(): number"
+c = "sage_waka_input_mouse_dx"
+effect = "read"
+doc = "Pointer X delta accumulated in the current host input sample."
+stability = "stable"
+capability = "input.mouse"
+
+[[fn]]
+waka = "mouse_dy(): number"
+c = "sage_waka_input_mouse_dy"
+effect = "read"
+doc = "Pointer Y delta accumulated in the current host input sample."
+stability = "stable"
+capability = "input.mouse"
+
+[[fn]]
+waka = "mouse_wheel(): number"
+c = "sage_waka_input_mouse_wheel"
+effect = "read"
+doc = "Pointer wheel delta accumulated in the current host input sample."
+stability = "stable"
+capability = "input.mouse"

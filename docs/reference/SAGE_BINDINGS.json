@@ -1,8 +1,8 @@
 {
   "contract_version": 1,
   "symbols_schema_version": 1,
-  "digest_sha256": "a28a85d57f31e38fe7672ad983541123abcaab093406ce970eb90485d677f50c",
-  "entries_sha256": "a77a334f9badfd9128091762010a6d1c5a1f084554fda96ab11b7fe864904e39",
+  "digest_sha256": "29575b2ccc32df562d7a44b4ba2281d2bc920683f61054fcc09bc37d1ed7e72d",
+  "entries_sha256": "36a600fdf8078e259b4559d810cac13cc7c50ecba9928ef7db4d8eb977e3856b",
   "entries": [
     {
       "qualified_name": "sage.anim.await_clip",
@@ -648,6 +648,189 @@
       ]
     },
     {
+      "qualified_name": "sage.camera.get_fov",
+      "kind": "function",
+      "waka_signature": "get_fov(): number",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Current host camera vertical field of view in degrees.",
+      "capability": "camera.fov",
+      "origin": {
+        "file": "camera.wakabind",
+        "line": 42,
+        "c_symbol": "sage_waka_camera_get_fov",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "number",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "double*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.camera.get_position",
+      "kind": "function",
+      "waka_signature": "get_position(): vec3",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Current host camera position.",
+      "capability": "camera.pose",
+      "origin": {
+        "file": "camera.wakabind",
+        "line": 26,
+        "c_symbol": "sage_waka_camera_get_position",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "vec3",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "WakaVec3*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.camera.get_target",
+      "kind": "function",
+      "waka_signature": "get_target(): vec3",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Current host camera look-at target.",
+      "capability": "camera.pose",
+      "origin": {
+        "file": "camera.wakabind",
+        "line": 34,
+        "c_symbol": "sage_waka_camera_get_target",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "vec3",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "WakaVec3*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.camera.set_fov",
+      "kind": "function",
+      "waka_signature": "set_fov(fov_y_degrees: number)",
+      "effect": "write",
+      "stability": "stable",
+      "doc": "Set the host camera vertical field of view in degrees, range [10, 160]. Rolls back with transactions.",
+      "undo": "sage_waka_camera_undo_fov",
+      "capability": "camera.fov",
+      "origin": {
+        "file": "camera.wakabind",
+        "line": 17,
+        "c_symbol": "sage_waka_camera_set_fov",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "fov_y_degrees",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "fov_y_degrees",
+          "type": "double"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.camera.set_pose",
+      "kind": "function",
+      "waka_signature": "set_pose(position: vec3, target: vec3)",
+      "effect": "write",
+      "stability": "stable",
+      "doc": "Set the host camera position and look-at target. Rejects coincident points; rolls back with transactions.",
+      "undo": "sage_waka_camera_undo_pose",
+      "capability": "camera.pose",
+      "origin": {
+        "file": "camera.wakabind",
+        "line": 8,
+        "c_symbol": "sage_waka_camera_set_pose",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "position",
+          "type": "vec3",
+          "nullable": false
+        },
+        {
+          "name": "target",
+          "type": "vec3",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "position",
+          "type": "WakaVec3"
+        },
+        {
+          "name": "target",
+          "type": "WakaVec3"
+        }
+      ]
+    },
+    {
       "qualified_name": "sage.ecs.Transform",
       "kind": "type",
       "type_kind": "struct",
@@ -802,6 +985,52 @@
         {
           "name": "guid",
           "type": "WakaGuid"
+        },
+        {
+          "name": "out_val",
+          "type": "WakaEntity*"
+        },
+        {
+          "name": "out_present",
+          "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ecs.find_by_label",
+      "kind": "function",
+      "waka_signature": "find_by_label(label: string): Entity?",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Find the first live entity carrying the given cold outliner label (for example a scene-authored entity role).",
+      "capability": "ecs.label",
+      "origin": {
+        "file": "ecs.wakabind",
+        "line": 61,
+        "c_symbol": "sage_waka_ecs_find_by_label",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "label",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "Entity",
+        "nullable": true
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "label",
+          "type": "const char*"
         },
         {
           "name": "out_val",
@@ -997,6 +1226,270 @@
       ]
     },
     {
+      "qualified_name": "sage.input.action_down",
+      "kind": "function",
+      "waka_signature": "action_down(name: string): boolean",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Whether the named action is held down in the current host input sample.",
+      "capability": "input.action",
+      "origin": {
+        "file": "input.wakabind",
+        "line": 8,
+        "c_symbol": "sage_waka_input_action_down",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "name",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "boolean",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "name",
+          "type": "const char*"
+        },
+        {
+          "name": "out_val",
+          "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.input.action_pressed",
+      "kind": "function",
+      "waka_signature": "action_pressed(name: string): boolean",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Whether the named action was pressed since the previous host sample. Edge queries are visible to exactly one fixed step: the first Waka step after the sample.",
+      "capability": "input.action",
+      "origin": {
+        "file": "input.wakabind",
+        "line": 16,
+        "c_symbol": "sage_waka_input_action_pressed",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "name",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "boolean",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "name",
+          "type": "const char*"
+        },
+        {
+          "name": "out_val",
+          "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.input.action_released",
+      "kind": "function",
+      "waka_signature": "action_released(name: string): boolean",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Whether the named action was released since the previous host sample (visible to the first Waka step after the sample).",
+      "capability": "input.action",
+      "origin": {
+        "file": "input.wakabind",
+        "line": 24,
+        "c_symbol": "sage_waka_input_action_released",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "name",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "boolean",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "name",
+          "type": "const char*"
+        },
+        {
+          "name": "out_val",
+          "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.input.axis",
+      "kind": "function",
+      "waka_signature": "axis(name: string): number",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Signed value in [-1, 1] of the named host axis for the current sample.",
+      "capability": "input.axis",
+      "origin": {
+        "file": "input.wakabind",
+        "line": 32,
+        "c_symbol": "sage_waka_input_axis",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "name",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "number",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "name",
+          "type": "const char*"
+        },
+        {
+          "name": "out_val",
+          "type": "double*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.input.mouse_dx",
+      "kind": "function",
+      "waka_signature": "mouse_dx(): number",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Pointer X delta accumulated in the current host input sample.",
+      "capability": "input.mouse",
+      "origin": {
+        "file": "input.wakabind",
+        "line": 40,
+        "c_symbol": "sage_waka_input_mouse_dx",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "number",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "double*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.input.mouse_dy",
+      "kind": "function",
+      "waka_signature": "mouse_dy(): number",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Pointer Y delta accumulated in the current host input sample.",
+      "capability": "input.mouse",
+      "origin": {
+        "file": "input.wakabind",
+        "line": 48,
+        "c_symbol": "sage_waka_input_mouse_dy",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "number",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "double*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.input.mouse_wheel",
+      "kind": "function",
+      "waka_signature": "mouse_wheel(): number",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Pointer wheel delta accumulated in the current host input sample.",
+      "capability": "input.mouse",
+      "origin": {
+        "file": "input.wakabind",
+        "line": 56,
+        "c_symbol": "sage_waka_input_mouse_wheel",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "number",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "double*"
+        }
+      ]
+    },
+    {
       "qualified_name": "sage.inventory.consume",
       "kind": "function",
       "waka_signature": "consume(who: Entity, item: string)",
@@ -1172,6 +1665,100 @@
       ]
     },
     {
+      "qualified_name": "sage.phys.BodyState",
+      "kind": "type",
+      "type_kind": "struct",
+      "waka_signature": "type BodyState",
+      "effect": "none",
+      "stability": "stable",
+      "doc": "Full reset state of a dynamic body: pose plus both velocities.",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 58,
+        "c_symbol": "SageWakaBodyState",
+        "header": "sage_waka_bindings.h"
+      },
+      "fields": [
+        {
+          "name": "position",
+          "type": "vec3",
+          "c_type": "WakaVec3"
+        },
+        {
+          "name": "rotation",
+          "type": "quat",
+          "c_type": "WakaQuat"
+        },
+        {
+          "name": "linear_velocity",
+          "type": "vec3",
+          "c_type": "WakaVec3"
+        },
+        {
+          "name": "angular_velocity",
+          "type": "vec3",
+          "c_type": "WakaVec3"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.Contact",
+      "kind": "type",
+      "type_kind": "struct",
+      "waka_signature": "type Contact",
+      "effect": "none",
+      "stability": "stable",
+      "doc": "One rigid-body contact event observed on the previous physics step.",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 71,
+        "c_symbol": "SageWakaContact",
+        "header": "sage_waka_bindings.h"
+      },
+      "fields": [
+        {
+          "name": "entity_a",
+          "type": "Entity",
+          "c_type": "WakaEntity"
+        },
+        {
+          "name": "entity_b",
+          "type": "Entity",
+          "c_type": "WakaEntity"
+        },
+        {
+          "name": "point",
+          "type": "vec3",
+          "c_type": "WakaVec3"
+        },
+        {
+          "name": "normal",
+          "type": "vec3",
+          "c_type": "WakaVec3"
+        },
+        {
+          "name": "relative_speed",
+          "type": "f32",
+          "c_type": "float"
+        },
+        {
+          "name": "impulse",
+          "type": "f32",
+          "c_type": "float"
+        },
+        {
+          "name": "material_tag_a",
+          "type": "u32",
+          "c_type": "uint32_t"
+        },
+        {
+          "name": "material_tag_b",
+          "type": "u32",
+          "c_type": "uint32_t"
+        }
+      ]
+    },
+    {
       "qualified_name": "sage.phys.RayHit",
       "kind": "type",
       "type_kind": "struct",
@@ -1210,6 +1797,89 @@
           "name": "material_tag",
           "type": "u32",
           "c_type": "uint32_t"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.Velocity",
+      "kind": "type",
+      "type_kind": "struct",
+      "waka_signature": "type Velocity",
+      "effect": "none",
+      "stability": "stable",
+      "doc": "Linear and angular velocity read from a physics body.",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 47,
+        "c_symbol": "SageWakaVelocity",
+        "header": "sage_waka_bindings.h"
+      },
+      "fields": [
+        {
+          "name": "linear",
+          "type": "vec3",
+          "c_type": "WakaVec3"
+        },
+        {
+          "name": "angular",
+          "type": "vec3",
+          "c_type": "WakaVec3"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.apply_force_at_point",
+      "kind": "function",
+      "waka_signature": "apply_force_at_point(entity: Entity, force: vec3, point: vec3)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Queue a force applied at a world-space point on commit.",
+      "capability": "phys.force",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 113,
+        "c_symbol": "sage_waka_phys_apply_force_at_point",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        },
+        {
+          "name": "force",
+          "type": "vec3",
+          "nullable": false
+        },
+        {
+          "name": "point",
+          "type": "vec3",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 2,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "force",
+          "type": "WakaVec3"
+        },
+        {
+          "name": "point",
+          "type": "WakaVec3"
         }
       ]
     },
@@ -1261,6 +1931,109 @@
       ]
     },
     {
+      "qualified_name": "sage.phys.apply_impulse_at_point",
+      "kind": "function",
+      "waka_signature": "apply_impulse_at_point(entity: Entity, impulse: vec3, point: vec3)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Queue an impulse applied at a world-space point on commit.",
+      "capability": "phys.impulse",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 121,
+        "c_symbol": "sage_waka_phys_apply_impulse_at_point",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        },
+        {
+          "name": "impulse",
+          "type": "vec3",
+          "nullable": false
+        },
+        {
+          "name": "point",
+          "type": "vec3",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 2,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "impulse",
+          "type": "WakaVec3"
+        },
+        {
+          "name": "point",
+          "type": "WakaVec3"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.apply_torque",
+      "kind": "function",
+      "waka_signature": "apply_torque(entity: Entity, torque: vec3)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Queue a torque applied at outermost transaction commit (immediately outside a transaction).",
+      "capability": "phys.force",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 105,
+        "c_symbol": "sage_waka_phys_apply_torque",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        },
+        {
+          "name": "torque",
+          "type": "vec3",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 2,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "torque",
+          "type": "WakaVec3"
+        }
+      ]
+    },
+    {
       "qualified_name": "sage.phys.await_overlap",
       "kind": "function",
       "waka_signature": "await_overlap(trigger: EntityRef?)",
@@ -1299,6 +2072,176 @@
         {
           "name": "out_wait",
           "type": "WakaWait*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.contact",
+      "kind": "function",
+      "waka_signature": "contact(index: u32): Contact?",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Read one queued contact event. Contacts produced by physics step N are observed by scripts on step N+1.",
+      "capability": "phys.contacts",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 171,
+        "c_symbol": "sage_waka_phys_contact",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "index",
+          "type": "u32",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "Contact",
+        "nullable": true
+      },
+      "module_version": 2,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "index",
+          "type": "uint32_t"
+        },
+        {
+          "name": "out_val",
+          "type": "SageWakaContact*"
+        },
+        {
+          "name": "out_present",
+          "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.contact_count",
+      "kind": "function",
+      "waka_signature": "contact_count(): u32",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Number of contact events queued by the host for this simulation step.",
+      "capability": "phys.contacts",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 163,
+        "c_symbol": "sage_waka_phys_contact_count",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "u32",
+        "nullable": false
+      },
+      "module_version": 2,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.get_body_state",
+      "kind": "function",
+      "waka_signature": "get_body_state(entity: Entity): BodyState?",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Read the live pose and both velocities of a registered body.",
+      "capability": "phys.body",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 138,
+        "c_symbol": "sage_waka_phys_get_body_state",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "BodyState",
+        "nullable": true
+      },
+      "module_version": 2,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "out_val",
+          "type": "SageWakaBodyState*"
+        },
+        {
+          "name": "out_present",
+          "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.get_velocity",
+      "kind": "function",
+      "waka_signature": "get_velocity(entity: Entity): Velocity?",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Read a live body's linear and angular velocity from the physics backend.",
+      "capability": "phys.body",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 88,
+        "c_symbol": "sage_waka_phys_get_velocity",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "Velocity",
+        "nullable": true
+      },
+      "module_version": 2,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "out_val",
+          "type": "SageWakaVelocity*"
+        },
+        {
+          "name": "out_present",
+          "type": "int*"
         }
       ]
     },
@@ -1363,6 +2306,340 @@
         {
           "name": "out_present",
           "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.raycast_filtered",
+      "kind": "function",
+      "waka_signature": "raycast_filtered(origin: vec3, dir: vec3, max_dist: number, layer_mask: u32, ignore: Entity?): RayHit?",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Cast a filtered ray through the physics world, excluding an optional entity (for example the caster itself).",
+      "capability": "phys.raycast",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 155,
+        "c_symbol": "sage_waka_phys_raycast_filtered",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "origin",
+          "type": "vec3",
+          "nullable": false
+        },
+        {
+          "name": "dir",
+          "type": "vec3",
+          "nullable": false
+        },
+        {
+          "name": "max_dist",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "layer_mask",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "ignore",
+          "type": "Entity",
+          "nullable": true
+        }
+      ],
+      "returns": {
+        "type": "RayHit",
+        "nullable": true
+      },
+      "module_version": 2,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "origin",
+          "type": "WakaVec3"
+        },
+        {
+          "name": "dir",
+          "type": "WakaVec3"
+        },
+        {
+          "name": "max_dist",
+          "type": "double"
+        },
+        {
+          "name": "layer_mask",
+          "type": "uint32_t"
+        },
+        {
+          "name": "ignore",
+          "type": "const WakaEntity*"
+        },
+        {
+          "name": "out_val",
+          "type": "SageWakaRayHit*"
+        },
+        {
+          "name": "out_present",
+          "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.reset_body",
+      "kind": "function",
+      "waka_signature": "reset_body(entity: Entity, state: BodyState)",
+      "effect": "write",
+      "stability": "stable",
+      "doc": "Atomically teleport a live dynamic body and set both velocities (wakes the body, snaps ECS/render interpolation, discards stale queued contacts). Rolls back on failed transactions.",
+      "undo": "sage_waka_phys_undo_reset_body",
+      "capability": "phys.body",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 146,
+        "c_symbol": "sage_waka_phys_reset_body",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        },
+        {
+          "name": "state",
+          "type": "BodyState",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 2,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "state",
+          "type": "const SageWakaBodyState*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.set_damping",
+      "kind": "function",
+      "waka_signature": "set_damping(entity: Entity, linear: number, angular: number)",
+      "effect": "write",
+      "stability": "stable",
+      "doc": "Set per-body linear and angular damping coefficients in [0, 10], with transactional undo support.",
+      "undo": "sage_waka_phys_undo_set_damping",
+      "capability": "phys.body",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 129,
+        "c_symbol": "sage_waka_phys_set_damping",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        },
+        {
+          "name": "linear",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "angular",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 2,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "linear",
+          "type": "double"
+        },
+        {
+          "name": "angular",
+          "type": "double"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.set_velocity",
+      "kind": "function",
+      "waka_signature": "set_velocity(entity: Entity, linear: vec3, angular: vec3)",
+      "effect": "write",
+      "stability": "stable",
+      "doc": "Set both velocities of a live dynamic body and wake it, with transactional undo support.",
+      "undo": "sage_waka_phys_undo_set_velocity",
+      "capability": "phys.body",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 96,
+        "c_symbol": "sage_waka_phys_set_velocity",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        },
+        {
+          "name": "linear",
+          "type": "vec3",
+          "nullable": false
+        },
+        {
+          "name": "angular",
+          "type": "vec3",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 2,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "linear",
+          "type": "WakaVec3"
+        },
+        {
+          "name": "angular",
+          "type": "WakaVec3"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.render.is_visible",
+      "kind": "function",
+      "waka_signature": "is_visible(entity: Entity): boolean",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Whether an entity carries a render binding that is not marked hidden.",
+      "capability": "render.visibility",
+      "origin": {
+        "file": "render.wakabind",
+        "line": 17,
+        "c_symbol": "sage_waka_render_is_visible",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "boolean",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "out_val",
+          "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.render.set_visible",
+      "kind": "function",
+      "waka_signature": "set_visible(entity: Entity, visible: boolean)",
+      "effect": "write",
+      "stability": "stable",
+      "doc": "Show or hide an entity's render binding (SAGE_RENDER_BINDING_HIDDEN flag), with transactional undo support.",
+      "undo": "sage_waka_render_undo_visibility",
+      "capability": "render.visibility",
+      "origin": {
+        "file": "render.wakabind",
+        "line": 8,
+        "c_symbol": "sage_waka_render_set_visible",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        },
+        {
+          "name": "visible",
+          "type": "boolean",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "visible",
+          "type": "int"
         }
       ]
     },
@@ -3273,6 +4550,70 @@
         {
           "name": "message",
           "type": "const char*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.viewport_height",
+      "kind": "function",
+      "waka_signature": "viewport_height(): number",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Height in pixels of the presentation viewport bound by the host (0 when unbound).",
+      "capability": "ui.viewport",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 256,
+        "c_symbol": "sage_waka_ui_viewport_height",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "number",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "double*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.viewport_width",
+      "kind": "function",
+      "waka_signature": "viewport_width(): number",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Width in pixels of the presentation viewport bound by the host (0 when unbound).",
+      "capability": "ui.viewport",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 248,
+        "c_symbol": "sage_waka_ui_viewport_width",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "number",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "double*"
         }
       ]
     },

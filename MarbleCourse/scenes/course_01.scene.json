@@ -1,0 +1,1355 @@
+{
+  "version": 1,
+  "guid_seed": 1181646973859864575,
+  "entities": [
+    {
+      "id": "start_pad",
+      "label": "floor",
+      "tags": [
+        "floor",
+        "static"
+      ],
+      "transform": {
+        "position": [
+          0,
+          -0.5,
+          -4.0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          6.0,
+          1,
+          12.0
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          3.0,
+          0.5,
+          6.0
+        ],
+        "mass": 0.0,
+        "friction": 0.9,
+        "restitution": 0.05,
+        "material_tag": 1,
+        "static": true
+      },
+      "render": {
+        "primitive": "box",
+        "material": 0
+      }
+    },
+    {
+      "id": "gauntlet_floor",
+      "label": "floor",
+      "tags": [
+        "floor",
+        "static"
+      ],
+      "transform": {
+        "position": [
+          0,
+          -0.5,
+          -18.0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          9.0,
+          1,
+          16.0
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          4.5,
+          0.5,
+          8.0
+        ],
+        "mass": 0.0,
+        "friction": 0.9,
+        "restitution": 0.05,
+        "material_tag": 1,
+        "static": true
+      },
+      "render": {
+        "primitive": "box",
+        "material": 1
+      }
+    },
+    {
+      "id": "bridge_plank_1",
+      "label": "moving_platform",
+      "tags": [
+        "moving"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          -0.25,
+          -27.4
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          3.0,
+          0.5,
+          2.6
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          1.5,
+          0.25,
+          1.3
+        ],
+        "mass": 0.0,
+        "kinematic": true,
+        "friction": 0.95,
+        "restitution": 0.0,
+        "material_tag": 6
+      },
+      "render": {
+        "primitive": "box",
+        "material": 6
+      }
+    },
+    {
+      "id": "bridge_plank_2",
+      "label": "moving_platform",
+      "tags": [
+        "moving"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          -0.25,
+          -30.0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          3.0,
+          0.5,
+          2.6
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          1.5,
+          0.25,
+          1.3
+        ],
+        "mass": 0.0,
+        "kinematic": true,
+        "friction": 0.95,
+        "restitution": 0.0,
+        "material_tag": 6
+      },
+      "render": {
+        "primitive": "box",
+        "material": 6
+      }
+    },
+    {
+      "id": "bridge_plank_3",
+      "label": "moving_platform",
+      "tags": [
+        "moving"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          -0.25,
+          -32.6
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          3.0,
+          0.5,
+          2.6
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          1.5,
+          0.25,
+          1.3
+        ],
+        "mass": 0.0,
+        "kinematic": true,
+        "friction": 0.95,
+        "restitution": 0.0,
+        "material_tag": 6
+      },
+      "render": {
+        "primitive": "box",
+        "material": 6
+      }
+    },
+    {
+      "id": "ramp_pad",
+      "label": "floor",
+      "tags": [
+        "floor",
+        "static"
+      ],
+      "transform": {
+        "position": [
+          0,
+          -0.5,
+          -36.7
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          8.0,
+          1,
+          5.4
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          4.0,
+          0.5,
+          2.7
+        ],
+        "mass": 0.0,
+        "friction": 0.9,
+        "restitution": 0.05,
+        "material_tag": 1,
+        "static": true
+      },
+      "render": {
+        "primitive": "box",
+        "material": 1
+      }
+    },
+    {
+      "id": "boost_pad_1",
+      "label": "boost_pad",
+      "tags": [
+        "boost"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.05,
+          -36.0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          4.0,
+          0.1,
+          1.8
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          2.0,
+          0.9,
+          0.9
+        ],
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 5
+      },
+      "render": {
+        "primitive": "box",
+        "material": 5
+      }
+    },
+    {
+      "id": "ramp",
+      "label": "ramp",
+      "tags": [
+        "floor",
+        "static"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.81704,
+          -42.5618
+        ],
+        "rotation": [
+          0.156434,
+          0,
+          0,
+          0.987688
+        ],
+        "scale": [
+          5.0,
+          0.4,
+          6.5191
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          2.5,
+          0.2,
+          3.25953
+        ],
+        "mass": 0.0,
+        "static": true,
+        "friction": 0.5,
+        "restitution": 0.0,
+        "material_tag": 1
+      },
+      "render": {
+        "primitive": "box",
+        "material": 0
+      }
+    },
+    {
+      "id": "landing_pad",
+      "label": "floor",
+      "tags": [
+        "floor",
+        "static"
+      ],
+      "transform": {
+        "position": [
+          0,
+          -0.5,
+          -51.4
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          8.0,
+          1,
+          11.2
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          4.0,
+          0.5,
+          5.6
+        ],
+        "mass": 0.0,
+        "friction": 0.9,
+        "restitution": 0.05,
+        "material_tag": 1,
+        "static": true
+      },
+      "render": {
+        "primitive": "box",
+        "material": 1
+      }
+    },
+    {
+      "id": "balance_beam",
+      "label": "beam",
+      "tags": [
+        "floor",
+        "static"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          -0.25,
+          -62.0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1.6,
+          0.5,
+          10.0
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          0.8,
+          0.25,
+          5.0
+        ],
+        "mass": 0.0,
+        "static": true,
+        "friction": 0.9,
+        "restitution": 0.0,
+        "material_tag": 1
+      },
+      "render": {
+        "primitive": "box",
+        "material": 0
+      }
+    },
+    {
+      "id": "goal_pad",
+      "label": "floor",
+      "tags": [
+        "floor",
+        "static"
+      ],
+      "transform": {
+        "position": [
+          0,
+          -0.5,
+          -70.5
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          7.0,
+          1,
+          7.0
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          3.5,
+          0.5,
+          3.5
+        ],
+        "mass": 0.0,
+        "friction": 0.9,
+        "restitution": 0.05,
+        "material_tag": 1,
+        "static": true
+      },
+      "render": {
+        "primitive": "box",
+        "material": 1
+      }
+    },
+    {
+      "id": "bumper_1",
+      "label": "bumper",
+      "tags": [
+        "bumper"
+      ],
+      "transform": {
+        "position": [
+          1.8,
+          1.2,
+          -13.5
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1.6,
+          2.4,
+          1.6
+        ]
+      },
+      "physics": {
+        "shape": "capsule",
+        "radius": 0.8,
+        "half_height": 0.4,
+        "mass": 0.0,
+        "static": true,
+        "friction": 0.1,
+        "restitution": 0.6,
+        "material_tag": 3
+      },
+      "render": {
+        "primitive": "cylinder",
+        "material": 3
+      }
+    },
+    {
+      "id": "bumper_2",
+      "label": "bumper",
+      "tags": [
+        "bumper"
+      ],
+      "transform": {
+        "position": [
+          -1.8,
+          1.2,
+          -16.5
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1.6,
+          2.4,
+          1.6
+        ]
+      },
+      "physics": {
+        "shape": "capsule",
+        "radius": 0.8,
+        "half_height": 0.4,
+        "mass": 0.0,
+        "static": true,
+        "friction": 0.1,
+        "restitution": 0.6,
+        "material_tag": 3
+      },
+      "render": {
+        "primitive": "cylinder",
+        "material": 3
+      }
+    },
+    {
+      "id": "bumper_3",
+      "label": "bumper",
+      "tags": [
+        "bumper"
+      ],
+      "transform": {
+        "position": [
+          1.8,
+          1.2,
+          -19.5
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1.6,
+          2.4,
+          1.6
+        ]
+      },
+      "physics": {
+        "shape": "capsule",
+        "radius": 0.8,
+        "half_height": 0.4,
+        "mass": 0.0,
+        "static": true,
+        "friction": 0.1,
+        "restitution": 0.6,
+        "material_tag": 3
+      },
+      "render": {
+        "primitive": "cylinder",
+        "material": 3
+      }
+    },
+    {
+      "id": "bumper_4",
+      "label": "bumper",
+      "tags": [
+        "bumper"
+      ],
+      "transform": {
+        "position": [
+          -1.8,
+          1.2,
+          -22.5
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1.6,
+          2.4,
+          1.6
+        ]
+      },
+      "physics": {
+        "shape": "capsule",
+        "radius": 0.8,
+        "half_height": 0.4,
+        "mass": 0.0,
+        "static": true,
+        "friction": 0.1,
+        "restitution": 0.6,
+        "material_tag": 3
+      },
+      "render": {
+        "primitive": "cylinder",
+        "material": 3
+      }
+    },
+    {
+      "id": "checkpoint_1",
+      "label": "checkpoint",
+      "tags": [
+        "checkpoint"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.05,
+          -9.0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          6.0,
+          0.1,
+          1.0
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          3.0,
+          1.2,
+          0.5
+        ],
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 7
+      },
+      "render": {
+        "primitive": "box",
+        "material": 7
+      }
+    },
+    {
+      "id": "checkpoint_2",
+      "label": "checkpoint",
+      "tags": [
+        "checkpoint"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.05,
+          -34.8
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          6.0,
+          0.1,
+          1.0
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          3.0,
+          1.2,
+          0.5
+        ],
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 7
+      },
+      "render": {
+        "primitive": "box",
+        "material": 7
+      }
+    },
+    {
+      "id": "checkpoint_3",
+      "label": "checkpoint",
+      "tags": [
+        "checkpoint"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.05,
+          -47.2
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          6.0,
+          0.1,
+          1.0
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          3.0,
+          1.2,
+          0.5
+        ],
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 7
+      },
+      "render": {
+        "primitive": "box",
+        "material": 7
+      }
+    },
+    {
+      "id": "coin_01",
+      "label": "coin",
+      "tags": [
+        "coin"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.9,
+          -3.0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          0.6,
+          0.6,
+          0.6
+        ]
+      },
+      "physics": {
+        "shape": "sphere",
+        "radius": 0.8,
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 4
+      },
+      "render": {
+        "primitive": "sphere",
+        "material": 4
+      }
+    },
+    {
+      "id": "coin_02",
+      "label": "coin",
+      "tags": [
+        "coin"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.9,
+          -6.0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          0.6,
+          0.6,
+          0.6
+        ]
+      },
+      "physics": {
+        "shape": "sphere",
+        "radius": 0.8,
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 4
+      },
+      "render": {
+        "primitive": "sphere",
+        "material": 4
+      }
+    },
+    {
+      "id": "coin_03",
+      "label": "coin",
+      "tags": [
+        "coin"
+      ],
+      "transform": {
+        "position": [
+          2.9,
+          0.9,
+          -15.0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          0.6,
+          0.6,
+          0.6
+        ]
+      },
+      "physics": {
+        "shape": "sphere",
+        "radius": 0.8,
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 4
+      },
+      "render": {
+        "primitive": "sphere",
+        "material": 4
+      }
+    },
+    {
+      "id": "coin_04",
+      "label": "coin",
+      "tags": [
+        "coin"
+      ],
+      "transform": {
+        "position": [
+          -2.9,
+          0.9,
+          -21.0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          0.6,
+          0.6,
+          0.6
+        ]
+      },
+      "physics": {
+        "shape": "sphere",
+        "radius": 0.8,
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 4
+      },
+      "render": {
+        "primitive": "sphere",
+        "material": 4
+      }
+    },
+    {
+      "id": "coin_05",
+      "label": "coin",
+      "tags": [
+        "coin"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.9,
+          -28.7
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          0.6,
+          0.6,
+          0.6
+        ]
+      },
+      "physics": {
+        "shape": "sphere",
+        "radius": 0.8,
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 4
+      },
+      "render": {
+        "primitive": "sphere",
+        "material": 4
+      }
+    },
+    {
+      "id": "coin_06",
+      "label": "coin",
+      "tags": [
+        "coin"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.9,
+          -31.3
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          0.6,
+          0.6,
+          0.6
+        ]
+      },
+      "physics": {
+        "shape": "sphere",
+        "radius": 0.8,
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 4
+      },
+      "render": {
+        "primitive": "sphere",
+        "material": 4
+      }
+    },
+    {
+      "id": "coin_07",
+      "label": "coin",
+      "tags": [
+        "coin"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          1.35,
+          -42.0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          0.6,
+          0.6,
+          0.6
+        ]
+      },
+      "physics": {
+        "shape": "sphere",
+        "radius": 0.8,
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 4
+      },
+      "render": {
+        "primitive": "sphere",
+        "material": 4
+      }
+    },
+    {
+      "id": "coin_08",
+      "label": "coin",
+      "tags": [
+        "coin"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.9,
+          -50.5
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          0.6,
+          0.6,
+          0.6
+        ]
+      },
+      "physics": {
+        "shape": "sphere",
+        "radius": 0.8,
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 4
+      },
+      "render": {
+        "primitive": "sphere",
+        "material": 4
+      }
+    },
+    {
+      "id": "coin_09",
+      "label": "coin",
+      "tags": [
+        "coin"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.9,
+          -61.0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          0.6,
+          0.6,
+          0.6
+        ]
+      },
+      "physics": {
+        "shape": "sphere",
+        "radius": 0.8,
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 4
+      },
+      "render": {
+        "primitive": "sphere",
+        "material": 4
+      }
+    },
+    {
+      "id": "coin_10",
+      "label": "coin",
+      "tags": [
+        "coin"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.9,
+          -69.5
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          0.6,
+          0.6,
+          0.6
+        ]
+      },
+      "physics": {
+        "shape": "sphere",
+        "radius": 0.8,
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 4
+      },
+      "render": {
+        "primitive": "sphere",
+        "material": 4
+      }
+    },
+    {
+      "id": "goal_gate",
+      "label": "goal_gate",
+      "tags": [
+        "goal"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.05,
+          -70.5
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          4.0,
+          0.1,
+          0.8
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          2.0,
+          1.4,
+          0.4
+        ],
+        "mass": 0.0,
+        "static": true,
+        "trigger": true,
+        "friction": 0.0,
+        "restitution": 0.0,
+        "material_tag": 8
+      },
+      "render": {
+        "primitive": "box",
+        "material": 4
+      }
+    },
+    {
+      "id": "gate_post_l",
+      "tags": [
+        "static"
+      ],
+      "transform": {
+        "position": [
+          -2.0,
+          1.5,
+          -70.5
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          0.5,
+          3.0,
+          0.5
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          0.25,
+          1.5,
+          0.25
+        ],
+        "mass": 0.0,
+        "static": true,
+        "friction": 0.4,
+        "restitution": 0.2,
+        "material_tag": 4
+      },
+      "render": {
+        "primitive": "box",
+        "material": 4
+      }
+    },
+    {
+      "id": "gate_post_r",
+      "tags": [
+        "static"
+      ],
+      "transform": {
+        "position": [
+          2.0,
+          1.5,
+          -70.5
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          0.5,
+          3.0,
+          0.5
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          0.25,
+          1.5,
+          0.25
+        ],
+        "mass": 0.0,
+        "static": true,
+        "friction": 0.4,
+        "restitution": 0.2,
+        "material_tag": 4
+      },
+      "render": {
+        "primitive": "box",
+        "material": 4
+      }
+    },
+    {
+      "id": "gate_top",
+      "tags": [
+        "static"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          3.2,
+          -70.5
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          4.5,
+          0.4,
+          0.5
+        ]
+      },
+      "physics": {
+        "shape": "box",
+        "half_extents": [
+          2.25,
+          0.2,
+          0.25
+        ],
+        "mass": 0.0,
+        "static": true,
+        "friction": 0.4,
+        "restitution": 0.2,
+        "material_tag": 4
+      },
+      "render": {
+        "primitive": "box",
+        "material": 4
+      }
+    },
+    {
+      "id": "marble",
+      "label": "marble",
+      "tags": [
+        "player",
+        "dynamic"
+      ],
+      "transform": {
+        "position": [
+          0.0,
+          0.5,
+          0.0
+        ],
+        "rotation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "scale": [
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "physics": {
+        "shape": "sphere",
+        "radius": 0.5,
+        "mass": 5.0,
+        "friction": 0.85,
+        "restitution": 0.05,
+        "material_tag": 2
+      },
+      "render": {
+        "primitive": "sphere",
+        "material": 2
+      }
+    }
+  ]
+}

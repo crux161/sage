@@ -89,6 +89,31 @@ Overlap/animation/event producers explicitly call `sage_waka_signal_*` /
 `await_overlap` has no returned entrant in this host profile; M36 corrects the
 previous declaration that incorrectly promised one.
 
+Host-bound gameplay services are explicit and borrowed: a host binds an input
+sample (`sage_waka_set_input`), a presentation camera (`sage_waka_set_camera`)
+and queued rigid-body contact observations (`sage_waka_queue_contact`).
+Bindings whose service is unbound fail with `WAKA_BIND_ERR_UNSUPPORTED`;
+camera readers additionally require an initialized camera (`valid != 0`).
+Pressed/released input edges are visible only to the first `sage_waka_step`
+after the sample (held state and axes remain valid until the next sample), and
+contacts queued between steps are observed by scripts during the next step and
+then discarded, so script reactions affect the following fixed tick. Body
+reset/velocity/damping writes journal their previous state so a failed
+transaction restores the live backend body and camera, not just ECS data.
+
+Additional host services follow the same pattern: render visibility
+(`sage.render.set_visible`) journals the previous visibility flag (a missing
+render binding is `NOT_FOUND`), `sage.ui.viewport_width/height` report the
+viewport set by `sage_host3d_set_viewport`, and audio bindings return
+`WAKA_BIND_ERR_UNSUPPORTED` when the host has no mixer bound (with a mixer,
+invalid stem/bus/event handles return `WAKA_BIND_ERR_ARGUMENT`; audio resources
+are registered by the host at boot). Rigid-body contact observations include
+speculative narrow-phase manifolds with `separation <= 0` for penetration and
+`separation > 0` for a small speculative gap; `applied_impulse` is only
+estimated for penetrating contacts. Hosts may attach Waka components to scene
+entities from the manifest (`attach=schema:module:tag`) and register lazy Luau
+package modules (`pkg/`) with runtime module aliases.
+
 ## Portable values and native ABI
 
 The published C adapter functions use the **C calling convention**, return

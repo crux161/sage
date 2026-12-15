@@ -1,0 +1,98 @@
+--!strict
+-- MarbleCourse chase camera: spring-damped follow of the marble with yaw
+-- orbit (Q/E or pointer X), ~27 degree downward pitch and a modest
+-- speed-based FOV kick.
+--
+-- The host camera pose is the only persistent state: yaw is encoded in the
+-- horizontal ring offset (position - target) and the spring-damped look
+-- target trails the marble, so the module needs no module-level state and
+-- orbit input turns the camera at full rate.
+local sage = require("@sage")
+
+local M = {}
+
+local PITCH = 0.47                 -- radians (~27 degrees downward)
+local DISTANCE = 6.0               -- metres from the look target to the camera
+local LOOK_HEIGHT = 0.6            -- metres above the marble centre
+local FOLLOW_RATE = 12.0           -- 1/s exponential spring rate of the look target
+local ORBIT_RATE = 1.9             -- radians/s per unit orbit input
+local MOUSE_SENSITIVITY = 0.0026   -- radians per pointer count
+local BASE_FOV = 58.0              -- degrees
+local FOV_KICK = 12.0              -- degrees added at REFERENCE_SPEED
+local REFERENCE_SPEED = 9.0        -- m/s
+local SNAP_DISTANCE = 14.0         -- metres: snap instead of trailing (respawn)
+
+type Vec3 = { x: number, y: number, z: number }
+
+local function vec3(x: number, y: number, z: number): Vec3
+    return { x = x, y = y, z = z }
+end
+
+local function clamp01(x: number): number
+    if x < 0 then
+        return 0
+    end
+    if x > 1 then
+        return 1
+    end
+    return x
+end
+
+-- The camera sits on a ring around its look target, so the horizontal offset
+-- direction encodes the orbit yaw exactly.
+local function yaw_from_pose(position: Vec3, target: Vec3): number
+    return math.atan2(position.x - target.x, position.z - target.z)
+end
+
+@transacts
+function M:on_fixed(dt: number)
+    local marble = sage.ecs.find_by_label("marble")
+    if marble == nil then
+        return
+    end
+    local state = sage.phys.get_body_state(marble)
+    if state == nil then
+        return
+    end
+
+    local position = sage.camera.get_position()
+    local target = sage.camera.get_target()
+    local yaw = yaw_from_pose(position, target)
+
+    local orbit = 0.0
+    if sage.input.action_down("orbit_left") then
+        orbit = orbit - 1.0
+    end
+    if sage.input.action_down("orbit_right") then
+        orbit = orbit + 1.0
+    end
+    yaw = yaw + orbit * ORBIT_RATE * dt + sage.input.mouse_dx() * MOUSE_SENSITIVITY
+
+    -- Spring-damped look target: exponential trail toward the marble.
+    local focus = vec3(state.position.x, state.position.y + LOOK_HEIGHT, state.position.z)
+    local dx = focus.x - target.x
+    local dy = focus.y - target.y
+    local dz = focus.z - target.z
+    local look: Vec3
+    if dx * dx + dy * dy + dz * dz > SNAP_DISTANCE * SNAP_DISTANCE then
+        look = focus
+    else
+        local k = 1.0 - math.exp(-FOLLOW_RATE * dt)
+        look = vec3(target.x + dx * k, target.y + dy * k, target.z + dz * k)
+    end
+
+    local ring = DISTANCE * math.cos(PITCH)
+    local next_position = vec3(
+        look.x + math.sin(yaw) * ring,
+        look.y + math.sin(PITCH) * DISTANCE,
+        look.z + math.cos(yaw) * ring)
+
+    local vx = state.linear_velocity.x
+    local vz = state.linear_velocity.z
+    local speed = math.sqrt(vx * vx + vz * vz)
+
+    sage.camera.set_pose(next_position, look)
+    sage.camera.set_fov(BASE_FOV + FOV_KICK * clamp01(speed / REFERENCE_SPEED))
+end
+
+return M
