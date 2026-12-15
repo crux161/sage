@@ -31,12 +31,35 @@ Transform :: struct {
     scale: Vec3,
 }
 
+BodyState :: struct {
+    position: Vec3,
+    rotation: Quat,
+    linear_velocity: Vec3,
+    angular_velocity: Vec3,
+}
+
+Contact :: struct {
+    entity_a: Entity,
+    entity_b: Entity,
+    point: Vec3,
+    normal: Vec3,
+    relative_speed: f32,
+    impulse: f32,
+    material_tag_a: u32,
+    material_tag_b: u32,
+}
+
 RayHit :: struct {
     entity: Entity,
     point: Vec3,
     normal: Vec3,
     fraction: f32,
     material_tag: u32,
+}
+
+Velocity :: struct {
+    linear: Vec3,
+    angular: Vec3,
 }
 
 foreign sage_native {
@@ -96,6 +119,26 @@ foreign sage_native {
     @(link_name="sage_waka_audio_stinger_queue")
     audio_stinger_queue :: proc "c" (arg_host: rawptr, arg_event: u32, arg_intensity: f64, arg_quantize: cstring) -> Bind_Status ---
 
+    // sage.camera.get_fov; effect=read; stable
+    @(link_name="sage_waka_camera_get_fov")
+    camera_get_fov :: proc "c" (arg_host: rawptr, arg_out_val: ^f64) -> Bind_Status ---
+
+    // sage.camera.get_position; effect=read; stable
+    @(link_name="sage_waka_camera_get_position")
+    camera_get_position :: proc "c" (arg_host: rawptr, arg_out_val: ^Vec3) -> Bind_Status ---
+
+    // sage.camera.get_target; effect=read; stable
+    @(link_name="sage_waka_camera_get_target")
+    camera_get_target :: proc "c" (arg_host: rawptr, arg_out_val: ^Vec3) -> Bind_Status ---
+
+    // sage.camera.set_fov; effect=write; stable
+    @(link_name="sage_waka_camera_set_fov")
+    camera_set_fov :: proc "c" (arg_host: rawptr, arg_fov_y_degrees: f64) -> Bind_Status ---
+
+    // sage.camera.set_pose; effect=write; stable
+    @(link_name="sage_waka_camera_set_pose")
+    camera_set_pose :: proc "c" (arg_host: rawptr, arg_position: Vec3, arg_target: Vec3) -> Bind_Status ---
+
     // sage.ecs.entity_alive; effect=read; stable
     @(link_name="sage_waka_ecs_entity_alive")
     ecs_entity_alive :: proc "c" (arg_host: rawptr, arg_entity: Entity, arg_out_val: ^c.int) -> Bind_Status ---
@@ -107,6 +150,10 @@ foreign sage_native {
     // sage.ecs.find_by_guid; effect=read; stable
     @(link_name="sage_waka_ecs_find_by_guid")
     ecs_find_by_guid :: proc "c" (arg_host: rawptr, arg_guid: Guid, arg_out_val: ^Entity, arg_out_present: ^c.int) -> Bind_Status ---
+
+    // sage.ecs.find_by_label; effect=read; stable
+    @(link_name="sage_waka_ecs_find_by_label")
+    ecs_find_by_label :: proc "c" (arg_host: rawptr, arg_label: cstring, arg_out_val: ^Entity, arg_out_present: ^c.int) -> Bind_Status ---
 
     // sage.ecs.get_transform; effect=read; stable
     @(link_name="sage_waka_ecs_get_transform")
@@ -124,6 +171,34 @@ foreign sage_native {
     @(link_name="sage_waka_events_post")
     events_post :: proc "c" (arg_host: rawptr, arg_event_name: cstring, arg_entity: ^Entity) -> Bind_Status ---
 
+    // sage.input.action_down; effect=read; stable
+    @(link_name="sage_waka_input_action_down")
+    input_action_down :: proc "c" (arg_host: rawptr, arg_name: cstring, arg_out_val: ^c.int) -> Bind_Status ---
+
+    // sage.input.action_pressed; effect=read; stable
+    @(link_name="sage_waka_input_action_pressed")
+    input_action_pressed :: proc "c" (arg_host: rawptr, arg_name: cstring, arg_out_val: ^c.int) -> Bind_Status ---
+
+    // sage.input.action_released; effect=read; stable
+    @(link_name="sage_waka_input_action_released")
+    input_action_released :: proc "c" (arg_host: rawptr, arg_name: cstring, arg_out_val: ^c.int) -> Bind_Status ---
+
+    // sage.input.axis; effect=read; stable
+    @(link_name="sage_waka_input_axis")
+    input_axis :: proc "c" (arg_host: rawptr, arg_name: cstring, arg_out_val: ^f64) -> Bind_Status ---
+
+    // sage.input.mouse_dx; effect=read; stable
+    @(link_name="sage_waka_input_mouse_dx")
+    input_mouse_dx :: proc "c" (arg_host: rawptr, arg_out_val: ^f64) -> Bind_Status ---
+
+    // sage.input.mouse_dy; effect=read; stable
+    @(link_name="sage_waka_input_mouse_dy")
+    input_mouse_dy :: proc "c" (arg_host: rawptr, arg_out_val: ^f64) -> Bind_Status ---
+
+    // sage.input.mouse_wheel; effect=read; stable
+    @(link_name="sage_waka_input_mouse_wheel")
+    input_mouse_wheel :: proc "c" (arg_host: rawptr, arg_out_val: ^f64) -> Bind_Status ---
+
     // sage.inventory.consume; effect=write; preview
     @(link_name="sage_waka_inventory_consume")
     inventory_consume :: proc "c" (arg_host: rawptr, arg_who: Entity, arg_item: cstring) -> Bind_Status ---
@@ -140,17 +215,69 @@ foreign sage_native {
     @(link_name="sage_waka_log_warn")
     log_warn :: proc "c" (arg_host: rawptr, arg_message: cstring) -> Bind_Status ---
 
+    // sage.phys.apply_force_at_point; effect=deferred; stable
+    @(link_name="sage_waka_phys_apply_force_at_point")
+    phys_apply_force_at_point :: proc "c" (arg_host: rawptr, arg_entity: Entity, arg_force: Vec3, arg_point: Vec3) -> Bind_Status ---
+
     // sage.phys.apply_impulse; effect=deferred; stable
     @(link_name="sage_waka_phys_apply_impulse")
     phys_apply_impulse :: proc "c" (arg_host: rawptr, arg_entity: Entity, arg_impulse: Vec3) -> Bind_Status ---
+
+    // sage.phys.apply_impulse_at_point; effect=deferred; stable
+    @(link_name="sage_waka_phys_apply_impulse_at_point")
+    phys_apply_impulse_at_point :: proc "c" (arg_host: rawptr, arg_entity: Entity, arg_impulse: Vec3, arg_point: Vec3) -> Bind_Status ---
+
+    // sage.phys.apply_torque; effect=deferred; stable
+    @(link_name="sage_waka_phys_apply_torque")
+    phys_apply_torque :: proc "c" (arg_host: rawptr, arg_entity: Entity, arg_torque: Vec3) -> Bind_Status ---
 
     // sage.phys.await_overlap; effect=suspends; stable
     @(link_name="sage_waka_phys_await_overlap")
     phys_await_overlap :: proc "c" (arg_host: rawptr, arg_trigger: ^Guid, arg_out_wait: ^Wait) -> Bind_Status ---
 
+    // sage.phys.contact; effect=read; stable
+    @(link_name="sage_waka_phys_contact")
+    phys_contact :: proc "c" (arg_host: rawptr, arg_index: u32, arg_out_val: ^Contact, arg_out_present: ^c.int) -> Bind_Status ---
+
+    // sage.phys.contact_count; effect=read; stable
+    @(link_name="sage_waka_phys_contact_count")
+    phys_contact_count :: proc "c" (arg_host: rawptr, arg_out_val: ^u32) -> Bind_Status ---
+
+    // sage.phys.get_body_state; effect=read; stable
+    @(link_name="sage_waka_phys_get_body_state")
+    phys_get_body_state :: proc "c" (arg_host: rawptr, arg_entity: Entity, arg_out_val: ^BodyState, arg_out_present: ^c.int) -> Bind_Status ---
+
+    // sage.phys.get_velocity; effect=read; stable
+    @(link_name="sage_waka_phys_get_velocity")
+    phys_get_velocity :: proc "c" (arg_host: rawptr, arg_entity: Entity, arg_out_val: ^Velocity, arg_out_present: ^c.int) -> Bind_Status ---
+
     // sage.phys.raycast; effect=read; stable
     @(link_name="sage_waka_phys_raycast")
     phys_raycast :: proc "c" (arg_host: rawptr, arg_origin: Vec3, arg_dir: Vec3, arg_max_dist: f64, arg_out_val: ^RayHit, arg_out_present: ^c.int) -> Bind_Status ---
+
+    // sage.phys.raycast_filtered; effect=read; stable
+    @(link_name="sage_waka_phys_raycast_filtered")
+    phys_raycast_filtered :: proc "c" (arg_host: rawptr, arg_origin: Vec3, arg_dir: Vec3, arg_max_dist: f64, arg_layer_mask: u32, arg_ignore: ^Entity, arg_out_val: ^RayHit, arg_out_present: ^c.int) -> Bind_Status ---
+
+    // sage.phys.reset_body; effect=write; stable
+    @(link_name="sage_waka_phys_reset_body")
+    phys_reset_body :: proc "c" (arg_host: rawptr, arg_entity: Entity, arg_state: ^BodyState) -> Bind_Status ---
+
+    // sage.phys.set_damping; effect=write; stable
+    @(link_name="sage_waka_phys_set_damping")
+    phys_set_damping :: proc "c" (arg_host: rawptr, arg_entity: Entity, arg_linear: f64, arg_angular: f64) -> Bind_Status ---
+
+    // sage.phys.set_velocity; effect=write; stable
+    @(link_name="sage_waka_phys_set_velocity")
+    phys_set_velocity :: proc "c" (arg_host: rawptr, arg_entity: Entity, arg_linear: Vec3, arg_angular: Vec3) -> Bind_Status ---
+
+    // sage.render.is_visible; effect=read; stable
+    @(link_name="sage_waka_render_is_visible")
+    render_is_visible :: proc "c" (arg_host: rawptr, arg_entity: Entity, arg_out_val: ^c.int) -> Bind_Status ---
+
+    // sage.render.set_visible; effect=write; stable
+    @(link_name="sage_waka_render_set_visible")
+    render_set_visible :: proc "c" (arg_host: rawptr, arg_entity: Entity, arg_visible: c.int) -> Bind_Status ---
 
     // sage.rng.next_u32; effect=write; stable
     @(link_name="sage_waka_rng_next_u32")
@@ -288,15 +415,41 @@ foreign sage_native {
     @(link_name="sage_waka_ui_toast")
     ui_toast :: proc "c" (arg_host: rawptr, arg_who: Entity, arg_message: cstring) -> Bind_Status ---
 
+    // sage.ui.viewport_height; effect=read; stable
+    @(link_name="sage_waka_ui_viewport_height")
+    ui_viewport_height :: proc "c" (arg_host: rawptr, arg_out_val: ^f64) -> Bind_Status ---
+
+    // sage.ui.viewport_width; effect=read; stable
+    @(link_name="sage_waka_ui_viewport_width")
+    ui_viewport_width :: proc "c" (arg_host: rawptr, arg_out_val: ^f64) -> Bind_Status ---
+
     // sage.wait; effect=suspends; stable
     @(link_name="sage_waka_wait")
     wait :: proc "c" (arg_host: rawptr, arg_seconds: f64, arg_out_wait: ^Wait) -> Bind_Status ---
+
+    @(link_name="sage_waka_camera_undo_fov")
+    camera_undo_fov :: proc "c" (host: rawptr, token: u64) -> Bind_Status ---
+
+    @(link_name="sage_waka_camera_undo_pose")
+    camera_undo_pose :: proc "c" (host: rawptr, token: u64) -> Bind_Status ---
 
     @(link_name="sage_waka_ecs_undo_transform")
     ecs_undo_transform :: proc "c" (host: rawptr, token: u64) -> Bind_Status ---
 
     @(link_name="sage_waka_inventory_undo_consume")
     inventory_undo_consume :: proc "c" (host: rawptr, token: u64) -> Bind_Status ---
+
+    @(link_name="sage_waka_phys_undo_reset_body")
+    phys_undo_reset_body :: proc "c" (host: rawptr, token: u64) -> Bind_Status ---
+
+    @(link_name="sage_waka_phys_undo_set_damping")
+    phys_undo_set_damping :: proc "c" (host: rawptr, token: u64) -> Bind_Status ---
+
+    @(link_name="sage_waka_phys_undo_set_velocity")
+    phys_undo_set_velocity :: proc "c" (host: rawptr, token: u64) -> Bind_Status ---
+
+    @(link_name="sage_waka_render_undo_visibility")
+    render_undo_visibility :: proc "c" (host: rawptr, token: u64) -> Bind_Status ---
 
     @(link_name="sage_waka_rng_undo")
     rng_undo :: proc "c" (host: rawptr, token: u64) -> Bind_Status ---

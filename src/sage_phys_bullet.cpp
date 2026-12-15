@@ -164,9 +164,20 @@ struct SagePhysicsWorld {
 
     SageWorld* ecs_world;
     SageResult last_error;
+    bool in_step; /* true while the physics fixed system is executing */
 };
 
 namespace {
+
+/* Marks the physics fixed system as executing so body-state calls made from
+ * inside a collision callback / solver update return SAGE_ERR_BUSY. */
+struct InStepScope {
+    explicit InStepScope(SagePhysicsWorld* physics) : physics_(physics) {
+        physics_->in_step = true;
+    }
+    ~InStepScope() { physics_->in_step = false; }
+    SagePhysicsWorld* physics_;
+};
 
 void destroy_record(SagePhysicsWorld* physics, BodyRecord* record) {
     if (!record) return;
@@ -339,6 +350,7 @@ bool collect_contacts(SagePhysicsWorld* physics) {
 void fixed_update_impl(SageWorld* world, const SageSystemContext* context, void* user_data) {
     SagePhysicsWorld* physics = static_cast<SagePhysicsWorld*>(user_data);
     if (!physics || !context || physics->last_error != SAGE_OK) return;
+    InStepScope in_step(physics);
 
     SageTransformView transforms;
     if (sage_ecs_transform_view(world, &transforms) != SAGE_OK) {
@@ -893,7 +905,9 @@ extern "C" SageResult sage_phys_body_set_velocity(
     const float angular_velocity_rps[3]) {
     if (!physics || !physics->ecs_world || !linear_velocity_mps || !angular_velocity_rps)
         return SAGE_ERR_ARGUMENT;
-    if (sage_ecs_world_is_advancing(physics->ecs_world)) return SAGE_ERR_BUSY;
+    /* Allowed during SAGE_PHASE_FIXED_UPDATE script intents; only the solver's
+     * own fixed-system execution (and its collision callbacks) is rejected. */
+    if (physics->in_step) return SAGE_ERR_BUSY;
     if (!sage_ecs_entity_alive(physics->ecs_world, entity)) return SAGE_ERR_INVALID_ENTITY;
     for (int i = 0; i < 3; ++i) {
         if (!std::isfinite(linear_velocity_mps[i]) ||
@@ -1002,6 +1016,177 @@ extern "C" SageResult sage_phys_body_set_friction(
     btRigidBody* body = find_live_body(physics, entity);
     if (!body) return SAGE_ERR_NOT_FOUND;
     body->setFriction(friction);
+    return SAGE_OK;
+}
+
+/* =========================================================================
+ * M37: live body-state control (get/reset state + damping) — Bullet parity
+ * =========================================================================*/
+static SageResult bt_resolve_record(const SagePhysicsWorld* physics, SageEntity entity,
+                                    BodyRecord** out_record) {
+    const SagePhysicsBody* component;
+    BodyRecord* record;
+    if (!physics || !physics->ecs_world) return SAGE_ERR_ARGUMENT;
+    if (!sage_ecs_entity_alive(physics->ecs_world, entity)) return SAGE_ERR_INVALID_ENTITY;
+    component = sage_ecs_physics_body_get(physics->ecs_world, entity);
+    if (!component || !component->backend_handle) return SAGE_ERR_NOT_FOUND;
+    record = lookup_record(physics, component->backend_handle);
+    if (!record || record->entity != entity) return SAGE_ERR_NOT_FOUND;
+    *out_record = record;
+    return SAGE_OK;
+}
+
+extern "C" SageResult sage_phys_body_get_state(const SagePhysicsWorld* physics,
+                                               SageEntity entity,
+                                               SagePhysBodyState* out_state) {
+    BodyRecord* record = NULL;
+    SageResult r;
+    btTransform t;
+    if (!out_state) return SAGE_ERR_ARGUMENT;
+    if (physics && physics->in_step) return SAGE_ERR_BUSY;
+    r = bt_resolve_record(physics, entity, &record);
+    if (r != SAGE_OK) return r;
+    record->motion_state->getWorldTransform(t);
+    out_state->position_m[0] = (float)t.getOrigin().x();
+    out_state->position_m[1] = (float)t.getOrigin().y();
+    out_state->position_m[2] = (float)t.getOrigin().z();
+    out_state->rotation_xyzw[0] = (float)t.getRotation().x();
+    out_state->rotation_xyzw[1] = (float)t.getRotation().y();
+    out_state->rotation_xyzw[2] = (float)t.getRotation().z();
+    out_state->rotation_xyzw[3] = (float)t.getRotation().w();
+    if (record->rigid_body && record->rigid_body->getInvMass() > 0.0f) {
+        const btVector3 v = record->rigid_body->getLinearVelocity();
+        const btVector3 w = record->rigid_body->getAngularVelocity();
+        out_state->linear_velocity_mps[0] = (float)v.x();
+        out_state->linear_velocity_mps[1] = (float)v.y();
+        out_state->linear_velocity_mps[2] = (float)v.z();
+        out_state->angular_velocity_rps[0] = (float)w.x();
+        out_state->angular_velocity_rps[1] = (float)w.y();
+        out_state->angular_velocity_rps[2] = (float)w.z();
+    } else {
+        std::memset(out_state->linear_velocity_mps, 0, sizeof(out_state->linear_velocity_mps));
+        std::memset(out_state->angular_velocity_rps, 0, sizeof(out_state->angular_velocity_rps));
+    }
+    return SAGE_OK;
+}
+
+extern "C" SageResult sage_phys_body_reset(SagePhysicsWorld* physics,
+                                           SageEntity entity,
+                                           const SagePhysBodyState* state,
+                                           SagePhysBodyState* out_previous) {
+    BodyRecord* record = NULL;
+    SageTransform* transform;
+    SageTransform next;
+    btQuaternion rot;
+    btVector3 axis;
+    btScalar angle = 0.0f;
+    float len;
+    int i;
+    SageResult r;
+
+    if (!physics || !physics->ecs_world || !state) return SAGE_ERR_ARGUMENT;
+    if (physics->in_step) return SAGE_ERR_BUSY;
+    /* 1. Validate before mutation. */
+    for (i = 0; i < 3; ++i) {
+        if (!std::isfinite(state->position_m[i]) ||
+            !std::isfinite(state->linear_velocity_mps[i]) ||
+            !std::isfinite(state->angular_velocity_rps[i])) return SAGE_ERR_ARGUMENT;
+    }
+    for (i = 0; i < 4; ++i) {
+        if (!std::isfinite(state->rotation_xyzw[i])) return SAGE_ERR_ARGUMENT;
+    }
+    len = std::sqrt(state->rotation_xyzw[0] * state->rotation_xyzw[0] +
+                    state->rotation_xyzw[1] * state->rotation_xyzw[1] +
+                    state->rotation_xyzw[2] * state->rotation_xyzw[2] +
+                    state->rotation_xyzw[3] * state->rotation_xyzw[3]);
+    if (!(len > 1e-4f)) return SAGE_ERR_ARGUMENT;
+    r = bt_resolve_record(physics, entity, &record);
+    if (r != SAGE_OK) return r;
+    if (!record->rigid_body || record->rigid_body->getInvMass() <= 0.0f) return SAGE_ERR_ARGUMENT;
+    transform = const_cast<SageTransform*>(sage_ecs_transform_get(physics->ecs_world, entity));
+    if (!transform) return SAGE_ERR_NOT_FOUND;
+
+    /* 2. Capture previous state. */
+    if (out_previous) (void)sage_phys_body_get_state(physics, entity, out_previous);
+
+    /* 3. Write pose, both velocities, wake. */
+    btRigidBody* body = record->rigid_body;
+    rot = btQuaternion(state->rotation_xyzw[0] / len, state->rotation_xyzw[1] / len,
+                       state->rotation_xyzw[2] / len, state->rotation_xyzw[3] / len);
+    btTransform t(rot, btVector3(state->position_m[0], state->position_m[1], state->position_m[2]));
+    body->setCenterOfMassTransform(t);
+    body->setLinearVelocity(btVector3(state->linear_velocity_mps[0], state->linear_velocity_mps[1],
+                                      state->linear_velocity_mps[2]));
+    body->setAngularVelocity(btVector3(state->angular_velocity_rps[0], state->angular_velocity_rps[1],
+                                       state->angular_velocity_rps[2]));
+    record->motion_state->setWorldTransform(t);
+    physics->dynamics_world->updateSingleAabb(body);
+    body->activate(true);
+    rot.getRotation(axis, angle);
+
+    /* 4. ECS sync in the same call (no intervening simulation step). */
+    next = *transform;
+    for (i = 0; i < 3; ++i) next.position_m[i] = state->position_m[i];
+    next.rotation_xyzw[0] = (float)rot.x();
+    next.rotation_xyzw[1] = (float)rot.y();
+    next.rotation_xyzw[2] = (float)rot.z();
+    next.rotation_xyzw[3] = (float)rot.w();
+    if (sage_ecs_transform_set(physics->ecs_world, entity, &next) != SAGE_OK) return SAGE_ERR_BUSY;
+
+    /* 5. Drop stale queued contacts involving this body. */
+    {
+        size_t write = physics->contact_cursor;
+        size_t k;
+        for (k = physics->contact_cursor; k < physics->contact_count; ++k) {
+            const SageContactEvent ev = physics->contacts[k];
+            if (ev.entity_a == entity || ev.entity_b == entity) continue;
+            if (write != k) physics->contacts[write] = ev;
+            write++;
+        }
+        physics->contact_count = write;
+        if (physics->contact_cursor == physics->contact_count) {
+            physics->contact_cursor = 0u;
+            physics->contact_count = 0u;
+        }
+    }
+    return SAGE_OK;
+}
+
+extern "C" SageResult sage_phys_body_set_damping(SagePhysicsWorld* physics,
+                                                 SageEntity entity,
+                                                 float linear_damping,
+                                                 float angular_damping) {
+    BodyRecord* record = NULL;
+    SageResult r;
+    if (!physics || !physics->ecs_world) return SAGE_ERR_ARGUMENT;
+    if (physics->in_step) return SAGE_ERR_BUSY;
+    if (!std::isfinite(linear_damping) || !std::isfinite(angular_damping) ||
+        linear_damping < 0.0f || linear_damping > 10.0f ||
+        angular_damping < 0.0f || angular_damping > 10.0f) return SAGE_ERR_ARGUMENT;
+    r = bt_resolve_record(physics, entity, &record);
+    if (r != SAGE_OK) return r;
+    if (!record->rigid_body || record->rigid_body->getInvMass() <= 0.0f) return SAGE_ERR_ARGUMENT;
+    record->rigid_body->setDamping(linear_damping, angular_damping);
+    return SAGE_OK;
+}
+
+extern "C" SageResult sage_phys_body_get_damping(const SagePhysicsWorld* physics,
+                                                 SageEntity entity,
+                                                 float* out_linear_damping,
+                                                 float* out_angular_damping) {
+    BodyRecord* record = NULL;
+    SageResult r;
+    if (!physics || !physics->ecs_world) return SAGE_ERR_ARGUMENT;
+    if (!out_linear_damping && !out_angular_damping) return SAGE_ERR_ARGUMENT;
+    if (physics->in_step) return SAGE_ERR_BUSY;
+    r = bt_resolve_record(physics, entity, &record);
+    if (r != SAGE_OK) return r;
+    if (out_linear_damping) {
+        *out_linear_damping = record->rigid_body ? record->rigid_body->getLinearDamping() : 0.0f;
+    }
+    if (out_angular_damping) {
+        *out_angular_damping = record->rigid_body ? record->rigid_body->getAngularDamping() : 0.0f;
+    }
     return SAGE_OK;
 }
 

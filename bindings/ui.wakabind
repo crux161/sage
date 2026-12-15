@@ -244,3 +244,19 @@ effect = "read"
 doc = "Return the numeric payload (slider value, scroll_y, or toggle 0/1) for tick UI event index."
 stability = "preview"
 capability = "ui.events"
+
+[[fn]]
+waka = "viewport_width(): number"
+c = "sage_waka_ui_viewport_width"
+effect = "read"
+doc = "Width in pixels of the presentation viewport bound by the host (0 when unbound)."
+stability = "stable"
+capability = "ui.viewport"
+
+[[fn]]
+waka = "viewport_height(): number"
+c = "sage_waka_ui_viewport_height"
+effect = "read"
+doc = "Height in pixels of the presentation viewport bound by the host (0 when unbound)."
+stability = "stable"
+capability = "ui.viewport"

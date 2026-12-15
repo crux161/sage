@@ -22,6 +22,29 @@ typedef struct SageWakaRayHit {
     uint32_t material_tag;
 } SageWakaRayHit;
 
+typedef struct SageWakaVelocity {
+    WakaVec3 linear;
+    WakaVec3 angular;
+} SageWakaVelocity;
+
+typedef struct SageWakaBodyState {
+    WakaVec3 position;
+    WakaQuat rotation;
+    WakaVec3 linear_velocity;
+    WakaVec3 angular_velocity;
+} SageWakaBodyState;
+
+typedef struct SageWakaContact {
+    WakaEntity entity_a;
+    WakaEntity entity_b;
+    WakaVec3 point;
+    WakaVec3 normal;
+    float relative_speed;
+    float impulse;
+    uint32_t material_tag_a;
+    uint32_t material_tag_b;
+} SageWakaContact;
+
 WakaBindStatus sage_waka_wait(void* host, double seconds, WakaWait* out_wait);
 
 WakaBindStatus sage_waka_ecs_get_transform(void* host, WakaEntity entity, SageWakaTransform* out_val, int* out_present);
@@ -30,10 +53,48 @@ WakaBindStatus sage_waka_ecs_undo_transform(void* host, uint64_t undo_token);
 WakaBindStatus sage_waka_ecs_find_by_guid(void* host, WakaGuid guid, WakaEntity* out_val, int* out_present);
 WakaBindStatus sage_waka_ecs_entity_alive(void* host, WakaEntity entity, int* out_val);
 WakaBindStatus sage_waka_ecs_entity_guid(void* host, WakaEntity entity, WakaGuid* out_val, int* out_present);
+WakaBindStatus sage_waka_ecs_find_by_label(void* host, const char* label, WakaEntity* out_val, int* out_present);
 
 WakaBindStatus sage_waka_phys_raycast(void* host, WakaVec3 origin, WakaVec3 dir, double max_dist, SageWakaRayHit* out_val, int* out_present);
 WakaBindStatus sage_waka_phys_await_overlap(void* host, const WakaGuid* trigger, WakaWait* out_wait);
 WakaBindStatus sage_waka_phys_apply_impulse(void* host, WakaEntity entity, WakaVec3 impulse);
+WakaBindStatus sage_waka_phys_get_velocity(void* host, WakaEntity entity, SageWakaVelocity* out_val, int* out_present);
+WakaBindStatus sage_waka_phys_set_velocity(void* host, WakaEntity entity, WakaVec3 linear, WakaVec3 angular);
+WakaBindStatus sage_waka_phys_undo_set_velocity(void* host, uint64_t undo_token);
+WakaBindStatus sage_waka_phys_apply_torque(void* host, WakaEntity entity, WakaVec3 torque);
+WakaBindStatus sage_waka_phys_apply_force_at_point(void* host, WakaEntity entity, WakaVec3 force, WakaVec3 point);
+WakaBindStatus sage_waka_phys_apply_impulse_at_point(void* host, WakaEntity entity, WakaVec3 impulse, WakaVec3 point);
+WakaBindStatus sage_waka_phys_set_damping(void* host, WakaEntity entity, double linear, double angular);
+WakaBindStatus sage_waka_phys_undo_set_damping(void* host, uint64_t undo_token);
+WakaBindStatus sage_waka_phys_get_body_state(void* host, WakaEntity entity, SageWakaBodyState* out_val, int* out_present);
+WakaBindStatus sage_waka_phys_reset_body(void* host, WakaEntity entity, const SageWakaBodyState* state);
+WakaBindStatus sage_waka_phys_undo_reset_body(void* host, uint64_t undo_token);
+WakaBindStatus sage_waka_phys_raycast_filtered(void* host, WakaVec3 origin, WakaVec3 dir, double max_dist, uint32_t layer_mask, const WakaEntity* ignore, SageWakaRayHit* out_val, int* out_present);
+WakaBindStatus sage_waka_phys_contact_count(void* host, uint32_t* out_val);
+WakaBindStatus sage_waka_phys_contact(void* host, uint32_t index, SageWakaContact* out_val, int* out_present);
+
+WakaBindStatus sage_waka_input_action_down(void* host, const char* name, int* out_val);
+WakaBindStatus sage_waka_input_action_pressed(void* host, const char* name, int* out_val);
+WakaBindStatus sage_waka_input_action_released(void* host, const char* name, int* out_val);
+WakaBindStatus sage_waka_input_axis(void* host, const char* name, double* out_val);
+WakaBindStatus sage_waka_input_mouse_dx(void* host, double* out_val);
+WakaBindStatus sage_waka_input_mouse_dy(void* host, double* out_val);
+WakaBindStatus sage_waka_input_mouse_wheel(void* host, double* out_val);
+
+WakaBindStatus sage_waka_camera_set_pose(void* host, WakaVec3 position, WakaVec3 target);
+WakaBindStatus sage_waka_camera_undo_pose(void* host, uint64_t undo_token);
+WakaBindStatus sage_waka_camera_set_fov(void* host, double fov_y_degrees);
+WakaBindStatus sage_waka_camera_undo_fov(void* host, uint64_t undo_token);
+WakaBindStatus sage_waka_camera_get_position(void* host, WakaVec3* out_val);
+WakaBindStatus sage_waka_camera_get_target(void* host, WakaVec3* out_val);
+WakaBindStatus sage_waka_camera_get_fov(void* host, double* out_val);
+
+WakaBindStatus sage_waka_render_set_visible(void* host, WakaEntity entity, int visible);
+WakaBindStatus sage_waka_render_undo_visibility(void* host, uint64_t undo_token);
+WakaBindStatus sage_waka_render_is_visible(void* host, WakaEntity entity, int* out_val);
+
+WakaBindStatus sage_waka_ui_viewport_width(void* host, double* out_val);
+WakaBindStatus sage_waka_ui_viewport_height(void* host, double* out_val);
 
 WakaBindStatus sage_waka_audio_play_at(void* host, WakaGuid sound, WakaEntity entity);
 WakaBindStatus sage_waka_audio_post_event(void* host, const char* event_name, const WakaEntity* entity);

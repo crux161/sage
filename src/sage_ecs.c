@@ -888,6 +888,19 @@ const char* sage_ecs_entity_label(const SageWorld* world, SageEntity entity) {
     return meta ? meta->label : NULL;
 }
 
+SageEntity sage_ecs_find_by_label(const SageWorld* world, const char* label) {
+    uint32_t i;
+    if (!world || !label || !label[0]) return SAGE_NULL_ENTITY;
+    for (i = 0u; i < world->meta_count; ++i) {
+        const SageEntityMeta* meta = &world->meta[i];
+        if (!meta->label || strcmp(meta->label, label) != 0) continue;
+        if (meta->index == 0u || meta->index > world->max_entities) continue;
+        if (!world->alive[meta->index]) continue;
+        return make_entity(meta->index, world->generations[meta->index]);
+    }
+    return SAGE_NULL_ENTITY;
+}
+
 SageResult sage_ecs_entity_add_tag(SageWorld* world, SageEntity entity, const char* tag) {
     SageEntityMeta* meta;
     char* copy;

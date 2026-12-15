@@ -96,6 +96,37 @@ void sage_waka_set_physics(SageWakaWorld* waka, SagePhysicsWorld* physics);
 void sage_waka_set_audio(SageWakaWorld* waka, SageAudioMixer* audio);
 void sage_waka_set_ui(SageWakaWorld* waka, SageUiContext* ui);
 
+/* Host presentation camera bound to the sage.camera bindings. Owned by the
+ * host; the adapter reads and writes it in place. valid != 0 marks an
+ * initialized camera; when no camera is bound the camera bindings fail with
+ * WAKA_BIND_ERR_UNSUPPORTED. */
+typedef struct SageWakaCamera {
+    float position[3];
+    float target[3];
+    float fov_y_degrees;
+    int32_t valid;
+} SageWakaCamera;
+SageResult sage_waka_set_camera(SageWakaWorld* waka, SageWakaCamera* camera);
+
+/* Host input sample bound to the sage.input bindings (borrowed). Call once
+ * per rendered frame after the host updated its action map. Held state stays
+ * valid until the next call; pressed/released edges are visible only to the
+ * first sage_waka_step after the sample, so one press triggers one tick. */
+SageResult sage_waka_set_input(SageWakaWorld* waka,
+                               const SageActionMap* actions,
+                               const SageInput* input);
+
+/* Binds the presentation viewport size read by the sage.ui.viewport_* bindings
+ * (the host updates it on resize; 0,0 means unbound). */
+SageResult sage_waka_set_viewport(SageWakaWorld* waka, int32_t width, int32_t height);
+
+/* Queues one physics contact observation on the VM owner thread (typically
+ * right after draining sage_phys_contacts_poll). Queued contacts become
+ * readable through sage.phys.contact_count/contact during the next
+ * sage_waka_step and are discarded afterwards: a physics step's contacts are
+ * observed by scripts on the following fixed tick. */
+SageResult sage_waka_queue_contact(SageWakaWorld* waka, const SageContactEvent* event);
+
 SageWorld* sage_waka_world(const SageWakaWorld* waka);
 size_t sage_waka_memory_bytes(const SageWakaWorld* waka);
 uint64_t sage_waka_ticks(const SageWakaWorld* waka);

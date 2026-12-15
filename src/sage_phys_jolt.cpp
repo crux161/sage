@@ -390,6 +390,7 @@ struct SagePhysicsWorld {
     SageWorld* ecs_world;
     SageResult last_error;
     bool contact_oom;
+    bool in_step; /* true while the physics fixed system is executing */
 
     SagePhysicsWorld()
         : temp_allocator(kTempAllocatorBytes),
@@ -414,10 +415,21 @@ struct SagePhysicsWorld {
           contact_cursor(0),
           ecs_world(NULL),
           last_error(SAGE_OK),
-          contact_oom(false) {}
+          contact_oom(false),
+          in_step(false) {}
 };
 
 namespace {
+
+/* Marks the physics fixed system as executing so body-state calls made from
+ * inside a contact callback / solver update return SAGE_ERR_BUSY. */
+struct InStepScope {
+    explicit InStepScope(SagePhysicsWorld* physics) : physics_(physics) {
+        physics_->in_step = true;
+    }
+    ~InStepScope() { physics_->in_step = false; }
+    SagePhysicsWorld* physics_;
+};
 
 bool push_contact_locked(SagePhysicsWorld* physics, const SageContactEvent& event) {
     if (physics->contact_count == physics->contact_capacity) {
@@ -473,7 +485,6 @@ void SageContactListener::record_manifold(const JPH::Body& inBody1,
                                           const JPH::ContactManifold& inManifold,
                                           const JPH::ContactSettings& inSettings) {
     if (!m_owner) return;
-    if (inManifold.mPenetrationDepth < 0.0f) return;
 
     const BodyRecord* record_a =
         reinterpret_cast<const BodyRecord*>(static_cast<uintptr_t>(inBody1.GetUserData()));
@@ -484,8 +495,15 @@ void SageContactListener::record_manifold(const JPH::Body& inBody1,
     const JPH::uint point_count = (JPH::uint)inManifold.mRelativeContactPointsOn1.size();
     if (point_count == 0u) return;
 
+    /* Speculative contacts (negative penetration depth) are real narrow-phase
+     * hits within the solver's speculative margin: a fast impact can be fully
+     * resolved by one (the body bounces before ever penetrating), so they are
+     * reported too. Their separation_m is positive (gap in metres); impulse
+     * estimation is only meaningful for penetrating manifolds. */
+    const bool penetrating = inManifold.mPenetrationDepth >= 0.0f;
+
     JPH::CollisionEstimationResult estimation;
-    const bool estimate_impulse = !inSettings.mIsSensor;
+    const bool estimate_impulse = penetrating && !inSettings.mIsSensor;
     if (estimate_impulse) {
         JPH::EstimateCollisionResponse(inBody1, inBody2, inManifold, estimation,
                                        inSettings, kMinVelocityForRestitution, 4u);
@@ -631,6 +649,7 @@ BodyRecord* find_live_record(const SagePhysicsWorld* physics, SageEntity entity)
 void fixed_update_impl(SageWorld* world, const SageSystemContext* context, void* user_data) {
     SagePhysicsWorld* physics = static_cast<SagePhysicsWorld*>(user_data);
     if (!physics || !context || physics->last_error != SAGE_OK) return;
+    InStepScope in_step(physics);
 
     SageTransformView transforms;
     if (sage_ecs_transform_view(world, &transforms) != SAGE_OK) {
@@ -1447,7 +1466,9 @@ extern "C" SageResult sage_phys_body_set_velocity(
     const float angular_velocity_rps[3]) {
     if (!physics || !physics->ecs_world || !linear_velocity_mps || !angular_velocity_rps)
         return SAGE_ERR_ARGUMENT;
-    if (sage_ecs_world_is_advancing(physics->ecs_world)) return SAGE_ERR_BUSY;
+    /* Allowed during SAGE_PHASE_FIXED_UPDATE script intents; only the solver's
+     * own fixed-system execution (and its contact callbacks) is rejected. */
+    if (physics->in_step) return SAGE_ERR_BUSY;
     if (!sage_ecs_entity_alive(physics->ecs_world, entity)) return SAGE_ERR_INVALID_ENTITY;
     for (int i = 0; i < 3; ++i) {
         if (!std::isfinite(linear_velocity_mps[i]) ||
@@ -1573,6 +1594,221 @@ extern "C" SageResult sage_phys_body_set_friction(
     BodyRecord* record = find_live_record(physics, entity);
     if (!record) return SAGE_ERR_NOT_FOUND;
     physics->physics_system.GetBodyInterface().SetFriction(record->body_id, friction);
+    return SAGE_OK;
+}
+
+/* =========================================================================
+ * M37: live body-state control (get/reset state + damping)
+ * =========================================================================*/
+static void capture_body_state(const JPH::BodyInterface& body_interface,
+                               const BodyRecord* record,
+                               SagePhysBodyState* out_state) {
+    JPH::RVec3 pos;
+    JPH::Quat rot;
+    JPH::Vec3 lin = JPH::Vec3::sZero();
+    JPH::Vec3 ang = JPH::Vec3::sZero();
+    body_interface.GetPositionAndRotation(record->body_id, pos, rot);
+    if (record->is_dynamic) {
+        lin = body_interface.GetLinearVelocity(record->body_id);
+        ang = body_interface.GetAngularVelocity(record->body_id);
+    }
+    out_state->position_m[0] = (float)pos.GetX();
+    out_state->position_m[1] = (float)pos.GetY();
+    out_state->position_m[2] = (float)pos.GetZ();
+    out_state->rotation_xyzw[0] = rot.GetX();
+    out_state->rotation_xyzw[1] = rot.GetY();
+    out_state->rotation_xyzw[2] = rot.GetZ();
+    out_state->rotation_xyzw[3] = rot.GetW();
+    out_state->linear_velocity_mps[0] = lin.GetX();
+    out_state->linear_velocity_mps[1] = lin.GetY();
+    out_state->linear_velocity_mps[2] = lin.GetZ();
+    out_state->angular_velocity_rps[0] = ang.GetX();
+    out_state->angular_velocity_rps[1] = ang.GetY();
+    out_state->angular_velocity_rps[2] = ang.GetZ();
+}
+
+extern "C" SageResult sage_phys_body_get_state(const SagePhysicsWorld* physics,
+                                               SageEntity entity,
+                                               SagePhysBodyState* out_state) {
+    const BodyRecord* record;
+    if (!physics || !physics->ecs_world || !out_state) return SAGE_ERR_ARGUMENT;
+    if (physics->in_step) return SAGE_ERR_BUSY;
+    if (!sage_ecs_entity_alive(physics->ecs_world, entity)) return SAGE_ERR_INVALID_ENTITY;
+    record = find_live_record(physics, entity);
+    if (!record) return SAGE_ERR_NOT_FOUND;
+    capture_body_state(physics->physics_system.GetBodyInterface(), record, out_state);
+    return SAGE_OK;
+}
+
+/* Drops not-yet-polled contact events involving `entity` from the contact
+ * buffer. Already-polled events [0, contact_cursor) are left alone. */
+static size_t discard_pending_contacts_locked(SagePhysicsWorld* physics, SageEntity entity) {
+    size_t write = physics->contact_cursor;
+    size_t removed = 0u;
+    size_t i;
+    for (i = physics->contact_cursor; i < physics->contact_count; ++i) {
+        const SageContactEvent ev = physics->contacts[i];
+        if (ev.entity_a == entity || ev.entity_b == entity) {
+            removed++;
+            continue;
+        }
+        if (write != i) physics->contacts[write] = ev;
+        write++;
+    }
+    physics->contact_count = write;
+    if (physics->contact_cursor == physics->contact_count) {
+        physics->contact_cursor = 0u;
+        physics->contact_count = 0u;
+    }
+    return removed;
+}
+
+extern "C" SageResult sage_phys_body_reset(SagePhysicsWorld* physics,
+                                           SageEntity entity,
+                                           const SagePhysBodyState* state,
+                                           SagePhysBodyState* out_previous) {
+    BodyRecord* record;
+    SageTransform* transform;
+    SageTransform next;
+    JPH::Quat rot;
+    float len_sq;
+    int i;
+
+    if (!physics || !physics->ecs_world || !state) return SAGE_ERR_ARGUMENT;
+    if (physics->in_step) return SAGE_ERR_BUSY;
+
+    /* 1. Validate everything before any mutation. */
+    if (!sage_ecs_entity_alive(physics->ecs_world, entity)) return SAGE_ERR_INVALID_ENTITY;
+    for (i = 0; i < 3; ++i) {
+        if (!std::isfinite(state->position_m[i]) ||
+            !std::isfinite(state->linear_velocity_mps[i]) ||
+            !std::isfinite(state->angular_velocity_rps[i])) {
+            return SAGE_ERR_ARGUMENT;
+        }
+    }
+    for (i = 0; i < 4; ++i) {
+        if (!std::isfinite(state->rotation_xyzw[i])) return SAGE_ERR_ARGUMENT;
+    }
+    len_sq = state->rotation_xyzw[0] * state->rotation_xyzw[0] +
+             state->rotation_xyzw[1] * state->rotation_xyzw[1] +
+             state->rotation_xyzw[2] * state->rotation_xyzw[2] +
+             state->rotation_xyzw[3] * state->rotation_xyzw[3];
+    if (!(len_sq > 1e-8f)) return SAGE_ERR_ARGUMENT;
+
+    record = find_live_record(physics, entity);
+    if (!record) return SAGE_ERR_NOT_FOUND;
+    if (!record->is_dynamic) return SAGE_ERR_ARGUMENT;
+    transform = const_cast<SageTransform*>(sage_ecs_transform_get(physics->ecs_world, entity));
+    if (!transform) return SAGE_ERR_NOT_FOUND;
+
+    /* 2. Capture whatever the rollback policy promises (the caller passes a
+     *    pointer when it needs to restore the prior state). */
+    if (out_previous) {
+        capture_body_state(physics->physics_system.GetBodyInterface(), record, out_previous);
+    }
+
+    /* 3. Write the real backend pose and both velocities, then wake. */
+    rot = JPH::Quat(state->rotation_xyzw[0], state->rotation_xyzw[1],
+                    state->rotation_xyzw[2], state->rotation_xyzw[3]).Normalized();
+    {
+        JPH::BodyInterface& body_interface = physics->physics_system.GetBodyInterface();
+        const JPH::RVec3 pos(state->position_m[0], state->position_m[1], state->position_m[2]);
+        body_interface.SetPositionAndRotation(record->body_id, pos, rot, JPH::EActivation::Activate);
+        body_interface.SetLinearAndAngularVelocity(
+            record->body_id,
+            JPH::Vec3(state->linear_velocity_mps[0], state->linear_velocity_mps[1],
+                      state->linear_velocity_mps[2]),
+            JPH::Vec3(state->angular_velocity_rps[0], state->angular_velocity_rps[1],
+                      state->angular_velocity_rps[2]));
+        body_interface.ActivateBody(record->body_id);
+    }
+
+    /* 4. Synchronize the ECS transform in the same call, without a simulation
+     *    step. Outside a fixed phase the pool setter also snaps the render
+     *    interpolation shadow (teleport); during a fixed phase the caller's
+     *    intent is applied before the solver runs. */
+    next = *transform;
+    for (i = 0; i < 3; ++i) next.position_m[i] = state->position_m[i];
+    next.rotation_xyzw[0] = rot.GetX();
+    next.rotation_xyzw[1] = rot.GetY();
+    next.rotation_xyzw[2] = rot.GetZ();
+    next.rotation_xyzw[3] = rot.GetW();
+    if (sage_ecs_transform_set(physics->ecs_world, entity, &next) != SAGE_OK) {
+        /* The transform existed when validated; a concurrent structural change
+         * cannot happen on the single owner thread, so undo the backend write
+         * defensively if the ECS rejects the sync. */
+        if (out_previous) {
+            const SagePhysBodyState prev = *out_previous;
+            JPH::BodyInterface& body_interface = physics->physics_system.GetBodyInterface();
+            const JPH::Quat prev_rot(prev.rotation_xyzw[0], prev.rotation_xyzw[1],
+                                     prev.rotation_xyzw[2], prev.rotation_xyzw[3]);
+            body_interface.SetPositionAndRotation(
+                record->body_id,
+                JPH::RVec3(prev.position_m[0], prev.position_m[1], prev.position_m[2]),
+                prev_rot, JPH::EActivation::Activate);
+            body_interface.SetLinearAndAngularVelocity(
+                record->body_id,
+                JPH::Vec3(prev.linear_velocity_mps[0], prev.linear_velocity_mps[1],
+                          prev.linear_velocity_mps[2]),
+                JPH::Vec3(prev.angular_velocity_rps[0], prev.angular_velocity_rps[1],
+                          prev.angular_velocity_rps[2]));
+        }
+        return SAGE_ERR_BUSY;
+    }
+
+    /* 5. Invalidate stale queued contact observations involving this body. */
+    {
+        std::lock_guard<std::mutex> lock(physics->contact_mutex);
+        (void)discard_pending_contacts_locked(physics, entity);
+    }
+    return SAGE_OK;
+}
+
+extern "C" SageResult sage_phys_body_set_damping(SagePhysicsWorld* physics,
+                                                 SageEntity entity,
+                                                 float linear_damping,
+                                                 float angular_damping) {
+    BodyRecord* record;
+    if (!physics || !physics->ecs_world) return SAGE_ERR_ARGUMENT;
+    if (physics->in_step) return SAGE_ERR_BUSY;
+    if (!std::isfinite(linear_damping) || !std::isfinite(angular_damping) ||
+        linear_damping < 0.0f || linear_damping > 10.0f ||
+        angular_damping < 0.0f || angular_damping > 10.0f) {
+        return SAGE_ERR_ARGUMENT;
+    }
+    if (!sage_ecs_entity_alive(physics->ecs_world, entity)) return SAGE_ERR_INVALID_ENTITY;
+    record = find_live_record(physics, entity);
+    if (!record) return SAGE_ERR_NOT_FOUND;
+    {
+        JPH::BodyLockWrite lock(physics->physics_system.GetBodyLockInterface(), record->body_id);
+        JPH::MotionProperties* mp;
+        if (!lock.Succeeded()) return SAGE_ERR_NOT_FOUND;
+        mp = lock.GetBody().GetMotionProperties();
+        if (!mp) return SAGE_ERR_ARGUMENT;
+        mp->SetLinearDamping(linear_damping);
+        mp->SetAngularDamping(angular_damping);
+    }
+    return SAGE_OK;
+}
+
+extern "C" SageResult sage_phys_body_get_damping(const SagePhysicsWorld* physics,
+                                                 SageEntity entity,
+                                                 float* out_linear_damping,
+                                                 float* out_angular_damping) {
+    const BodyRecord* record;
+    const JPH::Body* body;
+    const JPH::MotionProperties* mp;
+    if (!physics || !physics->ecs_world) return SAGE_ERR_ARGUMENT;
+    if (!out_linear_damping && !out_angular_damping) return SAGE_ERR_ARGUMENT;
+    if (physics->in_step) return SAGE_ERR_BUSY;
+    if (!sage_ecs_entity_alive(physics->ecs_world, entity)) return SAGE_ERR_INVALID_ENTITY;
+    record = find_live_record(physics, entity);
+    if (!record) return SAGE_ERR_NOT_FOUND;
+    body = physics->physics_system.GetBodyLockInterfaceNoLock().TryGetBody(record->body_id);
+    if (!body) return SAGE_ERR_NOT_FOUND;
+    mp = body->GetMotionProperties();
+    if (out_linear_damping) *out_linear_damping = mp ? mp->GetLinearDamping() : 0.0f;
+    if (out_angular_damping) *out_angular_damping = mp ? mp->GetAngularDamping() : 0.0f;
     return SAGE_OK;
 }
 

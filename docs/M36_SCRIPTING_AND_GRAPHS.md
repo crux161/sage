@@ -4,7 +4,10 @@ M36 selects Waka for gameplay scripting and publishes the separate
 [SAGE scripting contract](SAGE_SCRIPTING_CONTRACT.md) for other languages.
 The machine-readable [catalog](reference/SAGE_BINDINGS.json) and readable
 [reference](reference/SAGE_BINDINGS.md) are generated from the same IDL as the
-compiled C thunks. The current surface is **63 functions, two records, 11 modules**.
+compiled C thunks. The M36 surface was **63 functions, two records, 11 modules**;
+after the M37 MarbleCourse additions (input, camera, render visibility, UI
+viewport, body control and contact observation; see `MarbleCourse/README.md`)
+the checked-in catalog holds **91 functions, five records, 14 modules**.
 The native [Odin package](../bindings/odin/sage.odin) is generated from the C
 metadata in `sage.symbols.json`, without parsing C headers.
 

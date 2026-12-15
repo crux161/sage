@@ -684,6 +684,12 @@ SageResult sage_r3d_mesh_create_sphere(SageRender3D* r3d,
                                        uint32_t stacks,
                                        uint32_t slices,
                                        SageMesh3D* out_mesh);
+/* Y-axis cylinder centered on its local origin: radius, total height, radial segments. */
+SageResult sage_r3d_mesh_create_cylinder(SageRender3D* r3d,
+                                         float radius,
+                                         float height,
+                                         uint32_t segments,
+                                         SageMesh3D* out_mesh);
 SageResult sage_r3d_mesh_create_plane(SageRender3D* r3d,
                                       float width,
                                       float depth,

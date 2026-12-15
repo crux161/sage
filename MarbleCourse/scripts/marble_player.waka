@@ -1,0 +1,191 @@
+--!strict
+-- MarbleCourse marble controller.
+-- Camera-relative rolling through Jolt torque, grounded Space hop, run
+-- respawn (R / new run / fall-out restore) through the native staged body
+-- reset, and the speed/grounded telemetry shared with the camera, audio
+-- director and HUD.
+local sage = require("@sage")
+local course_manager = require("./course_manager")
+
+local M = {}
+
+local telemetry = waka.Map.new()
+
+-- Tuning (documented in MarbleCourse/README.md).
+local ROLL_TORQUE = 9.0          -- N*m at full control (solid sphere, m=5 kg, r=0.5 m)
+local AIR_CONTROL = 0.25         -- fraction of torque while airborne
+local MAX_ROLL_SPEED = 7.0       -- m/s soft cap along the wish direction
+local JUMP_SPEED = 5.6           -- m/s vertical take-off speed
+local LINEAR_DAMPING = 0.02
+local ANGULAR_DAMPING = 0.12
+local GROUND_PROBE = 0.62        -- metres: marble radius 0.5 + 0.12 skin
+local GROUND_CONTACT = 0.58      -- metres: ray hit closer than this counts as grounded
+local GROUND_NORMAL_MIN = 0.5    -- cos of max walkable slope normal
+local FALL_OUT_Y = -10.0
+local LAYER_SOLID = 4294967295   -- 0xFFFFFFFF: all collision layers
+
+local IDENTITY_ROTATION: sage.quat = { x = 0.0, y = 0.0, z = 0.0, w = 1.0 }
+local ZERO: sage.vec3 = { x = 0.0, y = 0.0, z = 0.0 }
+
+local function vec3(x: number, y: number, z: number): sage.vec3
+    return { x = x, y = y, z = z }
+end
+
+local function spawn_state(): sage.BodyState
+    return {
+        position = vec3(course_manager.spawn_x(), course_manager.spawn_y(), course_manager.spawn_z()),
+        rotation = IDENTITY_ROTATION,
+        linear_velocity = ZERO,
+        angular_velocity = ZERO,
+    }
+end
+
+local function set_telemetry(speed: number, grounded: boolean, airborne: boolean)
+    telemetry:set("speed", speed)
+    telemetry:set("grounded", grounded)
+    telemetry:set("airborne", airborne)
+end
+
+function M.speed(): number
+    local v = telemetry:get("speed")
+    if type(v) == "number" then
+        return v
+    end
+    return 0.0
+end
+
+function M.airborne(): boolean
+    return telemetry:get("airborne") == true
+end
+
+function M.grounded(): boolean
+    return telemetry:get("grounded") == true
+end
+
+-- Grounded test: a downward filtered ray from the marble centre that ignores
+-- the marble's own collider.
+local function probe_ground(marble: sage.Entity, position: sage.vec3): boolean
+    local hit = sage.phys.raycast_filtered(
+        position, vec3(0.0, -1.0, 0.0), GROUND_PROBE, LAYER_SOLID, marble)
+    if hit == nil then
+        return false
+    end
+    return hit.fraction * GROUND_PROBE <= GROUND_CONTACT and hit.normal.y >= GROUND_NORMAL_MIN
+end
+
+-- Horizontal camera basis derived from the host camera pose.
+local function camera_basis(): { forward: sage.vec3, right: sage.vec3 }
+    local position = sage.camera.get_position()
+    local target = sage.camera.get_target()
+    local fx = target.x - position.x
+    local fz = target.z - position.z
+    local len = math.sqrt(fx * fx + fz * fz)
+    if len < 0.0001 then
+        return { forward = vec3(0.0, 0.0, -1.0), right = vec3(1.0, 0.0, 0.0) }
+    end
+    local nx = fx / len
+    local nz = fz / len
+    -- right = cross(forward, up) with +Y up: (-fz, 0, fx)
+    return { forward = vec3(nx, 0.0, nz), right = vec3(-nz, 0.0, nx) }
+end
+
+@transacts
+function M.on_fixed(dt: number)
+    local marble = sage.ecs.find_by_label("marble")
+    if marble == nil then
+        return
+    end
+    local state = sage.phys.get_body_state(marble)
+    if state == nil then
+        return
+    end
+
+    -- A new run id (boot, R restart, or any restart cancellation) always
+    -- restores the marble at the freshly reset start-pad spawn.
+    local run = course_manager.run_id()
+    local seen = telemetry:get("run_seen")
+    if type(seen) ~= "number" or seen ~= run then
+        telemetry:set("run_seen", run)
+        sage.phys.reset_body(marble, spawn_state())
+        set_telemetry(0.0, true, false)
+        return
+    end
+
+    -- Falling below FALL_OUT_Y restores the marble at the latest checkpoint
+    -- with zero velocities, preserving this run's elapsed time and coins.
+    if state.position.y < FALL_OUT_Y then
+        sage.phys.reset_body(marble, spawn_state())
+        course_manager.note_fall_out()
+        set_telemetry(0.0, true, false)
+        return
+    end
+
+    -- Idempotent damping control (Jolt bodies are created at zero damping).
+    sage.phys.set_damping(marble, LINEAR_DAMPING, ANGULAR_DAMPING)
+
+    local grounded = probe_ground(marble, state.position)
+    local vx = state.linear_velocity.x
+    local vy = state.linear_velocity.y
+    local vz = state.linear_velocity.z
+    set_telemetry(math.sqrt(vx * vx + vy * vy + vz * vz), grounded, not grounded)
+
+    -- Countdown lock and frozen goal summary ignore movement input.
+    if not course_manager.control_enabled() then
+        return
+    end
+
+    -- Grounded hop: one edge-triggered impulse from a floor surface only.
+    if grounded and sage.input.action_pressed("jump") then
+        sage.phys.set_velocity(
+            marble,
+            vec3(vx, JUMP_SPEED, vz),
+            state.angular_velocity)
+    end
+
+    -- Camera-relative rolling torque.
+    local ax = sage.input.axis("move_x")
+    local ay = sage.input.axis("move_y")
+    if ax == 0.0 and ay == 0.0 then
+        return
+    end
+    local basis = camera_basis()
+    local wx = basis.right.x * ax + basis.forward.x * ay
+    local wz = basis.right.z * ax + basis.forward.z * ay
+    local wlen = math.sqrt(wx * wx + wz * wz)
+    if wlen < 0.0001 then
+        return
+    end
+    local dx = wx / wlen
+    local dz = wz / wlen
+
+    -- Soft cap along the wish direction; never push past MAX_ROLL_SPEED.
+    local along = vx * dx + vz * dz
+    local gain = 1.0 - along / MAX_ROLL_SPEED
+    if gain <= 0.0 then
+        return
+    end
+    if gain > 1.0 then
+        gain = 1.0
+    end
+    if not grounded then
+        gain = gain * AIR_CONTROL
+    end
+
+    -- Rolling axis for horizontal acceleration d is up x d = (dz, 0, -dx).
+    sage.phys.apply_torque(marble, vec3(dz * ROLL_TORQUE * gain, 0.0, -dx * ROLL_TORQUE * gain))
+end
+
+@suspends
+function M.on_spawn()
+    telemetry:set("run_seen", -1)
+    telemetry:set("speed", 0.0)
+    telemetry:set("grounded", true)
+    telemetry:set("airborne", false)
+    if sage.ecs.find_by_label("marble") == nil then
+        sage.log.warn("marble_player: scene has no entity labeled 'marble'")
+    else
+        sage.log.info("marble_player: ready")
+    end
+end
+
+return M

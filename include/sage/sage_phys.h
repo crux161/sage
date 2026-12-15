@@ -389,6 +389,61 @@ SageResult sage_phys_body_set_friction(SagePhysicsWorld* physics,
                                        float friction);
 SageResult sage_phys_last_error(const SagePhysicsWorld* physics);
 
+/* =========================================================================
+ * M37: live body-state control for scripted gameplay (reset, damping, state)
+ *
+ * These operations act on the real backend body. They are safe to call from
+ * an owner-thread SAGE_PHASE_FIXED_UPDATE system (for example the Waka fixed
+ * step) as long as the physics solver itself is not mid-update; only a call
+ * made while the physics fixed system is executing returns SAGE_ERR_BUSY.
+ * =========================================================================*/
+typedef struct SagePhysBodyState {
+    float position_m[3];
+    float rotation_xyzw[4];      /* x,y,z,w; normalized before it is written */
+    float linear_velocity_mps[3];
+    float angular_velocity_rps[3];
+} SagePhysBodyState;
+
+/* Reads the live backend pose and both velocities of a registered body.
+ * Static/kinematic bodies report zero velocities. */
+SageResult sage_phys_body_get_state(const SagePhysicsWorld* physics,
+                                    SageEntity entity,
+                                    SagePhysBodyState* out_state);
+
+/*
+ * Staged, validated reset of a live dynamic body (teleport + velocity set):
+ *   1. Validates physics/entity/body/state (finite values, non-degenerate
+ *      quaternion, live ECS transform) BEFORE any mutation.
+ *   2. Captures the prior pose and velocities into *out_previous when given.
+ *   3. Writes the real backend pose and both velocities, then activates/wakes
+ *      the body (documented wake policy: a reset body is always awake).
+ *   4. Synchronizes the ECS transform immediately; outside a fixed phase the
+ *      render-interpolation shadow snaps as well (teleport semantics), and
+ *      inside a fixed phase the transform is written without a simulation
+ *      step between pose and velocities.
+ *   5. Discards buffered, not-yet-polled contact events that involve this
+ *      entity, so stale contacts cannot undo or re-trigger the reset.
+ * On any failure the previous body and ECS state remain untouched.
+ * Returns SAGE_ERR_ARGUMENT for invalid state or a non-dynamic body,
+ * SAGE_ERR_INVALID_ENTITY for stale handles, SAGE_ERR_NOT_FOUND when the
+ * entity has no live body, and SAGE_ERR_BUSY while the solver is executing. */
+SageResult sage_phys_body_reset(SagePhysicsWorld* physics,
+                                SageEntity entity,
+                                const SagePhysBodyState* state,
+                                SagePhysBodyState* out_previous);
+
+/* Per-body damping coefficients applied by the solver each step
+ * (dv/dt = -c*v). Creation currently leaves both at zero; this setter is the
+ * gameplay control for rolling/settling behavior. Valid range [0, 10]. */
+SageResult sage_phys_body_set_damping(SagePhysicsWorld* physics,
+                                      SageEntity entity,
+                                      float linear_damping,
+                                      float angular_damping);
+SageResult sage_phys_body_get_damping(const SagePhysicsWorld* physics,
+                                      SageEntity entity,
+                                      float* out_linear_damping,
+                                      float* out_angular_damping);
+
 /* Constraints (hinge, slider, cone-twist, 6-DOF spring). */
 SageResult sage_phys_constraint_create(SagePhysicsWorld* physics,
                                        const SagePhysicsConstraintDesc* desc,

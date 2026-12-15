@@ -1,0 +1,74 @@
+--!strict
+-- MarbleCourse HUD driver: derives the presentation snapshot from committed
+-- game state and pushes it to the React-Lua HUD (`@hud`, see hud_api.luau)
+-- from a suspended fiber. Presentation updates never run inside a
+-- speculative transaction, so retained UI mutations are always legal.
+local sage = require("@sage")
+local course_manager = require("./course_manager")
+local marble_player = require("./marble_player")
+local hud = require("@hud")
+
+local M = {}
+
+local REFERENCE_SPEED = 10.0     -- m/s mapped to a full speed bar
+local SPEED_BAR_STEPS = 50.0     -- quantize the bar to 2% steps
+local HUD_PERIOD_SECONDS = 0.05  -- 20 Hz presentation pump
+
+local function clamp01(x: number): number
+    if x < 0.0 then
+        return 0.0
+    end
+    if x > 1.0 then
+        return 1.0
+    end
+    return x
+end
+
+local function snapshot(): hud.HudState
+    local phase = course_manager.phase()
+    local speed = marble_player.speed()
+    local ratio = math.floor(clamp01(speed / REFERENCE_SPEED) * SPEED_BAR_STEPS + 0.5) / SPEED_BAR_STEPS
+
+    local summary_title = ""
+    local summary_lines: { string } = {}
+    if phase == "finished" then
+        summary_title = "COURSE COMPLETE!"
+        local best_line = "BEST " .. course_manager.best_text()
+        if course_manager.new_best() then
+            best_line = best_line .. " (NEW BEST)"
+        end
+        summary_lines = {
+            "TIME " .. course_manager.summary_time_text(),
+            "COINS " .. tostring(course_manager.finish_coins()) .. "/" .. tostring(course_manager.coins_total()),
+            best_line,
+        }
+    end
+
+    return {
+        timer_text = course_manager.timer_text(),
+        coins = course_manager.coins(),
+        coins_total = course_manager.coins_total(),
+        speed_ratio = ratio,
+        speed_text = string.format("%.1f", speed),
+        countdown_text = course_manager.countdown_label(),
+        message = course_manager.message(),
+        summary_title = summary_title,
+        summary_lines = summary_lines,
+        viewport_w = sage.ui.viewport_width(),
+        viewport_h = sage.ui.viewport_height(),
+        boost = course_manager.boost_active(),
+        airborne = marble_player.airborne(),
+    }
+end
+
+@suspends
+function M:on_spawn()
+    -- Let the component on_spawn fibers register their coins first.
+    sage.wait(0.05)
+    while true do
+        hud.update(snapshot())
+        sage.wait(HUD_PERIOD_SECONDS)
+    end
+end
+
+return M

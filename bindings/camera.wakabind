@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+[module]
+name = "sage.camera"
+header = "sage_waka_bindings.h"
+version = 1
+doc = "Host presentation camera: world-space pose, look target and vertical field of view."
+
+[[fn]]
+waka = "set_pose(position: vec3, target: vec3)"
+c = "sage_waka_camera_set_pose"
+effect = "write"
+undo = "sage_waka_camera_undo_pose"
+doc = "Set the host camera position and look-at target. Rejects coincident points; rolls back with transactions."
+stability = "stable"
+capability = "camera.pose"
+
+[[fn]]
+waka = "set_fov(fov_y_degrees: number)"
+c = "sage_waka_camera_set_fov"
+effect = "write"
+undo = "sage_waka_camera_undo_fov"
+doc = "Set the host camera vertical field of view in degrees, range [10, 160]. Rolls back with transactions."
+stability = "stable"
+capability = "camera.fov"
+
+[[fn]]
+waka = "get_position(): vec3"
+c = "sage_waka_camera_get_position"
+effect = "read"
+doc = "Current host camera position."
+stability = "stable"
+capability = "camera.pose"
+
+[[fn]]
+waka = "get_target(): vec3"
+c = "sage_waka_camera_get_target"
+effect = "read"
+doc = "Current host camera look-at target."
+stability = "stable"
+capability = "camera.pose"
+
+[[fn]]
+waka = "get_fov(): number"
+c = "sage_waka_camera_get_fov"
+effect = "read"
+doc = "Current host camera vertical field of view in degrees."
+stability = "stable"
+capability = "camera.fov"

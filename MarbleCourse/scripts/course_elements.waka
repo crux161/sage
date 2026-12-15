@@ -1,0 +1,427 @@
+--!strict
+-- MarbleCourse course elements: Waka component hierarchy rooted at
+-- CourseElement with Bumper, BoostPad, MovingPlatform, Coin, Checkpoint and
+-- GoalGate subclasses.
+--
+-- Shared responsibilities defined once on the base component:
+--   spawn  : record the current run id, default the element to active.
+--   fixed  : detect a new run id (R restart / fresh run) -> call the
+--            subclass on_run_reset() exactly once per run, then on_tick(dt).
+--   reset  : subclasses clear their own run-scoped state (cooldowns, phases,
+--            collected/completed flags, visibility).
+--   interact: subclasses scan the queued physics contacts for the marble and
+--            are idempotent against duplicate per-tick contact notifications.
+local sage = require("@sage")
+local course_manager = require("./course_manager")
+
+-- True when this step's contact observation queue contains a contact between
+-- the two entities (either ordering).
+local function contact_with(entity: sage.Entity, other: sage.Entity): boolean
+    local me = entity.__entity
+    local them = other.__entity
+    local n = sage.phys.contact_count()
+    local i = 0.0
+    while i < n do
+        local c = sage.phys.contact(i)
+        if c ~= nil then
+            if (c.entity_a.__entity == me and c.entity_b.__entity == them) or
+                (c.entity_b.__entity == me and c.entity_a.__entity == them) then
+                return true
+            end
+        end
+        i = i + 1.0
+    end
+    return false
+end
+
+
+-- Rotate a vector by a quaternion (x, y, z, w).
+local function rotate_vec(q: sage.quat, x: number, y: number, z: number): sage.vec3
+    local qx = q.x
+    local qy = q.y
+    local qz = q.z
+    local qw = q.w
+    local tx = 2.0 * (qy * z - qz * y)
+    local ty = 2.0 * (qz * x - qx * z)
+    local tz = 2.0 * (qx * y - qy * x)
+    return {
+        x = x + qw * tx + (qy * tz - qz * ty),
+        y = y + qw * ty + (qz * tx - qx * tz),
+        z = z + qw * tz + (qx * ty - qy * tx),
+    }
+end
+
+component CourseElement
+    @editable @tooltip("Human-readable element name") @category("Course")
+    name: string = ""
+
+    var run_id: number = -1
+    var active: boolean = true
+    var trigger_count: number = 0
+end
+
+type ElementT = typeof(CourseElement)
+
+-- Subclasses with their own spawn duties override this; the base keeps the
+-- hook present so the host can spawn every attached schema uniformly.
+@transacts
+function CourseElement.on_spawn(self: ElementT)
+end
+
+@transacts
+function CourseElement.on_run_reset(self: ElementT)
+end
+
+@transacts
+function CourseElement.on_tick(self: ElementT, dt: number)
+end
+
+@transacts
+function CourseElement.on_fixed(self: ElementT, dt: number)
+    local run = course_manager.run_id()
+    if self.run_id ~= run then
+        self.run_id = run
+        self:on_run_reset()
+    end
+    self:on_tick(dt)
+end
+
+-- ===========================================================================
+-- Bumper: radial impulse away from the pillar axis when the marble touches it.
+-- ===========================================================================
+component Bumper extends CourseElement
+    @editable @range(0.5, 4.0) radius: number = 0.8
+    @editable @range(1.0, 80.0) @step(1.0) strength: number = 30.0
+    @editable @range(1, 120) cooldown_ticks: number = 20
+    var cooldown_left: number = 0
+    var touching: boolean = false
+end
+
+type BumperT = typeof(Bumper)
+
+@transacts
+function Bumper.on_run_reset(self: BumperT)
+    self.cooldown_left = 0
+    self.touching = false
+end
+
+@transacts
+function Bumper.on_tick(self: BumperT, dt: number)
+    if self.cooldown_left > 0 then
+        self.cooldown_left = self.cooldown_left - 1
+    end
+    if course_manager.phase() ~= "running" then
+        self.touching = false
+        return
+    end
+    local marble = sage.ecs.find_by_label("marble")
+    if marble == nil then
+        return
+    end
+    local me: sage.Entity = { __entity = (self :: any).entity }
+    local touching = contact_with(me, marble)
+    -- Rising-edge latch: persistent contact notifications (or duplicate
+    -- manifold points) cannot re-trigger while the marble stays in contact.
+    local rising = touching and not self.touching
+    self.touching = touching
+    if not rising or self.cooldown_left > 0 then
+        return
+    end
+    local tf = sage.ecs.get_transform(me)
+    local state = sage.phys.get_body_state(marble)
+    if tf == nil or state == nil then
+        return
+    end
+    local dx = state.position.x - tf.position.x
+    local dz = state.position.z - tf.position.z
+    local len = math.sqrt(dx * dx + dz * dz)
+    if len < 0.0001 then
+        dx = 0.0
+        dz = 1.0
+    else
+        dx = dx / len
+        dz = dz / len
+    end
+    local s = self.strength
+    sage.phys.apply_impulse(marble, { x = dx * s, y = s * 0.25, z = dz * s })
+    self.cooldown_left = self.cooldown_ticks
+    self.trigger_count = self.trigger_count + 1
+    sage.audio.post_event("bumper", nil)
+end
+
+-- ===========================================================================
+-- BoostPad: facing-relative impulse (local -Z rotated by the pad orientation).
+-- ===========================================================================
+component BoostPad extends CourseElement
+    @editable @range(1.0, 20.0) @step(0.5) strength: number = 9.0
+    @editable @range(1, 120) cooldown_ticks: number = 12
+    @editable @range(0.5, 20.0) marble_mass: number = 5.0
+    var cooldown_left: number = 0
+    var touching: boolean = false
+end
+
+type BoostPadT = typeof(BoostPad)
+
+@transacts
+function BoostPad.on_run_reset(self: BoostPadT)
+    self.cooldown_left = 0
+    self.touching = false
+end
+
+@transacts
+function BoostPad.on_tick(self: BoostPadT, dt: number)
+    if self.cooldown_left > 0 then
+        self.cooldown_left = self.cooldown_left - 1
+    end
+    if course_manager.phase() ~= "running" then
+        self.touching = false
+        return
+    end
+    local marble = sage.ecs.find_by_label("marble")
+    if marble == nil then
+        return
+    end
+    local me: sage.Entity = { __entity = (self :: any).entity }
+    local touching = contact_with(me, marble)
+    -- Rising-edge latch: crossing the pad in a single continuous contact
+    -- applies at most one boost; a new boost needs a leave-and-return.
+    local rising = touching and not self.touching
+    self.touching = touching
+    if not rising or self.cooldown_left > 0 then
+        return
+    end
+    local tf = sage.ecs.get_transform(me)
+    local state = sage.phys.get_body_state(marble)
+    if tf == nil or state == nil then
+        return
+    end
+    local facing = rotate_vec(tf.rotation, 0.0, 0.0, -1.0)
+    local along = state.linear_velocity.x * facing.x +
+        state.linear_velocity.y * facing.y +
+        state.linear_velocity.z * facing.z
+    local delta = self.strength - along
+    if delta > 0.0 then
+        local imp = delta * self.marble_mass
+        sage.phys.apply_impulse(marble, { x = facing.x * imp, y = facing.y * imp, z = facing.z * imp })
+    end
+    self.cooldown_left = self.cooldown_ticks
+    self.trigger_count = self.trigger_count + 1
+    course_manager.note_boost()
+    sage.audio.post_event("boost", nil)
+end
+
+-- ===========================================================================
+-- MovingPlatform: kinematic bridge plank oscillating along X. Its position is
+-- a pure function of ticks since run start, so every run replays identically.
+-- The kinematic Jolt body follows the ECS transform through MoveKinematic.
+-- ===========================================================================
+component MovingPlatform extends CourseElement
+    @editable @range(0.1, 5.0) amplitude: number = 1.2
+    @editable @range(0.5, 20.0) period_seconds: number = 4.5
+    var base_x: number = 0.0
+    var base_y: number = 0.0
+    var base_z: number = 0.0
+    var phase: number = 0.0
+    var ticks: number = 0
+    var initialized: boolean = false
+end
+
+type MovingPlatformT = typeof(MovingPlatform)
+
+@transacts
+function MovingPlatform.on_spawn(self: MovingPlatformT)
+    local me: sage.Entity = { __entity = (self :: any).entity }
+    local tf = sage.ecs.get_transform(me)
+    if tf == nil then
+        return
+    end
+    self.base_x = tf.position.x
+    self.base_y = tf.position.y
+    self.base_z = tf.position.z
+    self.phase = -tf.position.z * 0.7
+    self.initialized = true
+    self.ticks = 0
+    sage.ecs.set_transform(me, {
+        position = { x = self.base_x + self.amplitude * math.sin(self.phase), y = tf.position.y, z = tf.position.z },
+        rotation = tf.rotation,
+        scale = tf.scale,
+    })
+end
+
+@transacts
+function MovingPlatform.on_run_reset(self: MovingPlatformT)
+    if not self.initialized then
+        return
+    end
+    self.ticks = 0
+    local me: sage.Entity = { __entity = (self :: any).entity }
+    local tf = sage.ecs.get_transform(me)
+    if tf == nil then
+        return
+    end
+    sage.ecs.set_transform(me, {
+        position = { x = self.base_x + self.amplitude * math.sin(self.phase), y = tf.position.y, z = tf.position.z },
+        rotation = tf.rotation,
+        scale = tf.scale,
+    })
+end
+
+@transacts
+function MovingPlatform.on_tick(self: MovingPlatformT, dt: number)
+    if not self.initialized then
+        return
+    end
+    -- Position is a pure function of ticks since run start, so every run
+    -- replays the same oscillation and reset restores the initial pose.
+    self.ticks = self.ticks + 1
+    local angle = 2.0 * math.pi * (self.ticks * dt) / self.period_seconds + self.phase
+    local x = self.base_x + self.amplitude * math.sin(angle)
+    local me: sage.Entity = { __entity = (self :: any).entity }
+    local tf = sage.ecs.get_transform(me)
+    if tf == nil then
+        return
+    end
+    sage.ecs.set_transform(me, {
+        position = { x = x, y = tf.position.y, z = tf.position.z },
+        rotation = tf.rotation,
+        scale = tf.scale,
+    })
+end
+
+-- ===========================================================================
+-- Coin: one-shot collection; duplicate contact notifications cannot award it
+-- twice and it hides its render binding until the next run resets it.
+-- ===========================================================================
+component Coin extends CourseElement
+    @editable @range(1, 99) value: number = 1
+    var collected: boolean = false
+end
+
+type CoinT = typeof(Coin)
+
+@transacts
+function Coin.on_spawn(self: CoinT)
+    course_manager.register_coin()
+end
+
+@transacts
+function Coin.on_run_reset(self: CoinT)
+    if self.collected then
+        self.collected = false
+        sage.render.set_visible({ __entity = (self :: any).entity }, true)
+    end
+end
+
+@transacts
+function Coin.on_tick(self: CoinT, dt: number)
+    if self.collected then
+        return
+    end
+    if course_manager.phase() ~= "running" then
+        return
+    end
+    local marble = sage.ecs.find_by_label("marble")
+    if marble == nil then
+        return
+    end
+    local me: sage.Entity = { __entity = (self :: any).entity }
+    if not contact_with(me, marble) then
+        return
+    end
+    -- Duplicate trigger notifications collapse: `collected` guards re-entry and
+    -- the manager rejects awards outside the running phase.
+    if not course_manager.add_coin() then
+        return
+    end
+    self.collected = true
+    self.trigger_count = self.trigger_count + 1
+    sage.render.set_visible(me, false)
+    sage.audio.post_event("coin", nil)
+end
+
+-- ===========================================================================
+-- Checkpoint: updates the run's spawn point to this plate's position.
+-- ===========================================================================
+component Checkpoint extends CourseElement
+    var claimed_run: number = -1
+end
+
+type CheckpointT = typeof(Checkpoint)
+
+@transacts
+function Checkpoint.on_run_reset(self: CheckpointT)
+    self.claimed_run = -1
+end
+
+@transacts
+function Checkpoint.on_tick(self: CheckpointT, dt: number)
+    if course_manager.phase() ~= "running" then
+        return
+    end
+    local marble = sage.ecs.find_by_label("marble")
+    if marble == nil then
+        return
+    end
+    local me: sage.Entity = { __entity = (self :: any).entity }
+    if not contact_with(me, marble) then
+        return
+    end
+    local tf = sage.ecs.get_transform(me)
+    if tf == nil then
+        return
+    end
+    if course_manager.set_checkpoint(tf.position.x, 0.5, tf.position.z) then
+        self.claimed_run = self.run_id
+        self.trigger_count = self.trigger_count + 1
+    end
+end
+
+-- ===========================================================================
+-- GoalGate: completes the run exactly once per run.
+-- ===========================================================================
+component GoalGate extends CourseElement
+    var completed: boolean = false
+end
+
+type GoalGateT = typeof(GoalGate)
+
+@transacts
+function GoalGate.on_run_reset(self: GoalGateT)
+    self.completed = false
+end
+
+@transacts
+function GoalGate.on_tick(self: GoalGateT, dt: number)
+    if self.completed then
+        return
+    end
+    if course_manager.phase() ~= "running" then
+        return
+    end
+    local marble = sage.ecs.find_by_label("marble")
+    if marble == nil then
+        return
+    end
+    local me: sage.Entity = { __entity = (self :: any).entity }
+    if not contact_with(me, marble) then
+        return
+    end
+    -- Completes exactly once: the local flag plus the manager's running-phase
+    -- guard make repeated contact notifications harmless.
+    if not course_manager.complete_run() then
+        return
+    end
+    self.completed = true
+    self.trigger_count = self.trigger_count + 1
+    sage.audio.post_event("goal", nil)
+end
+
+return {
+    CourseElement = CourseElement,
+    Bumper = Bumper,
+    BoostPad = BoostPad,
+    MovingPlatform = MovingPlatform,
+    Coin = Coin,
+    Checkpoint = Checkpoint,
+    GoalGate = GoalGate,
+}

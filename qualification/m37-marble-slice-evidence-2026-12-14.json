@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "milestone": "M37 MarbleCourse complete game (handoff steps 1-5)",
+  "date": "2026-12-14",
+  "baseline_revision": "a570a387292e1c7a052448ebbbf4e2eba6729367",
+  "branch": "claude/marble-course-slice1",
+  "worktree": ".claude/worktrees/marble-course-slice1",
+  "state": "uncommitted local work on a branch off main; not landed",
+  "scope": "3D SAGE+Waka host core and player, cooked S3 scene cooker, host-bound input/camera/render/UI/audio (placeholder host resources) services, component attachment (/packages/aliases) lifecycle, native body reset/damping/filtered-query/kinematic APIs, speculative-contact reporting, and the complete MarbleCourse project: 33-entity five-section course, CourseElement + 6 subclass components, race/defer run lifecycle (3-2-1-GO countdown, input lock, timer, coins, checkpoints, fall-out policy, goal summary freeze, R restart), React-Lua HUD, adaptive music stems + SFX.",
+  "host": {
+    "os": "macOS 27.0 (Darwin 27.0.0) arm64",
+    "cpu": "Apple M4 Pro",
+    "physics_backend": "jolt",
+    "gpu_backend_live": "vulkan (Vulkan 1.4.363 via SDL3/MoltenVK)",
+    "build": "cmake default type, -DSAGE_BUILD_SDL3_DEMO=ON -DSAGE_ENABLE_VIBRANT=OFF -DSAGE_PHYSICS_BACKEND=JOLT"
+  },
+  "commands": {
+    "build": "cmake --build build -j 12 && cmake --build build --target sage_sdk_zip -j 12",
+    "full_suite": "ctest --test-dir build --output-on-failure -j 4",
+    "marble_pack": "python3 MarbleCourse/build_marble.py",
+    "slice_test": "sage_marble_slice_test build/generated/waka/sage.digest.waka",
+    "game_test": "sage_marble_game_test build/generated/waka/sage.digest.waka MarbleCourse/Build/marble_course.sagepack MarbleCourse",
+    "end_to_end": "python3 -B tests/test_marble_course.py (via CTest sage_marble_course_test)",
+    "live_window_autoplay": "./MarbleCourse/play.sh --autoplay --frames 1205 --verbose",
+    "gpu_screenshot": "sage_player3d --pack ... --scene scenes/course_01 --app-id dev.sage.marble_course --frames 40 --screenshot frame.ppm"
+  },
+  "outcomes": {
+    "ctest": {
+      "tests": 81,
+      "failures": 0
+    },
+    "new_tests": [
+      "sage_marble_slice_test: 204 checks passed (native reset/damping/filtered queries; Waka input/camera/contact/undo semantics)",
+      "sage_marble_game_test: 5073 checks passed (native kinematic carry/push; render visibility + undo, UI viewport, audio guards; live-host full game: hierarchy, countdown lock, timer, coins, checkpoints, fall-out policy, bumper/boost/planks/goal, restart traces, fiber stability, HUD rasterization, adaptive audio stems, two complete held-W runs)",
+      "sage_marble_course_test: reproducible 635588-byte pack, zero fude diagnostics (7 project modules + 129 React-Lua package modules), slice+game tests, headless boot/HUD/autoplay (all 7 phases), wrong app-id rejected, Vulkan screenshot with marble/floor/sky/props/HUD and non-zero triangles",
+      "sage_m36_odin_test: passed against regenerated bindings/odin/sage.odin",
+      "sage_m36_binding_reference: passed (checked-in catalog/reference/Odin in sync)",
+      "sage_waka_test: passed",
+      "sage_phys_audio_test: passed (updated for speculative contact events)",
+      "sage_sdk_smoke_test: passed after building the sage_sdk_zip target"
+    ],
+    "live_window_autoplay": {
+      "backend": "vulkan (Vulkan 1.4.363, Apple M4 Pro)",
+      "frames": 1205,
+      "fixed_ticks": 1201,
+      "contacts_queued": 1176,
+      "components": 22,
+      "packages": 129,
+      "audio_ok": 1,
+      "script_failures": 0,
+      "phases": [
+        "countdown (input locked at 3-2-1)",
+        "roll forward (W)",
+        "hop (Space)",
+        "roll to the goal (W)",
+        "orbit yaw (Q)",
+        "restart (R)",
+        "fresh countdown"
+      ]
+    },
+    "hud_evidence": {
+      "headless_autoplay_frame_620": "SPEED 5.3 M/S / GROUNDED / 00:07.2 / COINS 2/10",
+      "headless_autoplay_frame_1150": "COURSE COMPLETE! TIME 00:15.4 COINS 8/10 BEST 00:15.4 (NEW BEST) PRESS R TO RESTART"
+    },
+    "gpu_screenshot": {
+      "size": [
+        960,
+        540
+      ],
+      "note": "offscreen Vulkan render of the packaged scene: blue marble, grey pads, green gauntlet, red bumpers, gold coins, goal gate, shadows, and retained HUD overlay (speed/bar/timer/coins/countdown)"
+    }
+  },
+  "artifacts": {
+    "catalog_functions": 91,
+    "catalog_records": 5,
+    "catalog_modules": 14,
+    "digest_sha256": "29575b2ccc32df562d7a44b4ba2281d2bc920683f61054fcc09bc37d1ed7e72d",
+    "entries_sha256": "36a600fdf8078e259b4559d810cac13cc7c50ecba9928ef7db4d8eb977e3856b",
+    "marble_course_sagepack_sha256": "0d7cc5d63d2a584149ce07f13e69f2fb3e641171870dcf38813b789e05fd0053",
+    "marble_course_sagepack_bytes": 635588
+  },
+  "open": [
+    "Bullet backend parity code was not built or tested in this pass (Jolt exercised)",
+    "procedural placeholder audio clips; real assets can replace them via the same mixer bindings",
+    "best time is session-only (no persistence)",
+    "cross-platform and hosted qualification claims remain with the open M36/M34 gates"
+  ]
+}

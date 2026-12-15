@@ -43,3 +43,135 @@ effect = "deferred"
 doc = "Queue an impulse applied at outermost transaction commit."
 stability = "stable"
 capability = "phys.impulse"
+
+[[type]]
+name = "Velocity"
+kind = "struct"
+c = "SageWakaVelocity"
+doc = "Linear and angular velocity read from a physics body."
+stability = "stable"
+fields = [
+  { name = "linear", type = "vec3" },
+  { name = "angular", type = "vec3" },
+]
+
+[[type]]
+name = "BodyState"
+kind = "struct"
+c = "SageWakaBodyState"
+doc = "Full reset state of a dynamic body: pose plus both velocities."
+stability = "stable"
+fields = [
+  { name = "position", type = "vec3" },
+  { name = "rotation", type = "quat" },
+  { name = "linear_velocity", type = "vec3" },
+  { name = "angular_velocity", type = "vec3" },
+]
+
+[[type]]
+name = "Contact"
+kind = "struct"
+c = "SageWakaContact"
+doc = "One rigid-body contact event observed on the previous physics step."
+stability = "stable"
+fields = [
+  { name = "entity_a", type = "Entity" },
+  { name = "entity_b", type = "Entity" },
+  { name = "point", type = "vec3" },
+  { name = "normal", type = "vec3" },
+  { name = "relative_speed", type = "f32" },
+  { name = "impulse", type = "f32" },
+  { name = "material_tag_a", type = "u32" },
+  { name = "material_tag_b", type = "u32" },
+]
+
+[[fn]]
+waka = "get_velocity(entity: Entity): Velocity?"
+c = "sage_waka_phys_get_velocity"
+effect = "read"
+doc = "Read a live body's linear and angular velocity from the physics backend."
+stability = "stable"
+capability = "phys.body"
+
+[[fn]]
+waka = "set_velocity(entity: Entity, linear: vec3, angular: vec3)"
+c = "sage_waka_phys_set_velocity"
+effect = "write"
+undo = "sage_waka_phys_undo_set_velocity"
+doc = "Set both velocities of a live dynamic body and wake it, with transactional undo support."
+stability = "stable"
+capability = "phys.body"
+
+[[fn]]
+waka = "apply_torque(entity: Entity, torque: vec3)"
+c = "sage_waka_phys_apply_torque"
+effect = "deferred"
+doc = "Queue a torque applied at outermost transaction commit (immediately outside a transaction)."
+stability = "stable"
+capability = "phys.force"
+
+[[fn]]
+waka = "apply_force_at_point(entity: Entity, force: vec3, point: vec3)"
+c = "sage_waka_phys_apply_force_at_point"
+effect = "deferred"
+doc = "Queue a force applied at a world-space point on commit."
+stability = "stable"
+capability = "phys.force"
+
+[[fn]]
+waka = "apply_impulse_at_point(entity: Entity, impulse: vec3, point: vec3)"
+c = "sage_waka_phys_apply_impulse_at_point"
+effect = "deferred"
+doc = "Queue an impulse applied at a world-space point on commit."
+stability = "stable"
+capability = "phys.impulse"
+
+[[fn]]
+waka = "set_damping(entity: Entity, linear: number, angular: number)"
+c = "sage_waka_phys_set_damping"
+effect = "write"
+undo = "sage_waka_phys_undo_set_damping"
+doc = "Set per-body linear and angular damping coefficients in [0, 10], with transactional undo support."
+stability = "stable"
+capability = "phys.body"
+
+[[fn]]
+waka = "get_body_state(entity: Entity): BodyState?"
+c = "sage_waka_phys_get_body_state"
+effect = "read"
+doc = "Read the live pose and both velocities of a registered body."
+stability = "stable"
+capability = "phys.body"
+
+[[fn]]
+waka = "reset_body(entity: Entity, state: BodyState)"
+c = "sage_waka_phys_reset_body"
+effect = "write"
+undo = "sage_waka_phys_undo_reset_body"
+doc = "Atomically teleport a live dynamic body and set both velocities (wakes the body, snaps ECS/render interpolation, discards stale queued contacts). Rolls back on failed transactions."
+stability = "stable"
+capability = "phys.body"
+
+[[fn]]
+waka = "raycast_filtered(origin: vec3, dir: vec3, max_dist: number, layer_mask: u32, ignore: Entity?): RayHit?"
+c = "sage_waka_phys_raycast_filtered"
+effect = "read"
+doc = "Cast a filtered ray through the physics world, excluding an optional entity (for example the caster itself)."
+stability = "stable"
+capability = "phys.raycast"
+
+[[fn]]
+waka = "contact_count(): u32"
+c = "sage_waka_phys_contact_count"
+effect = "read"
+doc = "Number of contact events queued by the host for this simulation step."
+stability = "stable"
+capability = "phys.contacts"
+
+[[fn]]
+waka = "contact(index: u32): Contact?"
+c = "sage_waka_phys_contact"
+effect = "read"
+doc = "Read one queued contact event. Contacts produced by physics step N are observed by scripts on step N+1."
+stability = "stable"
+capability = "phys.contacts"

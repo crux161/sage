@@ -1,0 +1,55 @@
+--!strict
+-- MarbleCourse adaptive audio policy.
+-- The host registers three procedural placeholder music stems:
+--   1 = base (always running), 2 = percussion, 3 = bass.
+-- Percussion and bass fade in with a beat-quantized fade while the marble is
+-- moving faster than 6 m/s or is airborne, and fade back out otherwise.
+-- One-shot SFX (coin/bumper/boost/goal) are posted by the course elements
+-- through sage.audio.post_event after their state change commits.
+local sage = require("@sage")
+local marble_player = require("./marble_player")
+
+local M = {}
+
+local STEM_PERCUSSION = 2
+local STEM_BASS = 3
+local FAST_SPEED_MPS = 6.0
+local DRIVE_GAIN = 1.0
+local FADE_SECONDS = 0.25
+local QUANTIZE = "next_beat"
+
+local state = waka.Map.new()
+
+local function drive_active(): boolean
+    return marble_player.speed() > FAST_SPEED_MPS or marble_player.airborne()
+end
+
+@suspends
+function M:on_spawn()
+    state:set("driving", false)
+    -- Transport + base layer: tempo 120 BPM 4/4, base stem audible immediately,
+    -- percussion/bass start silent until the adaptive policy fades them in.
+    sage.audio.music_set_tempo(120, 4)
+    sage.audio.music_start(true)
+    sage.audio.stem_fade(1, 1.0, 0.0)
+    sage.audio.stem_fade(STEM_PERCUSSION, 0.0, 0.0)
+    sage.audio.stem_fade(STEM_BASS, 0.0, 0.0)
+end
+
+@transacts
+function M:on_fixed(dt: number)
+    local want = drive_active()
+    local have = state:get("driving") == true
+    if want == have then
+        return
+    end
+    state:set("driving", want)
+    local gain = 0.0
+    if want then
+        gain = DRIVE_GAIN
+    end
+    sage.audio.stem_fade_quantized(STEM_PERCUSSION, gain, FADE_SECONDS, QUANTIZE)
+    sage.audio.stem_fade_quantized(STEM_BASS, gain, FADE_SECONDS, QUANTIZE)
+end
+
+return M

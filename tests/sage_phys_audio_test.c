@@ -27,6 +27,7 @@ static void test_physics_contacts_impulses_raycast_and_reuse(void) {
     SagePhysicsBody ball_b = {0};
     int step;
     int saw_contact = 0;
+    int saw_impulse = 0;
     SageContactEvent last_contact = {0};
 
     CHECK(world != NULL && phys != NULL);
@@ -67,11 +68,20 @@ static void test_physics_contacts_impulses_raycast_and_reuse(void) {
         int32_t n;
         CHECK(sage_ecs_advance(world, 1.0f / 60.0f) == SAGE_OK);
         while ((n = sage_phys_contacts_poll(phys, events, 8)) > 0) {
-            saw_contact = 1;
-            last_contact = events[0];
+            for (int32_t k = 0; k < n; ++k) {
+                saw_contact = 1;
+                /* Speculative manifolds (separation_m > 0) report no
+                 * estimated impulse; penetrating ones carry the support /
+                 * impact impulse. */
+                if (events[k].separation_m <= 0.0f && events[k].applied_impulse_ns > 0.0f) {
+                    saw_impulse = 1;
+                    last_contact = events[k];
+                }
+            }
         }
     }
     CHECK(saw_contact == 1);
+    CHECK(saw_impulse == 1);
     CHECK(last_contact.applied_impulse_ns > 0.0f);
     CHECK((last_contact.material_tag_a == 10u && last_contact.material_tag_b == 20u) ||
           (last_contact.material_tag_a == 20u && last_contact.material_tag_b == 10u));
