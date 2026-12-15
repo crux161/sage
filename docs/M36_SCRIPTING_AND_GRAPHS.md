@@ -16,6 +16,12 @@ gate remains open; this pass does not claim it passed. Address/undefined sanitiz
 checks also found and fixed an existing out-of-range conversion of negative
 floating-point component defaults to an unused unsigned default slot.
 
+Local revisions, test counts, Odin/compiler hashes, SDK hashes and open gates are
+recorded in [M36 qualification evidence](../qualification/m36-local-evidence-2026-12-14.json).
+The full 75-case suite passed; the final graph/SDK/integration checks passed 9/9,
+and address/undefined sanitizer checks passed 3/3. LeakSanitizer is unavailable on
+this macOS runtime; the existing tracking allocator lifecycle gate remains active.
+
 ## Build and regenerate
 
 ```sh
