@@ -13,6 +13,10 @@ Gameplay scripting uses Waka with a separately versioned
 [typed gameplay graph tooling](docs/M36_SCRIPTING_AND_GRAPHS.md) and generated
 [Odin foreign declarations](bindings/odin/sage.odin) for the scripting host adapters.
 
+The [MarbleCourse developer handoff](docs/MARBLE_COURSE_HANDOFF.md) describes the
+3D host/binding gaps and the implementation sequence for the Waka marble-roller
+side project.
+
 ## Current setup
 
 - `vendor/eshi/` contains the Eshi source snapshot used as the rendering base.
