@@ -1853,6 +1853,39 @@
         "Real power-loss/device/storage qualification remains open.",
         "Windows adapter and deployed remote filesystems require native qualification; generic core needs platform-provided durable storage."
       ]
+    },
+    {
+      "id": "sage_waka.gameplay",
+      "owner": "sage_waka",
+      "implementation_state": "integrated",
+      "backend": "cpu",
+      "platforms": [
+        "macos",
+        "linux",
+        "windows",
+        "kumo"
+      ],
+      "source": [
+        "src/sage_waka.c",
+        "vendor/waka/runtime/vm.c",
+        "tools/sage_graph.py",
+        "tools/sage_bindings.py"
+      ],
+      "tests": [
+        "sage_waka_test",
+        "sage_m36_graph_test",
+        "sage_m36_binding_reference"
+      ],
+      "native_case": "ctest.cpu",
+      "limits": {
+        "production_qualified": false,
+        "evidence_scope": "bounded Waka host runtime, generated catalog, and headless gameplay graph/text parity; native Odin ABI evidence is recorded separately"
+      },
+      "gaps": [
+        "Lab/DAP transport and editor workflow remain open.",
+        "Whole-game replay/save participation, asset watcher chaining and additional-platform execution remain unverified.",
+        "TypeScript is a feasibility follow-up; Odin declarations cover host adapters, not the full engine API."
+      ]
     }
   ],
   "historical_claims": [
@@ -2074,9 +2107,9 @@
     },
     {
       "milestone": "M36",
-      "claim": "planned",
-      "evidence": "docs/ROADMAP.md",
-      "audit": "Historical scoped evidence retained; platform/production qualification evaluated separately."
+      "claim": "integrated",
+      "evidence": "docs/M36_SCRIPTING_AND_GRAPHS.md",
+      "audit": "Scoped host implementation and conformance fixtures; production/platform qualification remains separate."
     },
     {
       "milestone": "M37",

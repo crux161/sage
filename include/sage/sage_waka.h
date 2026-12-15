@@ -396,6 +396,29 @@ typedef enum SageWakaDebugAction {
     SAGE_WAKA_DBG_STEP_OUT = 3
 } SageWakaDebugAction;
 
+typedef enum SageWakaDebugEventKind {
+    SAGE_WAKA_DBG_BREAKPOINT = 1,
+    SAGE_WAKA_DBG_STEP = 2,
+    SAGE_WAKA_DBG_PAUSE = 3
+} SageWakaDebugEventKind;
+
+#define SAGE_WAKA_DEBUG_MAX_FRAMES 32u
+#define SAGE_WAKA_DEBUG_MAX_LOCALS 128u
+
+typedef struct SageWakaDebugFrame {
+    int32_t level;
+    char function_name[64];
+    char source_path[128];
+    int32_t line;
+    int32_t generated_line;
+} SageWakaDebugFrame;
+
+typedef struct SageWakaDebugVar {
+    char name[64];
+    char type[24];
+    char value[128];
+} SageWakaDebugVar;
+
 typedef struct SageWakaDebugStop {
     int32_t kind;
     uint32_t breakpoint_id;
@@ -418,6 +441,18 @@ uint32_t sage_waka_debug_add_breakpoint(SageWakaWorld* waka,
                                         int32_t line,
                                         const char* condition);
 void sage_waka_debug_clear_breakpoints(SageWakaWorld* waka);
+SageResult sage_waka_debug_remove_breakpoint(SageWakaWorld* waka, uint32_t breakpoint_id);
+/* Debug inspection is synchronous on the VM owner thread. Inspect suspended
+ * fibers, or call from the stop callback; do not mutate/step/reload the VM in
+ * that callback. Fixed-size strings are copied and may be truncated.
+ * Counts are written entries, bounded by capacity and the MAX constants above. */
+size_t sage_waka_debug_stack(SageWakaWorld* waka, uint64_t fiber_id,
+                             SageWakaDebugFrame* out_frames, size_t capacity);
+size_t sage_waka_debug_locals(SageWakaWorld* waka, uint64_t fiber_id, int32_t frame_index,
+                              SageWakaDebugVar* out_vars, size_t capacity);
+SageResult sage_waka_debug_source_map(const SageWakaWorld* waka, const char* module_name,
+                                      int32_t generated_line, char* out_path,
+                                      size_t path_cap, int32_t* out_line);
 SageResult sage_waka_debug_eval(SageWakaWorld* waka,
                                 uint64_t fiber_id,
                                 int32_t frame_index,

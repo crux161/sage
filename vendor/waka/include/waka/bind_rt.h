@@ -9,6 +9,29 @@ extern "C" {
 #endif
 
 #define WAKA_BIND_ABI_VERSION 1u
+#define WAKA_BIND_RECORD_ABI_VERSION 1u
+#define WAKA_BIND_RECORD_MAX_BYTES 256u
+
+/* Optional typed-record bridge. Generated descriptors are borrowed for the VM
+ * lifetime; native offsets stay private to the current build, never on disk. */
+typedef struct WakaBindRecordField {
+    const char* name;
+    const char* type;
+    size_t offset;
+    size_t size;
+} WakaBindRecordField;
+typedef struct WakaBindRecordDesc {
+    uint32_t type_id;
+    const char* name;
+    size_t size;
+    const WakaBindRecordField* fields;
+    size_t field_count;
+} WakaBindRecordDesc;
+typedef struct WakaBindRecordArg {
+    const char* qualified_name;
+    uint32_t argument_index;
+    uint32_t type_id;
+} WakaBindRecordArg;
 
 /* Matches SAGE's SageResult values (SAGE_OK = 0, SAGE_ERR_ARGUMENT = -1)
  * without introducing any compile-time dependency on SAGE headers. */

@@ -1,0 +1,19 @@
+--!strict
+-- Text equivalent of branching_gameplay.graph.json, used by the M36 parity gate.
+local sage = require("@sage")
+local M = {}
+@transacts
+local function announce(message: string)
+    sage.log.info(message)
+end
+@suspends
+function M:run()
+    sage.wait(0.05)
+    if sage.time.ticks() > 1 then
+        announce("stage_ready")
+        sage.events.post("branch_taken", nil)
+    else
+        sage.events.post("branch_not_taken", nil)
+    end
+end
+return M

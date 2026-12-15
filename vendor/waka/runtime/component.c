@@ -451,7 +451,16 @@ int waka_pool_register_container(WakaComponentPool* pool, const void* container,
                                         jskip(&c);
                                         if (jnull(&c)) { f->default_present = 0; }
                                         else if (jbool(&c, &f->default_bool)) { f->default_present = 1; }
-                                        else if (jnum(&c, &f->default_f64)) { f->default_present = 1; f->default_u32 = (uint32_t)f->default_f64; }
+                                        else if (jnum(&c, &f->default_f64)) {
+                                            f->default_present = 1;
+                                            /* F64 defaults may be negative/fractional; converting
+                                             * every numeric default to u32 is undefined for -1. */
+                                            if (isfinite(f->default_f64) && f->default_f64 >= 0.0 &&
+                                                f->default_f64 <= 4294967295.0 && floor(f->default_f64) == f->default_f64)
+                                                f->default_u32 = (uint32_t)f->default_f64;
+                                            else if (f->type == WAKA_FIELD_U32 || f->type == WAKA_FIELD_ENUM_U32 || f->type == WAKA_FIELD_FLAGS_U32)
+                                                return -1;
+                                        }
                                         else if (jstr(&c, f->default_str, sizeof(f->default_str))) { f->default_present = 1; }
                                         else if (!jskip_value(&c)) return -1;
                                     } else {

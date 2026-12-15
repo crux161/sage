@@ -85,6 +85,12 @@ stays out of every runtime archive.
   `sage_waka_shared`, `fude`, `waka-lsp`) compile with `-fexceptions -fno-rtti` behind
   exception-catching C99 API boundaries and never link into shipping
   bytecode-only runtimes or cross-built targets.
+  SAGE M36 carries local Waka integration extensions: structured C metadata in
+  the symbol catalog, generated record/argument descriptors and the bounded
+  native-record bridge, plus rejection of non-undoable writes inside a
+  transaction. These changes are outside upstream Luau sources. See
+  `docs/SAGE_SCRIPTING_CONTRACT.md` and the M36 integration tests before syncing
+  another Waka snapshot over them.
 - **`Jolt/`** is tracked as a Git submodule and is SAGE's default physics backend
   (`SAGE_PHYSICS_BACKEND=JOLT`, built with exceptions, RTTI, object stream, debug
   renderer, profiler, and GPU compute backends disabled). `bullet3/` remains

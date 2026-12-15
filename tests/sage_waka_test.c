@@ -1028,6 +1028,145 @@ static void test_o17_ui_tree_and_events(void) {
     free(bin);
 }
 
+typedef struct DebugCapture { SageWakaWorld* waka; int stops, watched, frames, locals; } DebugCapture;
+static SageWakaDebugAction capture_debug(void* user, const SageWakaDebugStop* stop) {
+    DebugCapture* capture = (DebugCapture*)user;
+    SageWakaDebugFrame frames[4];
+    SageWakaDebugVar vars[16];
+    char value[128] = {0};
+    capture->stops++;
+    if (capture->stops == 1) {
+        CHECK(stop->kind == SAGE_WAKA_DBG_BREAKPOINT);
+        capture->frames = (int)sage_waka_debug_stack(capture->waka, stop->fiber_id, frames, 4);
+        capture->locals = (int)sage_waka_debug_locals(capture->waka, stop->fiber_id, 0, vars, 16);
+        CHECK(sage_waka_debug_eval(capture->waka, stop->fiber_id, 0, "marker", value, sizeof(value)) == SAGE_OK);
+        capture->watched = strcmp(value, "42") == 0;
+        return SAGE_WAKA_DBG_STEP_IN;
+    }
+    CHECK(stop->kind == SAGE_WAKA_DBG_STEP);
+    return SAGE_WAKA_DBG_CONTINUE;
+}
+
+static void test_m36_debug_and_runaway_limits(void) {
+    const char* code = "--!strict\nlocal M = {value = 0}\nfunction M:run()\n"
+        "    local marker = 41\n    marker = marker + 1\n    M.value = marker\nend\nreturn M\n";
+    const char* runaway = "local M = {}\nfunction M:run()\n while true do end\nend\nreturn M\n";
+    uint8_t* bin;
+    size_t size = 0;
+    char error[256] = {0}, path[128];
+    int32_t line = 0;
+    SageWakaConfig cfg = sage_waka_config_default();
+    SageWorld* world = sage_ecs_world_create(NULL);
+    SageWakaWorld* waka;
+    DebugCapture capture;
+    uint32_t bp;
+    cfg.register_fixed_system = 0;
+    waka = sage_waka_create(world, &cfg);
+    memset(&capture, 0, sizeof(capture)); capture.waka = waka;
+    bin = compile_waka("m36_debug.waka", code, NULL, &size);
+    CHECK(bin != NULL);
+    if (bin) {
+        CHECK(sage_waka_load_container(waka, "debug", bin, size, error, sizeof(error)) == SAGE_OK);
+        CHECK(sage_waka_debug_attach(waka, capture_debug, &capture) == SAGE_OK);
+        bp = sage_waka_debug_add_breakpoint(waka, "m36_debug.waka", 6, "marker == 42");
+        CHECK(bp != 0);
+        CHECK(sage_waka_debug_source_map(waka, "debug", 6, path, sizeof(path), &line) == SAGE_OK);
+        CHECK(strcmp(path, "m36_debug.waka") == 0 && line == 6);
+        CHECK(sage_waka_spawn(waka, SAGE_NULL_ENTITY, "debug", "run", error, sizeof(error)) != 0);
+        CHECK(sage_waka_step(waka, error, sizeof(error)) == SAGE_OK);
+        CHECK(capture.stops >= 2 && capture.watched && capture.frames > 0 && capture.locals > 0);
+        CHECK(sage_waka_debug_remove_breakpoint(waka, bp) == SAGE_OK);
+        CHECK(sage_waka_debug_remove_breakpoint(waka, bp) == SAGE_ERR_NOT_FOUND);
+        CHECK(sage_waka_debug_locals(waka, 0, -1, NULL, 0) == 0);
+        sage_waka_debug_detach(waka);
+        free(bin);
+    }
+    sage_waka_destroy(waka);
+    cfg.max_instructions_per_step = 100;
+    waka = sage_waka_create(world, &cfg);
+    bin = compile_waka("runaway.waka", runaway, NULL, &size);
+    CHECK(bin != NULL);
+    if (bin) {
+        CHECK(sage_waka_load_container(waka, "runaway", bin, size, error, sizeof(error)) == SAGE_OK);
+        CHECK(sage_waka_spawn(waka, SAGE_NULL_ENTITY, "runaway", "run", error, sizeof(error)) != 0);
+        CHECK(sage_waka_step(waka, error, sizeof(error)) != SAGE_OK);
+        CHECK(strstr(error, "instruction budget exceeded") != NULL);
+        free(bin);
+    }
+    sage_waka_destroy(waka); sage_ecs_world_destroy(world);
+}
+
+static void test_m36_native_records_and_transaction_guard(void) {
+    const char* code = "--!strict\nlocal sage = require(\"@sage\")\n"
+        "component Body\n var observed: number = 0\nend\n"
+        "type BodyT = typeof(Body) & { read entity: number }\n"
+        "@transacts\nfunction Body.move(self: BodyT)\n"
+        " local who: sage.Entity = {__entity = self.entity}\n"
+        " sage.ecs.set_transform(who, {position={x=9,y=8,z=7},rotation={x=0,y=0,z=0,w=1},scale={x=2,y=2,z=2}})\n"
+        " local t = sage.ecs.get_transform(who)\n"
+        " if t then self.observed = t.position.x + t.rotation.w + t.scale.z end\nend\n"
+        "@decides @transacts\nfunction Body.jammed(self: BodyT)\n"
+        " self:move()\n fail()\nend\n"
+        "@transacts\nfunction Body.rollback(self: BodyT)\n local ok = try self:jammed()\nend\n"
+        "@decides @transacts\nfunction Body.bad_ui(self: BodyT)\n"
+        " local id = sage.ui.create_panel(0,0,100,100)\n fail()\nend\n"
+        "@transacts\nfunction Body.guard(self: BodyT)\n local ok = try self:bad_ui()\nend\n"
+        "@transacts\nfunction Body.raycast(self: BodyT)\n"
+        " local hit = sage.phys.raycast({x=9,y=8,z=20}, {x=0,y=0,z=-1}, 50)\n"
+        " if hit and sage.ecs.entity_alive(hit.entity) then\n"
+        "  self.observed = hit.point.z + hit.normal.z + hit.fraction + hit.material_tag\n end\nend\n"
+        "@transacts\nfunction Body.bad_record(self: BodyT)\n"
+        " local who: sage.Entity = {__entity = self.entity}\n"
+        " sage.ecs.set_transform(who, {position={x=math.huge,y=0,z=0},rotation={x=0,y=0,z=0,w=1},scale={x=1,y=1,z=1}})\nend\n"
+        "return Body\n";
+    SageWorld* world = sage_ecs_world_create(NULL);
+    SageUiContext* ui = sage_ui_create(NULL);
+    SageWakaConfig cfg = sage_waka_config_default();
+    SageWakaWorld* waka;
+    SageEntity entity = sage_ecs_entity_create_with_guid(world, sage_guid_from_name("m36/actor", 1));
+    SageTransform initial = {{1,2,3},{0,0,0,1},{1,1,1}};
+    SagePhysicsBody body;
+    const SageTransform* live;
+    uint8_t* bin;
+    size_t size = 0;
+    double observed = 0;
+    int32_t present = 0;
+    char error[256] = {0};
+    CHECK(sage_ecs_transform_set(world, entity, &initial) == SAGE_OK);
+    memset(&body, 0, sizeof(body)); body.shape = SAGE_PHYSICS_SHAPE_BOX;
+    body.dimensions_m[0] = body.dimensions_m[1] = body.dimensions_m[2] = 1;
+    CHECK(sage_ecs_physics_body_set(world, entity, &body) == SAGE_OK);
+    cfg.ui = ui; cfg.register_fixed_system = 0;
+    waka = sage_waka_create(world, &cfg);
+    bin = compile_waka("m36_records.waka", code, NULL, &size);
+    CHECK(bin != NULL);
+    if (bin) {
+        CHECK(sage_waka_load_container(waka, "records", bin, size, error, sizeof(error)) == SAGE_OK);
+        CHECK(sage_waka_component_attach(waka, "Body", entity) == SAGE_OK);
+        CHECK(sage_waka_component_call(waka, entity, "records", "Body", "rollback", error, sizeof(error)) == SAGE_OK);
+        live = sage_ecs_transform_get(world, entity);
+        CHECK(live && live->position_m[0] == 1 && live->scale[2] == 1);
+        CHECK(sage_waka_component_call(waka, entity, "records", "Body", "move", error, sizeof(error)) == SAGE_OK);
+        live = sage_ecs_transform_get(world, entity);
+        CHECK(live && live->position_m[0] == 9 && live->rotation_xyzw[3] == 1 && live->scale[2] == 2);
+        CHECK(sage_waka_field_get_f64(waka, "Body", entity, "observed", &observed, &present) == SAGE_OK);
+        CHECK(present && observed == 12);
+        CHECK(sage_waka_component_call(waka, entity, "records", "Body", "raycast", error, sizeof(error)) == SAGE_OK);
+        CHECK(sage_waka_field_get_f64(waka, "Body", entity, "observed", &observed, &present) == SAGE_OK);
+        CHECK(present && fabs(observed - 9.24) < 0.00001);
+        CHECK(sage_waka_component_call(waka, entity, "records", "Body", "bad_record", error, sizeof(error)) != SAGE_OK);
+        live = sage_ecs_transform_get(world, entity);
+        CHECK(live && live->position_m[0] == 9 && live->position_m[1] == 8 && live->position_m[2] == 7);
+        /* The UI call must be rejected before allocation, including when the
+         * language-level try handler catches the error. */
+        (void)sage_waka_component_call(waka, entity, "records", "Body", "guard", error, sizeof(error));
+        CHECK(sage_ui_get_child_count(ui, 0) == 0);
+        CHECK(sage_waka_tx_depth(waka) == 0 && sage_waka_tx_undo_count(waka) == 0);
+        free(bin);
+    }
+    sage_waka_destroy(waka); sage_ui_destroy(ui); sage_ecs_world_destroy(world);
+}
+
 static char* read_text_file(const char* path) {
     FILE* f = fopen(path, "rb");
     long n;
@@ -1064,10 +1203,12 @@ int main(int argc, char** argv) {
     test_w8b_inheritance_and_s4_parity();
     test_w7_w8_reload_snapshot_and_stats();
     test_o17_ui_tree_and_events();
+    test_m36_debug_and_runaway_limits();
+    test_m36_native_records_and_transaction_guard();
 
     free(g_sage_digest);
     if (failures == 0) {
-        printf("sage_waka_test: all W2/W3/W6/W7/W8/W8b/audio/Ω17-ui integration checks passed\n");
+        printf("sage_waka_test: all W2/W3/W6/W7/W8/W8b/audio/Ω17-ui/M36 integration checks passed\n");
         return 0;
     }
     fprintf(stderr, "sage_waka_test: %d check(s) failed\n", failures);

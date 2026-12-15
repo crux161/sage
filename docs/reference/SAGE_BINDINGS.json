@@ -1,0 +1,3322 @@
+{
+  "contract_version": 1,
+  "symbols_schema_version": 1,
+  "digest_sha256": "a28a85d57f31e38fe7672ad983541123abcaab093406ce970eb90485d677f50c",
+  "entries_sha256": "a77a334f9badfd9128091762010a6d1c5a1f084554fda96ab11b7fe864904e39",
+  "entries": [
+    {
+      "qualified_name": "sage.anim.await_clip",
+      "kind": "function",
+      "waka_signature": "await_clip(entity: Entity, clip: string)",
+      "effect": "suspends",
+      "stability": "stable",
+      "doc": "Suspend until the named animation clip finishes on the entity.",
+      "capability": "anim.clip",
+      "origin": {
+        "file": "anim.wakabind",
+        "line": 8,
+        "c_symbol": "sage_waka_anim_await_clip",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        },
+        {
+          "name": "clip",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "clip",
+          "type": "const char*"
+        },
+        {
+          "name": "out_wait",
+          "type": "WakaWait*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.audio.bus_fade",
+      "kind": "function",
+      "waka_signature": "bus_fade(bus: u32, gain: number, duration_seconds: number)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Smoothly fade an audio mixer bus gain (sage_audio_bus_fade).",
+      "capability": "audio.buses",
+      "origin": {
+        "file": "audio.wakabind",
+        "line": 104,
+        "c_symbol": "sage_waka_audio_bus_fade",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "bus",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "gain",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "duration_seconds",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "bus",
+          "type": "uint32_t"
+        },
+        {
+          "name": "gain",
+          "type": "double"
+        },
+        {
+          "name": "duration_seconds",
+          "type": "double"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.audio.music_bar",
+      "kind": "function",
+      "waka_signature": "music_bar(): u32",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Return the current zero-based musical bar index (sage_audio_music_position).",
+      "capability": "audio.music",
+      "origin": {
+        "file": "audio.wakabind",
+        "line": 48,
+        "c_symbol": "sage_waka_audio_music_bar",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "u32",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.audio.music_beat",
+      "kind": "function",
+      "waka_signature": "music_beat(): u32",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Return the current zero-based beat within the bar (sage_audio_music_position).",
+      "capability": "audio.music",
+      "origin": {
+        "file": "audio.wakabind",
+        "line": 56,
+        "c_symbol": "sage_waka_audio_music_beat",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "u32",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.audio.music_beat_fraction",
+      "kind": "function",
+      "waka_signature": "music_beat_fraction(): number",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Return the fractional position [0, 1) within the current beat (sage_audio_music_position).",
+      "capability": "audio.music",
+      "origin": {
+        "file": "audio.wakabind",
+        "line": 64,
+        "c_symbol": "sage_waka_audio_music_beat_fraction",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "number",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "double*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.audio.music_pause",
+      "kind": "function",
+      "waka_signature": "music_pause()",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Pause the adaptive music transport (sage_audio_music_pause).",
+      "capability": "audio.music",
+      "origin": {
+        "file": "audio.wakabind",
+        "line": 40,
+        "c_symbol": "sage_waka_audio_music_pause",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.audio.music_set_tempo",
+      "kind": "function",
+      "waka_signature": "music_set_tempo(bpm: number, beats_per_bar: u32)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Set adaptive music transport tempo in BPM [30, 300] and beats per bar [1, 16] (sage_audio_music_set_tempo).",
+      "capability": "audio.music",
+      "origin": {
+        "file": "audio.wakabind",
+        "line": 24,
+        "c_symbol": "sage_waka_audio_music_set_tempo",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "bpm",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "beats_per_bar",
+          "type": "u32",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "bpm",
+          "type": "double"
+        },
+        {
+          "name": "beats_per_bar",
+          "type": "uint32_t"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.audio.music_start",
+      "kind": "function",
+      "waka_signature": "music_start(restart_transport: boolean)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Start or resume the adaptive music transport (sage_audio_music_start).",
+      "capability": "audio.music",
+      "origin": {
+        "file": "audio.wakabind",
+        "line": 32,
+        "c_symbol": "sage_waka_audio_music_start",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "restart_transport",
+          "type": "boolean",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "restart_transport",
+          "type": "int"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.audio.parameter_fade",
+      "kind": "function",
+      "waka_signature": "parameter_fade(parameter: u32, value: number, duration_seconds: number)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Smoothly fade an adaptive audio parameter (sage_audio_parameter_fade).",
+      "capability": "audio.parameters",
+      "origin": {
+        "file": "audio.wakabind",
+        "line": 96,
+        "c_symbol": "sage_waka_audio_parameter_fade",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "parameter",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "value",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "duration_seconds",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "parameter",
+          "type": "uint32_t"
+        },
+        {
+          "name": "value",
+          "type": "double"
+        },
+        {
+          "name": "duration_seconds",
+          "type": "double"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.audio.play_at",
+      "kind": "function",
+      "waka_signature": "play_at(sound: Audio, entity: Entity)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Queue spatial playback of an Audio asset at an entity's position.",
+      "capability": "audio.spatial",
+      "origin": {
+        "file": "audio.wakabind",
+        "line": 8,
+        "c_symbol": "sage_waka_audio_play_at",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "sound",
+          "type": "Audio",
+          "nullable": false
+        },
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "sound",
+          "type": "WakaGuid"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.audio.post_event",
+      "kind": "function",
+      "waka_signature": "post_event(event_name: string, entity: Entity?)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Queue an adaptive audio event optionally attached to an entity.",
+      "capability": "audio.events",
+      "origin": {
+        "file": "audio.wakabind",
+        "line": 16,
+        "c_symbol": "sage_waka_audio_post_event",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "event_name",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": true
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "event_name",
+          "type": "const char*"
+        },
+        {
+          "name": "entity",
+          "type": "const WakaEntity*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.audio.stem_fade",
+      "kind": "function",
+      "waka_signature": "stem_fade(stem: u32, gain: number, duration_seconds: number)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Fade an adaptive music stem immediately over duration_seconds (sage_audio_stem_fade).",
+      "capability": "audio.stems",
+      "origin": {
+        "file": "audio.wakabind",
+        "line": 72,
+        "c_symbol": "sage_waka_audio_stem_fade",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "stem",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "gain",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "duration_seconds",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "stem",
+          "type": "uint32_t"
+        },
+        {
+          "name": "gain",
+          "type": "double"
+        },
+        {
+          "name": "duration_seconds",
+          "type": "double"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.audio.stem_fade_quantized",
+      "kind": "function",
+      "waka_signature": "stem_fade_quantized(stem: u32, gain: number, duration_seconds: number, quantize: string)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Schedule a bar/beat-quantized stem fade where quantize is 'immediate', 'next_beat', or 'next_bar' (sage_audio_stem_fade_quantized).",
+      "capability": "audio.stems",
+      "origin": {
+        "file": "audio.wakabind",
+        "line": 80,
+        "c_symbol": "sage_waka_audio_stem_fade_quantized",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "stem",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "gain",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "duration_seconds",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "quantize",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "stem",
+          "type": "uint32_t"
+        },
+        {
+          "name": "gain",
+          "type": "double"
+        },
+        {
+          "name": "duration_seconds",
+          "type": "double"
+        },
+        {
+          "name": "quantize",
+          "type": "const char*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.audio.stinger_queue",
+      "kind": "function",
+      "waka_signature": "stinger_queue(event: u32, intensity: number, quantize: string)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Queue a musical stinger event for 'immediate', 'next_beat', or 'next_bar' (sage_audio_stinger_queue).",
+      "capability": "audio.stems",
+      "origin": {
+        "file": "audio.wakabind",
+        "line": 88,
+        "c_symbol": "sage_waka_audio_stinger_queue",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "event",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "intensity",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "quantize",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "event",
+          "type": "uint32_t"
+        },
+        {
+          "name": "intensity",
+          "type": "double"
+        },
+        {
+          "name": "quantize",
+          "type": "const char*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ecs.Transform",
+      "kind": "type",
+      "type_kind": "struct",
+      "waka_signature": "type Transform",
+      "effect": "none",
+      "stability": "stable",
+      "doc": "World-space position, orientation quaternion, and scale.",
+      "origin": {
+        "file": "ecs.wakabind",
+        "line": 8,
+        "c_symbol": "SageWakaTransform",
+        "header": "sage_waka_bindings.h"
+      },
+      "fields": [
+        {
+          "name": "position",
+          "type": "vec3",
+          "c_type": "WakaVec3"
+        },
+        {
+          "name": "rotation",
+          "type": "quat",
+          "c_type": "WakaQuat"
+        },
+        {
+          "name": "scale",
+          "type": "vec3",
+          "c_type": "WakaVec3"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ecs.entity_alive",
+      "kind": "function",
+      "waka_signature": "entity_alive(entity: Entity): boolean",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Check whether an entity handle is currently alive.",
+      "capability": "ecs.lifecycle",
+      "origin": {
+        "file": "ecs.wakabind",
+        "line": 45,
+        "c_symbol": "sage_waka_ecs_entity_alive",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "boolean",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "out_val",
+          "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ecs.entity_guid",
+      "kind": "function",
+      "waka_signature": "entity_guid(entity: Entity): EntityRef?",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Query an entity's persistent EntityRef (SageGuid).",
+      "capability": "ecs.guid",
+      "origin": {
+        "file": "ecs.wakabind",
+        "line": 53,
+        "c_symbol": "sage_waka_ecs_entity_guid",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "EntityRef",
+        "nullable": true
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "out_val",
+          "type": "WakaGuid*"
+        },
+        {
+          "name": "out_present",
+          "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ecs.find_by_guid",
+      "kind": "function",
+      "waka_signature": "find_by_guid(guid: EntityRef): Entity?",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Resolve a persistent EntityRef (SageGuid) to a live Entity handle.",
+      "capability": "ecs.guid",
+      "origin": {
+        "file": "ecs.wakabind",
+        "line": 37,
+        "c_symbol": "sage_waka_ecs_find_by_guid",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "guid",
+          "type": "EntityRef",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "Entity",
+        "nullable": true
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "guid",
+          "type": "WakaGuid"
+        },
+        {
+          "name": "out_val",
+          "type": "WakaEntity*"
+        },
+        {
+          "name": "out_present",
+          "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ecs.get_transform",
+      "kind": "function",
+      "waka_signature": "get_transform(entity: Entity): Transform?",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Read an entity's transform if present.",
+      "capability": "ecs.transform",
+      "origin": {
+        "file": "ecs.wakabind",
+        "line": 20,
+        "c_symbol": "sage_waka_ecs_get_transform",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "Transform",
+        "nullable": true
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "out_val",
+          "type": "SageWakaTransform*"
+        },
+        {
+          "name": "out_present",
+          "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ecs.set_transform",
+      "kind": "function",
+      "waka_signature": "set_transform(entity: Entity, transform: Transform)",
+      "effect": "write",
+      "stability": "stable",
+      "doc": "Write an entity's transform with transactional undo support.",
+      "undo": "sage_waka_ecs_undo_transform",
+      "capability": "ecs.transform",
+      "origin": {
+        "file": "ecs.wakabind",
+        "line": 28,
+        "c_symbol": "sage_waka_ecs_set_transform",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        },
+        {
+          "name": "transform",
+          "type": "Transform",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "transform",
+          "type": "const SageWakaTransform*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.events.await_event",
+      "kind": "function",
+      "waka_signature": "await_event(event_name: string): Entity?",
+      "effect": "suspends",
+      "stability": "stable",
+      "doc": "Suspend until the named gameplay event fires.",
+      "capability": "events.await",
+      "origin": {
+        "file": "events.wakabind",
+        "line": 16,
+        "c_symbol": "sage_waka_events_await",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "event_name",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "Entity",
+        "nullable": true
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "event_name",
+          "type": "const char*"
+        },
+        {
+          "name": "out_wait",
+          "type": "WakaWait*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.events.post",
+      "kind": "function",
+      "waka_signature": "post(event_name: string, entity: Entity?)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Queue a named gameplay event for dispatch on commit.",
+      "capability": "events.post",
+      "origin": {
+        "file": "events.wakabind",
+        "line": 8,
+        "c_symbol": "sage_waka_events_post",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "event_name",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": true
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "event_name",
+          "type": "const char*"
+        },
+        {
+          "name": "entity",
+          "type": "const WakaEntity*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.inventory.consume",
+      "kind": "function",
+      "waka_signature": "consume(who: Entity, item: string)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Consume one item transactionally; rolled back if a try block fails.",
+      "undo": "sage_waka_inventory_undo_consume",
+      "capability": "inventory.consume",
+      "origin": {
+        "file": "inventory.wakabind",
+        "line": 16,
+        "c_symbol": "sage_waka_inventory_consume",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "who",
+          "type": "Entity",
+          "nullable": false
+        },
+        {
+          "name": "item",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "who",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "item",
+          "type": "const char*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.inventory.has",
+      "kind": "function",
+      "waka_signature": "has(who: Entity, item: string): boolean",
+      "effect": "read",
+      "stability": "preview",
+      "doc": "Check whether an entity holds the named item.",
+      "capability": "inventory.query",
+      "origin": {
+        "file": "inventory.wakabind",
+        "line": 8,
+        "c_symbol": "sage_waka_inventory_has",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "who",
+          "type": "Entity",
+          "nullable": false
+        },
+        {
+          "name": "item",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "boolean",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "who",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "item",
+          "type": "const char*"
+        },
+        {
+          "name": "out_val",
+          "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.log.info",
+      "kind": "function",
+      "waka_signature": "info(message: string)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Emit an informational log message on commit.",
+      "capability": "log.info",
+      "origin": {
+        "file": "log.wakabind",
+        "line": 8,
+        "c_symbol": "sage_waka_log_info",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "message",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "message",
+          "type": "const char*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.log.warn",
+      "kind": "function",
+      "waka_signature": "warn(message: string)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Emit a warning log message on commit.",
+      "capability": "log.warn",
+      "origin": {
+        "file": "log.wakabind",
+        "line": 16,
+        "c_symbol": "sage_waka_log_warn",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "message",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "message",
+          "type": "const char*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.RayHit",
+      "kind": "type",
+      "type_kind": "struct",
+      "waka_signature": "type RayHit",
+      "effect": "none",
+      "stability": "stable",
+      "doc": "Closest hit returned by sage.phys.raycast.",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 9,
+        "c_symbol": "SageWakaRayHit",
+        "header": "sage_waka_bindings.h"
+      },
+      "fields": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "c_type": "WakaEntity"
+        },
+        {
+          "name": "point",
+          "type": "vec3",
+          "c_type": "WakaVec3"
+        },
+        {
+          "name": "normal",
+          "type": "vec3",
+          "c_type": "WakaVec3"
+        },
+        {
+          "name": "fraction",
+          "type": "f32",
+          "c_type": "float"
+        },
+        {
+          "name": "material_tag",
+          "type": "u32",
+          "c_type": "uint32_t"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.apply_impulse",
+      "kind": "function",
+      "waka_signature": "apply_impulse(entity: Entity, impulse: vec3)",
+      "effect": "deferred",
+      "stability": "stable",
+      "doc": "Queue an impulse applied at outermost transaction commit.",
+      "capability": "phys.impulse",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 39,
+        "c_symbol": "sage_waka_phys_apply_impulse",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "entity",
+          "type": "Entity",
+          "nullable": false
+        },
+        {
+          "name": "impulse",
+          "type": "vec3",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 2,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "entity",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "impulse",
+          "type": "WakaVec3"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.await_overlap",
+      "kind": "function",
+      "waka_signature": "await_overlap(trigger: EntityRef?)",
+      "effect": "suspends",
+      "stability": "stable",
+      "doc": "Suspend until an entity overlaps the trigger volume. This wait returns no entrant value; the host signals the overlap.",
+      "capability": "phys.overlap",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 31,
+        "c_symbol": "sage_waka_phys_await_overlap",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "trigger",
+          "type": "EntityRef",
+          "nullable": true
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 2,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "trigger",
+          "type": "const WakaGuid*"
+        },
+        {
+          "name": "out_wait",
+          "type": "WakaWait*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.phys.raycast",
+      "kind": "function",
+      "waka_signature": "raycast(origin: vec3, dir: vec3, max_dist: number): RayHit?",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Cast a ray through the physics world.",
+      "capability": "phys.raycast",
+      "origin": {
+        "file": "phys.wakabind",
+        "line": 23,
+        "c_symbol": "sage_waka_phys_raycast",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "origin",
+          "type": "vec3",
+          "nullable": false
+        },
+        {
+          "name": "dir",
+          "type": "vec3",
+          "nullable": false
+        },
+        {
+          "name": "max_dist",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "RayHit",
+        "nullable": true
+      },
+      "module_version": 2,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "origin",
+          "type": "WakaVec3"
+        },
+        {
+          "name": "dir",
+          "type": "WakaVec3"
+        },
+        {
+          "name": "max_dist",
+          "type": "double"
+        },
+        {
+          "name": "out_val",
+          "type": "SageWakaRayHit*"
+        },
+        {
+          "name": "out_present",
+          "type": "int*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.rng.next_u32",
+      "kind": "function",
+      "waka_signature": "next_u32(): u32",
+      "effect": "write",
+      "stability": "stable",
+      "doc": "Advance the deterministic world RNG and return a uint32.",
+      "undo": "sage_waka_rng_undo",
+      "capability": "rng.world",
+      "origin": {
+        "file": "rng.wakabind",
+        "line": 8,
+        "c_symbol": "sage_waka_rng_next_u32",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "u32",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.rng.range_f64",
+      "kind": "function",
+      "waka_signature": "range_f64(min_val: number, max_val: number): number",
+      "effect": "write",
+      "stability": "stable",
+      "doc": "Advance the deterministic world RNG and return a float in [min_val, max_val].",
+      "undo": "sage_waka_rng_undo",
+      "capability": "rng.world",
+      "origin": {
+        "file": "rng.wakabind",
+        "line": 17,
+        "c_symbol": "sage_waka_rng_range_f64",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "min_val",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "max_val",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "number",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "min_val",
+          "type": "double"
+        },
+        {
+          "name": "max_val",
+          "type": "double"
+        },
+        {
+          "name": "out_val",
+          "type": "double*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.time.fixed_step",
+      "kind": "function",
+      "waka_signature": "fixed_step(): number",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Return the world's fixed timestep in seconds.",
+      "capability": "time.fixed_step",
+      "origin": {
+        "file": "time.wakabind",
+        "line": 16,
+        "c_symbol": "sage_waka_time_fixed_step",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "number",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "double*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.time.ticks",
+      "kind": "function",
+      "waka_signature": "ticks(): u64",
+      "effect": "read",
+      "stability": "stable",
+      "doc": "Return the current fixed-step simulation tick counter.",
+      "capability": "time.ticks",
+      "origin": {
+        "file": "time.wakabind",
+        "line": 8,
+        "c_symbol": "sage_waka_time_ticks",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "u64",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "uint64_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.append_child",
+      "kind": "function",
+      "waka_signature": "append_child(parent_id: u32, child_id: u32)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Append child_id to parent_id (parent_id = 0 attaches to root).",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 80,
+        "c_symbol": "sage_waka_ui_append_child",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "parent_id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "child_id",
+          "type": "u32",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "parent_id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "child_id",
+          "type": "uint32_t"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.clear",
+      "kind": "function",
+      "waka_signature": "clear()",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Clear all retained widgets, focus, drag state, and pending UI events.",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 72,
+        "c_symbol": "sage_waka_ui_clear",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.create_button",
+      "kind": "function",
+      "waka_signature": "create_button(x: number, y: number, w: number, h: number, label: string): u32",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Create a retained focusable button widget and return its SageUiId.",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 40,
+        "c_symbol": "sage_waka_ui_create_button",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "x",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "y",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "w",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "h",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "label",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "u32",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "x",
+          "type": "double"
+        },
+        {
+          "name": "y",
+          "type": "double"
+        },
+        {
+          "name": "w",
+          "type": "double"
+        },
+        {
+          "name": "h",
+          "type": "double"
+        },
+        {
+          "name": "label",
+          "type": "const char*"
+        },
+        {
+          "name": "out_val",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.create_label",
+      "kind": "function",
+      "waka_signature": "create_label(x: number, y: number, font_scale: number, text: string): u32",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Create a retained SDF label widget and return its SageUiId.",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 24,
+        "c_symbol": "sage_waka_ui_create_label",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "x",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "y",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "font_scale",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "text",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "u32",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "x",
+          "type": "double"
+        },
+        {
+          "name": "y",
+          "type": "double"
+        },
+        {
+          "name": "font_scale",
+          "type": "double"
+        },
+        {
+          "name": "text",
+          "type": "const char*"
+        },
+        {
+          "name": "out_val",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.create_panel",
+      "kind": "function",
+      "waka_signature": "create_panel(x: number, y: number, w: number, h: number): u32",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Create a retained panel widget and return its SageUiId (0 if full or no UI context).",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 16,
+        "c_symbol": "sage_waka_ui_create_panel",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "x",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "y",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "w",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "h",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "u32",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "x",
+          "type": "double"
+        },
+        {
+          "name": "y",
+          "type": "double"
+        },
+        {
+          "name": "w",
+          "type": "double"
+        },
+        {
+          "name": "h",
+          "type": "double"
+        },
+        {
+          "name": "out_val",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.create_progress_bar",
+      "kind": "function",
+      "waka_signature": "create_progress_bar(x: number, y: number, w: number, h: number, value: number): u32",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Create a retained progress bar widget with value in [0, 1] and return its SageUiId.",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 32,
+        "c_symbol": "sage_waka_ui_create_progress_bar",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "x",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "y",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "w",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "h",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "value",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "u32",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "x",
+          "type": "double"
+        },
+        {
+          "name": "y",
+          "type": "double"
+        },
+        {
+          "name": "w",
+          "type": "double"
+        },
+        {
+          "name": "h",
+          "type": "double"
+        },
+        {
+          "name": "value",
+          "type": "double"
+        },
+        {
+          "name": "out_val",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.create_slider",
+      "kind": "function",
+      "waka_signature": "create_slider(x: number, y: number, w: number, h: number, label: string, min_val: number, max_val: number, value: number): u32",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Create a retained focusable slider widget and return its SageUiId.",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 56,
+        "c_symbol": "sage_waka_ui_create_slider",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "x",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "y",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "w",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "h",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "label",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "min_val",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "max_val",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "value",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "u32",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "x",
+          "type": "double"
+        },
+        {
+          "name": "y",
+          "type": "double"
+        },
+        {
+          "name": "w",
+          "type": "double"
+        },
+        {
+          "name": "h",
+          "type": "double"
+        },
+        {
+          "name": "label",
+          "type": "const char*"
+        },
+        {
+          "name": "min_val",
+          "type": "double"
+        },
+        {
+          "name": "max_val",
+          "type": "double"
+        },
+        {
+          "name": "value",
+          "type": "double"
+        },
+        {
+          "name": "out_val",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.create_toggle",
+      "kind": "function",
+      "waka_signature": "create_toggle(x: number, y: number, w: number, h: number, label: string, checked: boolean): u32",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Create a retained focusable toggle checkbox widget and return its SageUiId.",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 48,
+        "c_symbol": "sage_waka_ui_create_toggle",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "x",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "y",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "w",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "h",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "label",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "checked",
+          "type": "boolean",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "u32",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "x",
+          "type": "double"
+        },
+        {
+          "name": "y",
+          "type": "double"
+        },
+        {
+          "name": "w",
+          "type": "double"
+        },
+        {
+          "name": "h",
+          "type": "double"
+        },
+        {
+          "name": "label",
+          "type": "const char*"
+        },
+        {
+          "name": "checked",
+          "type": "int"
+        },
+        {
+          "name": "out_val",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.event_count",
+      "kind": "function",
+      "waka_signature": "event_count(): u32",
+      "effect": "read",
+      "stability": "preview",
+      "doc": "Return the number of queued UI events drained at the start of the current fixed tick.",
+      "capability": "ui.events",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 216,
+        "c_symbol": "sage_waka_ui_event_count",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "u32",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.event_kind",
+      "kind": "function",
+      "waka_signature": "event_kind(index: u32): u32",
+      "effect": "read",
+      "stability": "preview",
+      "doc": "Return SageUiEventKind (1=click, 2=hover_enter, 3=hover_exit, 4=focus_gain, 5=focus_loss, 6=toggle, 7=slider, 8=scroll) for tick event index.",
+      "capability": "ui.events",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 224,
+        "c_symbol": "sage_waka_ui_event_kind",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "index",
+          "type": "u32",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "u32",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "index",
+          "type": "uint32_t"
+        },
+        {
+          "name": "out_val",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.event_value",
+      "kind": "function",
+      "waka_signature": "event_value(index: u32): number",
+      "effect": "read",
+      "stability": "preview",
+      "doc": "Return the numeric payload (slider value, scroll_y, or toggle 0/1) for tick UI event index.",
+      "capability": "ui.events",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 240,
+        "c_symbol": "sage_waka_ui_event_value",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "index",
+          "type": "u32",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "number",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "index",
+          "type": "uint32_t"
+        },
+        {
+          "name": "out_val",
+          "type": "double*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.event_widget",
+      "kind": "function",
+      "waka_signature": "event_widget(index: u32): u32",
+      "effect": "read",
+      "stability": "preview",
+      "doc": "Return the SageUiId for tick UI event index.",
+      "capability": "ui.events",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 232,
+        "c_symbol": "sage_waka_ui_event_widget",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "index",
+          "type": "u32",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "u32",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "index",
+          "type": "uint32_t"
+        },
+        {
+          "name": "out_val",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.get_focus",
+      "kind": "function",
+      "waka_signature": "get_focus(): u32",
+      "effect": "read",
+      "stability": "preview",
+      "doc": "Return the currently focused SageUiId (0 if none).",
+      "capability": "ui.focus",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 208,
+        "c_symbol": "sage_waka_ui_get_focus",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [],
+      "returns": {
+        "type": "u32",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "out_val",
+          "type": "uint32_t*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.get_value",
+      "kind": "function",
+      "waka_signature": "get_value(id: u32): number",
+      "effect": "read",
+      "stability": "preview",
+      "doc": "Read widget scalar value (slider, progress, toggle, or label scale).",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 144,
+        "c_symbol": "sage_waka_ui_get_value",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "id",
+          "type": "u32",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "number",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "out_val",
+          "type": "double*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.insert_before",
+      "kind": "function",
+      "waka_signature": "insert_before(parent_id: u32, child_id: u32, before_id: u32)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Insert child_id under parent_id before sibling before_id (before_id = 0 appends).",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 88,
+        "c_symbol": "sage_waka_ui_insert_before",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "parent_id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "child_id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "before_id",
+          "type": "u32",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "parent_id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "child_id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "before_id",
+          "type": "uint32_t"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.remove",
+      "kind": "function",
+      "waka_signature": "remove(id: u32)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Remove a widget and recursively destroy any descendants.",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 64,
+        "c_symbol": "sage_waka_ui_remove",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "id",
+          "type": "u32",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "id",
+          "type": "uint32_t"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.remove_child",
+      "kind": "function",
+      "waka_signature": "remove_child(parent_id: u32, child_id: u32)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Detach child_id from parent_id without destroying it.",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 96,
+        "c_symbol": "sage_waka_ui_remove_child",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "parent_id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "child_id",
+          "type": "u32",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "parent_id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "child_id",
+          "type": "uint32_t"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.set_bounds",
+      "kind": "function",
+      "waka_signature": "set_bounds(id: u32, min_w: number, max_w: number, min_h: number, max_h: number, absolute: boolean)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Configure widget min/max pixel bounds (0 = unbounded) and out-of-flow absolute positioning.",
+      "capability": "ui.layout",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 168,
+        "c_symbol": "sage_waka_ui_set_bounds",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "min_w",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "max_w",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "min_h",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "max_h",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "absolute",
+          "type": "boolean",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "min_w",
+          "type": "double"
+        },
+        {
+          "name": "max_w",
+          "type": "double"
+        },
+        {
+          "name": "min_h",
+          "type": "double"
+        },
+        {
+          "name": "max_h",
+          "type": "double"
+        },
+        {
+          "name": "absolute",
+          "type": "int"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.set_clip_scroll",
+      "kind": "function",
+      "waka_signature": "set_clip_scroll(id: u32, clip_children: boolean, scroll_x: number, scroll_y: number)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Enable/disable child clipping and set container scroll offsets in pixels.",
+      "capability": "ui.layout",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 184,
+        "c_symbol": "sage_waka_ui_set_clip_scroll",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "clip_children",
+          "type": "boolean",
+          "nullable": false
+        },
+        {
+          "name": "scroll_x",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "scroll_y",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "clip_children",
+          "type": "int"
+        },
+        {
+          "name": "scroll_x",
+          "type": "double"
+        },
+        {
+          "name": "scroll_y",
+          "type": "double"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.set_color",
+      "kind": "function",
+      "waka_signature": "set_color(id: u32, slot: u32, r: number, g: number, b: number, a: number)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Set widget primary color (slot = 0) or secondary/fill/hover/border color (slot = 1).",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 128,
+        "c_symbol": "sage_waka_ui_set_color",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "slot",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "r",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "g",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "b",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "a",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "slot",
+          "type": "uint32_t"
+        },
+        {
+          "name": "r",
+          "type": "double"
+        },
+        {
+          "name": "g",
+          "type": "double"
+        },
+        {
+          "name": "b",
+          "type": "double"
+        },
+        {
+          "name": "a",
+          "type": "double"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.set_focus",
+      "kind": "function",
+      "waka_signature": "set_focus(id: u32)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Set active keyboard/gamepad UI focus (0 clears focus).",
+      "capability": "ui.focus",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 200,
+        "c_symbol": "sage_waka_ui_set_focus",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "id",
+          "type": "u32",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "id",
+          "type": "uint32_t"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.set_focusable",
+      "kind": "function",
+      "waka_signature": "set_focusable(id: u32, focusable: boolean)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Set whether a widget participates in keyboard/gamepad focus navigation.",
+      "capability": "ui.focus",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 192,
+        "c_symbol": "sage_waka_ui_set_focusable",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "focusable",
+          "type": "boolean",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "focusable",
+          "type": "int"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.set_layout",
+      "kind": "function",
+      "waka_signature": "set_layout(id: u32, mode: string, direction: string, justify: string, align: string, gap: number)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Configure flexbox container mode ('manual'|'flex'), direction ('row'|'column'), justify, align, and gap.",
+      "capability": "ui.layout",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 152,
+        "c_symbol": "sage_waka_ui_set_layout",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "mode",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "direction",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "justify",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "align",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "gap",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "mode",
+          "type": "const char*"
+        },
+        {
+          "name": "direction",
+          "type": "const char*"
+        },
+        {
+          "name": "justify",
+          "type": "const char*"
+        },
+        {
+          "name": "align",
+          "type": "const char*"
+        },
+        {
+          "name": "gap",
+          "type": "double"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.set_padding",
+      "kind": "function",
+      "waka_signature": "set_padding(id: u32, left: number, top: number, right: number, bottom: number)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Set container inner padding in pixels.",
+      "capability": "ui.layout",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 176,
+        "c_symbol": "sage_waka_ui_set_padding",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "left",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "top",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "right",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "bottom",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "left",
+          "type": "double"
+        },
+        {
+          "name": "top",
+          "type": "double"
+        },
+        {
+          "name": "right",
+          "type": "double"
+        },
+        {
+          "name": "bottom",
+          "type": "double"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.set_rect",
+      "kind": "function",
+      "waka_signature": "set_rect(id: u32, x: number, y: number, w: number, h: number)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Set a widget's manual/base position and size in pixels.",
+      "capability": "ui.layout",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 112,
+        "c_symbol": "sage_waka_ui_set_rect",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "x",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "y",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "w",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "h",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "x",
+          "type": "double"
+        },
+        {
+          "name": "y",
+          "type": "double"
+        },
+        {
+          "name": "w",
+          "type": "double"
+        },
+        {
+          "name": "h",
+          "type": "double"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.set_sizing",
+      "kind": "function",
+      "waka_signature": "set_sizing(id: u32, w_mode: string, w: number, h_mode: string, h: number, grow: number, shrink: number)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Configure widget sizing modes ('fixed'|'fit'|'grow'|'percent'), dimensions, flex_grow, and flex_shrink.",
+      "capability": "ui.layout",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 160,
+        "c_symbol": "sage_waka_ui_set_sizing",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "w_mode",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "w",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "h_mode",
+          "type": "string",
+          "nullable": false
+        },
+        {
+          "name": "h",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "grow",
+          "type": "number",
+          "nullable": false
+        },
+        {
+          "name": "shrink",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "w_mode",
+          "type": "const char*"
+        },
+        {
+          "name": "w",
+          "type": "double"
+        },
+        {
+          "name": "h_mode",
+          "type": "const char*"
+        },
+        {
+          "name": "h",
+          "type": "double"
+        },
+        {
+          "name": "grow",
+          "type": "double"
+        },
+        {
+          "name": "shrink",
+          "type": "double"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.set_text",
+      "kind": "function",
+      "waka_signature": "set_text(id: u32, text: string)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Update a widget's text or label string.",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 120,
+        "c_symbol": "sage_waka_ui_set_text",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "text",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "text",
+          "type": "const char*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.set_value",
+      "kind": "function",
+      "waka_signature": "set_value(id: u32, value: number)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Set widget scalar value (slider value, progress [0,1], toggle 0/1, or label scale).",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 136,
+        "c_symbol": "sage_waka_ui_set_value",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "value",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "value",
+          "type": "double"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.set_visible",
+      "kind": "function",
+      "waka_signature": "set_visible(id: u32, visible: boolean)",
+      "effect": "write",
+      "stability": "preview",
+      "doc": "Show or hide a retained widget and its subtree.",
+      "capability": "ui.tree",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 104,
+        "c_symbol": "sage_waka_ui_set_visible",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "id",
+          "type": "u32",
+          "nullable": false
+        },
+        {
+          "name": "visible",
+          "type": "boolean",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "id",
+          "type": "uint32_t"
+        },
+        {
+          "name": "visible",
+          "type": "int"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.ui.toast",
+      "kind": "function",
+      "waka_signature": "toast(who: Entity, message: string)",
+      "effect": "deferred",
+      "stability": "preview",
+      "doc": "Queue a HUD toast notification for the target entity.",
+      "capability": "ui.toast",
+      "origin": {
+        "file": "ui.wakabind",
+        "line": 8,
+        "c_symbol": "sage_waka_ui_toast",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "who",
+          "type": "Entity",
+          "nullable": false
+        },
+        {
+          "name": "message",
+          "type": "string",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "who",
+          "type": "WakaEntity"
+        },
+        {
+          "name": "message",
+          "type": "const char*"
+        }
+      ]
+    },
+    {
+      "qualified_name": "sage.wait",
+      "kind": "function",
+      "waka_signature": "wait(seconds: number)",
+      "effect": "suspends",
+      "stability": "stable",
+      "doc": "Suspend the current fiber for ceil(seconds / fixed_step) simulation ticks.",
+      "capability": "core.wait",
+      "origin": {
+        "file": "sage.wakabind",
+        "line": 8,
+        "c_symbol": "sage_waka_wait",
+        "header": "sage_waka_bindings.h"
+      },
+      "parameters": [
+        {
+          "name": "seconds",
+          "type": "number",
+          "nullable": false
+        }
+      ],
+      "returns": {
+        "type": "void",
+        "nullable": false
+      },
+      "module_version": 1,
+      "c_return_type": "WakaBindStatus",
+      "c_parameters": [
+        {
+          "name": "host",
+          "type": "void*"
+        },
+        {
+          "name": "seconds",
+          "type": "double"
+        },
+        {
+          "name": "out_wait",
+          "type": "WakaWait*"
+        }
+      ]
+    }
+  ]
+}

@@ -1,10 +1,20 @@
 # DR-W-0001 — Waka Scripting Adoption Decision Record
 
 - **Date:** 2026-12-12 (drafted 2026-12-10 in Waka W0)
-- **Status:** Draft / Review Pending (desktop W0–W6 technical gates pass locally; outside review and hosted CI sign-off remain pending)
+- **Status:** Waka selected as SAGE gameplay direction in M36 (2026-12-14); production adoption review and hosted/platform sign-off remain pending
 - **Reviewed Waka Revision:** `ebd19fe7991e9b8bd36a213eb540c4e927158313` (vendored snapshot at `vendor/waka/`)
 - **Supersedes:** Historical negative W0 spike (`waka/docs/decisions/DR-W-0001.md`) per owner amendment `DR-W-0016`
 - **Luau Pin Policy:** `DR-W-0002` — upstream Luau release `0.749`, commit `5d0e79e61d11ac01888802afabf2476d4e18a0f4`, zero upstream source patches
+
+## M36 integration contract
+
+The owner selected Waka as the M36 gameplay direction on 2026-12-14 and requested
+a reusable specification for other language bindings. The normative SAGE-side
+contract is [SAGE_SCRIPTING_CONTRACT.md](../SAGE_SCRIPTING_CONTRACT.md); the generated
+catalog and Odin native candidate are described in
+[M36_SCRIPTING_AND_GRAPHS.md](../M36_SCRIPTING_AND_GRAPHS.md). This selects the
+direction without claiming the pending independent/platform qualification or
+retiring M11. The W0 evidence below remains historical evidence at its pinned revision.
 
 ## Decision
 
@@ -42,4 +52,4 @@ Retained evidence is indexed in [docs/evidence/W0/README.md](../evidence/W0/READ
 - **Review Date / Findings:** *Pending*
 - **Hosted CI (`.github/workflows/w0.yml`):** *Pending (no remote runner executed yet)*
 - **Accountable SAGE Owner Approval:** *Pending*
-- **Final Disposition:** *Draft / Review Pending*
+- **Final Disposition:** *Gameplay direction selected; production review/qualification pending*

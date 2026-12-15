@@ -7,6 +7,7 @@
 #include "lua.h"
 #include "lualib.h"
 #include <math.h>
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -174,6 +175,10 @@ struct WakaVm {
     size_t event_count, event_cap;
 
     WakaBoundEntry* bindings;
+    const WakaBindRecordDesc* binding_records;
+    size_t binding_record_count;
+    const WakaBindRecordArg* binding_record_args;
+    size_t binding_record_arg_count;
     size_t binding_count, binding_cap;
 
     WakaComponentPool* pool;
@@ -1911,6 +1916,10 @@ static int marshal_bound_args(lua_State* L, int base, int argc, WakaBindValue* a
         } else if (t == LUA_TTABLE) {
             lua_getfield(L, sidx, "__entity");
             if (lua_isnumber(L, -1)) {
+                double entity = lua_tonumber(L, -1);
+                if (!isfinite(entity) || entity < 0.0 || entity > 4294967295.0 || floor(entity) != entity) {
+                    lua_pop(L, 1); return 1;
+                }
                 args[i].kind = WAKA_VAL_ENTITY;
                 args[i].as.entity = (WakaEntity)lua_tonumber(L, -1);
                 lua_pop(L, 1);
@@ -1921,7 +1930,7 @@ static int marshal_bound_args(lua_State* L, int base, int argc, WakaBindValue* a
             if (lua_isstring(L, -1)) {
                 const char* gs = lua_tostring(L, -1);
                 const char* dash = strchr(gs, '-');
-                if (dash && dash != gs && dash[1] != '\0') {
+                if (dash && dash != gs && dash[1] != '\0' && (size_t)(dash - gs) <= 16u && strlen(dash + 1) <= 16u) {
                     char* e1 = NULL; char* e2 = NULL;
                     unsigned long long hi = strtoull(gs, &e1, 16);
                     unsigned long long lo = strtoull(dash + 1, &e2, 16);
@@ -1937,11 +1946,19 @@ static int marshal_bound_args(lua_State* L, int base, int argc, WakaBindValue* a
             lua_pop(L, 1);
             lua_getfield(L, sidx, "guid_lo");
             if (lua_isnumber(L, -1)) {
+                double lo = lua_tonumber(L, -1);
+                if (!isfinite(lo) || lo < 0.0 || lo > 9007199254740991.0 || floor(lo) != lo) {
+                    lua_pop(L, 1); return 1;
+                }
                 args[i].kind = WAKA_VAL_GUID;
-                args[i].as.guid.lo = (uint64_t)lua_tonumber(L, -1);
+                args[i].as.guid.lo = (uint64_t)lo;
                 lua_pop(L, 1);
                 lua_getfield(L, sidx, "guid_hi");
-                args[i].as.guid.hi = (uint64_t)lua_tonumber(L, -1);
+                double hi = lua_tonumber(L, -1);
+                if (!lua_isnumber(L, -1) || !isfinite(hi) || hi < 0.0 || hi > 9007199254740991.0 || floor(hi) != hi) {
+                    lua_pop(L, 1); return 1;
+                }
+                args[i].as.guid.hi = (uint64_t)hi;
                 lua_pop(L, 1);
                 continue;
             }
@@ -1969,6 +1986,161 @@ static int marshal_bound_args(lua_State* L, int base, int argc, WakaBindValue* a
     return 0;
 }
 
+typedef union WakaRecordStorage { double align; unsigned char bytes[WAKA_BIND_RECORD_MAX_BYTES]; } WakaRecordStorage;
+
+static const WakaBindRecordDesc* bind_record(WakaVm* vm, uint32_t id, const char* name) {
+    for (size_t i = 0; i < vm->binding_record_count; ++i) {
+        const WakaBindRecordDesc* d = &vm->binding_records[i];
+        if (name ? strcmp(d->name, name) == 0 : d->type_id == id) return d;
+    }
+    return NULL;
+}
+
+static int bind_read_field(WakaVm* vm, lua_State* L, int idx, const char* type,
+                           void* dst, size_t size, unsigned depth);
+static int bind_read_record(WakaVm* vm, lua_State* L, int idx, const WakaBindRecordDesc* desc,
+                            void* dst, unsigned depth) {
+    if (!desc || depth > 8u || !lua_istable(L, idx) || desc->size > WAKA_BIND_RECORD_MAX_BYTES) return 1;
+    idx = lua_absindex(L, idx);
+    memset(dst, 0, desc->size);
+    for (size_t i = 0; i < desc->field_count; ++i) {
+        const WakaBindRecordField* f = &desc->fields[i];
+        lua_pushstring(L, f->name); lua_rawget(L, idx);
+        int rc = bind_read_field(vm, L, -1, f->type, (unsigned char*)dst + f->offset, f->size, depth + 1u);
+        lua_pop(L, 1);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+static int bind_read_field(WakaVm* vm, lua_State* L, int idx, const char* type,
+                           void* dst, size_t size, unsigned depth) {
+    idx = lua_absindex(L, idx);
+    double n = lua_tonumber(L, idx);
+    if (!strcmp(type, "boolean")) {
+        if (!lua_isboolean(L, idx) || size != sizeof(int)) return 1;
+        int v = lua_toboolean(L, idx); memcpy(dst, &v, size); return 0;
+    }
+#define BIND_READ_NUMBER(label, ctype, minimum, maximum, integral) \
+    if (!strcmp(type, label)) { \
+        if (lua_type(L, idx) != LUA_TNUMBER || !isfinite(n) || n < (minimum) || n > (maximum) || \
+            ((integral) && floor(n) != n) || size != sizeof(ctype)) return 1; \
+        ctype v = (ctype)n; memcpy(dst, &v, size); return 0; \
+    }
+    BIND_READ_NUMBER("number", double, -DBL_MAX, DBL_MAX, 0)
+    BIND_READ_NUMBER("f32", float, -FLT_MAX, FLT_MAX, 0)
+    BIND_READ_NUMBER("i32", int32_t, -2147483648.0, 2147483647.0, 1)
+    BIND_READ_NUMBER("u32", uint32_t, 0.0, 4294967295.0, 1)
+    BIND_READ_NUMBER("u64", uint64_t, 0.0, 9007199254740991.0, 1)
+#undef BIND_READ_NUMBER
+    if (!strcmp(type, "string")) {
+        if (lua_type(L, idx) != LUA_TSTRING || size != sizeof(const char*)) return 1;
+        size_t length = 0;
+        const char* v = lua_tolstring(L, idx, &length);
+        if (memchr(v, 0, length)) return 1;
+        memcpy(dst, &v, size); return 0;
+    }
+    if (!strcmp(type, "vec2") || !strcmp(type, "vec3") || !strcmp(type, "vec4") || !strcmp(type, "quat")) {
+        unsigned count = !strcmp(type, "vec2") ? 2u : (!strcmp(type, "vec3") ? 3u : 4u);
+        float values[4];
+        if (!lua_istable(L, idx) || size != count * sizeof(float)) return 1;
+        idx = lua_absindex(L, idx);
+        const char* names[] = {"x", "y", "z", "w"};
+        for (unsigned i = 0; i < count; ++i) {
+            lua_pushstring(L, names[i]); lua_rawget(L, idx);
+            int rc = bind_read_field(vm, L, -1, "f32", &values[i], sizeof(float), depth);
+            lua_pop(L, 1);
+            if (rc) return rc;
+        }
+        memcpy(dst, values, size); return 0;
+    }
+    if (!strcmp(type, "Entity")) {
+        if (!lua_istable(L, idx)) return 1;
+        lua_pushstring(L, "__entity"); lua_rawget(L, idx);
+        int rc = bind_read_field(vm, L, -1, "u32", dst, size, depth);
+        lua_pop(L, 1); return rc;
+    }
+    const WakaBindRecordDesc* nested = bind_record(vm, 0u, type);
+    return nested && nested->size == size ? bind_read_record(vm, L, idx, nested, dst, depth) : 1;
+}
+
+static int bind_marshal_records(WakaVm* vm, WakaBoundEntry* entry, lua_State* L, int base,
+                                int argc, WakaBindValue* args, WakaRecordStorage* storage) {
+    if (marshal_bound_args(L, base, argc, args)) return 1;
+    for (size_t i = 0; i < vm->binding_record_arg_count; ++i) {
+        const WakaBindRecordArg* a = &vm->binding_record_args[i];
+        if (strcmp(a->qualified_name, entry->desc.qualified_name) || a->argument_index >= (unsigned)argc) continue;
+        unsigned k = a->argument_index;
+        if (lua_isnil(L, base + (int)k)) continue; /* thunk validates optionality */
+        const WakaBindRecordDesc* d = bind_record(vm, a->type_id, NULL);
+        if (bind_read_record(vm, L, base + (int)k, d, storage[k].bytes, 0u)) return 1;
+        args[k].kind = WAKA_VAL_STRUCT;
+        args[k].as.structure.type_id = d->type_id;
+        args[k].as.structure.data = storage[k].bytes;
+        args[k].as.structure.size = d->size;
+    }
+    return 0;
+}
+
+static int bind_push_field(WakaVm* vm, lua_State* L, const char* type, const void* src, size_t size, unsigned depth);
+static int bind_push_record(WakaVm* vm, lua_State* L, const WakaBindRecordDesc* d, const void* src, unsigned depth) {
+    if (!d || !src || depth > 8u) return 1;
+    lua_createtable(L, 0, (int)d->field_count);
+    for (size_t i = 0; i < d->field_count; ++i) {
+        const WakaBindRecordField* f = &d->fields[i];
+        if (bind_push_field(vm, L, f->type, (const unsigned char*)src + f->offset, f->size, depth + 1u)) {
+            lua_pop(L, 1); return 1;
+        }
+        lua_setfield(L, -2, f->name);
+    }
+    return 0;
+}
+static int bind_push_field(WakaVm* vm, lua_State* L, const char* type, const void* src, size_t size, unsigned depth) {
+#define BIND_PUSH_NUMBER(label, ctype) \
+    if (!strcmp(type, label) && size == sizeof(ctype)) { ctype v; memcpy(&v, src, size); lua_pushnumber(L, (double)v); return 0; }
+    BIND_PUSH_NUMBER("number", double)
+    BIND_PUSH_NUMBER("f32", float)
+    BIND_PUSH_NUMBER("i32", int32_t)
+    BIND_PUSH_NUMBER("u32", uint32_t)
+    BIND_PUSH_NUMBER("u64", uint64_t)
+#undef BIND_PUSH_NUMBER
+    if (!strcmp(type, "boolean") && size == sizeof(int)) { int v; memcpy(&v, src, size); lua_pushboolean(L, v); return 0; }
+    if (!strcmp(type, "string") && size == sizeof(const char*)) { const char* v; memcpy(&v, src, size); lua_pushstring(L, v ? v : ""); return 0; }
+    if (!strcmp(type, "vec2") || !strcmp(type, "vec3") || !strcmp(type, "vec4") || !strcmp(type, "quat")) {
+        unsigned count = !strcmp(type, "vec2") ? 2u : (!strcmp(type, "vec3") ? 3u : 4u);
+        float v[4];
+        if (size != count * sizeof(float)) return 1;
+        memcpy(v, src, size);
+        const char* names[] = {"x", "y", "z", "w"};
+        lua_createtable(L, 0, (int)count);
+        for (unsigned i = 0; i < count; ++i) { lua_pushnumber(L, v[i]); lua_setfield(L, -2, names[i]); }
+        return 0;
+    }
+    if (!strcmp(type, "Entity") && size == sizeof(WakaEntity)) {
+        WakaEntity v; memcpy(&v, src, size);
+        lua_createtable(L, 0, 1); lua_pushnumber(L, v); lua_setfield(L, -2, "__entity"); return 0;
+    }
+    const WakaBindRecordDesc* nested = bind_record(vm, 0u, type);
+    return nested && nested->size == size ? bind_push_record(vm, L, nested, src, depth) : 1;
+}
+
+int waka_vm_set_binding_records(WakaVm* vm, const WakaBindRecordDesc* records, size_t count,
+                                const WakaBindRecordArg* arguments, size_t argument_count) {
+    if (!vm || (count && !records) || (argument_count && !arguments)) return 1;
+    for (size_t i = 0; i < count; ++i) {
+        const WakaBindRecordDesc* d = &records[i];
+        if (!d->name || !d->type_id || !d->size || d->size > WAKA_BIND_RECORD_MAX_BYTES || d->field_count > 32u ||
+            (d->field_count && !d->fields)) return 1;
+        for (size_t j = 0; j < d->field_count; ++j) {
+            const WakaBindRecordField* f = &d->fields[j];
+            if (!f->name || !f->type || f->offset > d->size || f->size > d->size - f->offset) return 1;
+        }
+    }
+    vm->binding_records = records; vm->binding_record_count = count;
+    vm->binding_record_args = arguments; vm->binding_record_arg_count = argument_count;
+    return 0;
+}
+
 static void tx_op_run_deferred(void* user, size_t binding_index, int64_t args_ref) {
     WakaVm* vm = (WakaVm*)user;
     lua_State* L = vm->state;
@@ -1984,7 +2156,8 @@ static void tx_op_run_deferred(void* user, size_t binding_index, int64_t args_re
     int base = tbl;
     for (int k = 1; k <= argc; ++k) lua_rawgeti(L, tbl, k);
     WakaBindValue args[16];
-    marshal_bound_args(L, base + 1, argc, args);
+    WakaRecordStorage storage[16];
+    if (bind_marshal_records(vm, entry, L, base + 1, argc, args, storage)) return;
     lua_settop(L, tbl - 1); /* pop marshalled args + the captured table */
     WakaBindValue out;
     memset(&out, 0, sizeof(out));
@@ -1996,10 +2169,17 @@ static int waka_lua_bound_dispatch(lua_State* L) {
     size_t idx = (size_t)lua_tointeger(L, lua_upvalueindex(1));
     if (idx >= vm->binding_count) luaL_error(L, "Invalid binding descriptor");
     WakaBoundEntry* entry = &vm->bindings[idx];
+    /* A write without an undo adapter is immediate-only. Reject before the
+     * thunk runs, so a failed transaction cannot leave unjournaled host state. */
+    if (entry->desc.effect == WAKA_EFFECT_WRITE && !entry->desc.undo &&
+        waka_tx_depth(vm->tx) != 0u)
+        luaL_error(L, "Bound native '%s' has no transactional undo adapter", entry->desc.qualified_name);
     int argc = lua_gettop(L);
     if (argc > 16) luaL_error(L, "Too many arguments to bound native");
     WakaBindValue args[16];
-    if (marshal_bound_args(L, 1, argc, args) != 0) luaL_error(L, "Failed to marshal bound native arguments");
+    WakaRecordStorage storage[16];
+    if (bind_marshal_records(vm, entry, L, 1, argc, args, storage) != 0)
+        luaL_error(L, "Bound native '%s': invalid argument value or native record", entry->desc.qualified_name);
     if (entry->desc.effect == WAKA_EFFECT_DEFERRED) {
         /* Queue the call; the thunk runs only at the outermost commit (SEED §7.2). */
         lua_createtable(L, argc, 1);
@@ -2064,6 +2244,12 @@ static int waka_lua_bound_dispatch(lua_State* L) {
         lua_pushnumber(L, (double)out.as.vec3.x); lua_setfield(L, -2, "x");
         lua_pushnumber(L, (double)out.as.vec3.y); lua_setfield(L, -2, "y");
         lua_pushnumber(L, (double)out.as.vec3.z); lua_setfield(L, -2, "z");
+        return 1;
+    }
+    if (out.kind == WAKA_VAL_STRUCT) {
+        const WakaBindRecordDesc* d = bind_record(vm, out.as.structure.type_id, NULL);
+        if (!d || d->size != out.as.structure.size || bind_push_record(vm, L, d, out.as.structure.data, 0u))
+            luaL_error(L, "Missing or invalid native record descriptor");
         return 1;
     }
     return 0;

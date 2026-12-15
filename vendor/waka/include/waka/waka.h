@@ -12,6 +12,8 @@ extern "C" {
 
 struct WakaBindFnDesc;
 struct WakaBindContext;
+struct WakaBindRecordDesc;
+struct WakaBindRecordArg;
 struct WakaComponentPool;
 struct WakaTx;
 
@@ -111,6 +113,8 @@ int waka_vm_run_container(WakaVm*, const void*, size_t, const WakaContainerPolic
 
 /* W3 module loading, bindings, fixed-step scheduler, and lifecycle hooks. */
 int waka_vm_register_bindings(WakaVm*, const struct WakaBindFnDesc* descs, size_t count, const struct WakaBindContext* ctx);
+int waka_vm_set_binding_records(WakaVm*, const struct WakaBindRecordDesc*, size_t record_count,
+                                const struct WakaBindRecordArg*, size_t argument_count);
 int waka_vm_load_module(WakaVm*, const char* name, const void* trusted_bytecode, size_t size, char* error, size_t error_size);
 int waka_vm_load_container(WakaVm*, const char* name, const void* data, size_t size, const WakaContainerPolicy* policy, char* error, size_t error_size);
 

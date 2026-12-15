@@ -43,12 +43,33 @@ if(SAGE_CONTENT_PYTHON)
     endif()
 endif()
 
+# M36: execute the installed graph/binding tools and the installed native compiler.
+if(SAGE_CONTENT_PYTHON AND EXISTS "${SDK_DIR}/bin/fude")
+    execute_process(COMMAND "${SAGE_CONTENT_PYTHON}" -B "${SDK_DIR}/bin/sage_bindings.py"
+        "${SDK_DIR}/share/sage/digests/sage.symbols.json"
+        --odin "${WORK_DIR}/sage.odin" RESULT_VARIABLE BINDING_EXPORT_RES)
+    execute_process(COMMAND "${SAGE_CONTENT_PYTHON}" -B "${SDK_DIR}/bin/sage_graph.py"
+        "${SDK_DIR}/share/sage/scripting/examples/branching_gameplay.graph.json"
+        --contract "${SDK_DIR}/share/sage/scripting/reference/SAGE_BINDINGS.json"
+        --output "${WORK_DIR}/m36/branching.waka" --map "${WORK_DIR}/m36/branching.map.json"
+        --fude "${SDK_DIR}/bin/fude" --sage-digest "${SDK_DIR}/share/sage/digests/sage.digest.waka"
+        --container "${WORK_DIR}/m36/branching.wak" RESULT_VARIABLE GRAPH_BUILD_RES)
+    if(NOT BINDING_EXPORT_RES EQUAL 0 OR NOT GRAPH_BUILD_RES EQUAL 0)
+        message(FATAL_ERROR "Installed M36 binding/graph tools failed")
+    endif()
+endif()
+
 # 2. Verify required SDK files and absence of excluded demo/internal headers
 foreach(REQ_FILE
     "sage-sdk.json"
     "LICENSE"
     "share/sage/THIRD_PARTY_NOTICES.md"
     "share/sage/format-spec/ASSET_PACK_V2.md"
+    "share/sage/scripting/SAGE_SCRIPTING_CONTRACT.md"
+    "share/sage/scripting/reference/SAGE_BINDINGS.json"
+    "share/sage/scripting/odin/sage.odin"
+    "include/sage/sage_waka_bindings.h"
+    "include/waka/waka.h"
     "include/sage/sage_ecs.h"
     "include/sage/sage_gpu.h"
     "include/sage/sage_pack.h"

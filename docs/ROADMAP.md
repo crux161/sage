@@ -145,7 +145,7 @@ pins down concrete requirements that shape M1–M4:
 | Gameplay/UI, VFX, RT, materials & collision | **M11–M19 scoped milestones complete** — see their evidence below; broader production qualification remains outstanding |
 | Fluids & volumes | **M20 open-core path + M20.5 Vibrant `.vbr` complete** — portable PBF liquid + sparse gas + depth-aware `SAGEVDB1` and Vibrant HDDA cinematic rendering with the three-tier demo; NVIDIA NvFlow vendor adapter deferred (NVIDIA CUDA hosts only) |
 | Cinematic rendering & numerical upgrades | **M21 Done** (Bistro-in-128 MiB and whole-run pacing qualified) — versioned quality profiles, four presets, frame-boundary switching, `sage_seq` quality windows, dynamic resolution. **M22 Done** (Bistro PSNR path, skinned motion and FSR 2 benchmark qualified) — depth-reconstructed and per-object motion vectors, Halton-jittered YCoCg-clipped TAA, in-house TAAU at 50–77 %, SVGF-shareable history, C reference resolve. **M23 Done** — physical camera, gather DoF with near/far separation, per-object motion blur from the M22 vectors, lens post folded into the combined pass, deterministic offline shot export with subframe accumulation. **M24 Done** — `SAGEPRB1` baked probe GI (sky/sun/static L1 SH + octahedral depth) relit by `sage_sky`, streaming cell/MLO bricks, parallax-corrected reflection probes and an opt-in DDGI update tier. **M25 Done** — clustered projected PBR decals evaluated inside the forward pass (no extra render pass), per-cluster CPU binning, three-page decal atlas, angle/edge fade, priority and layer masks, `sage_vfx` decal migration and the `SAGEMTL1` decal flag. **M26 Done** — `sage_flow` staggered-MAC incompressible reference with Chorin splitting, limited RK2/MacCormack transport, a damped-Jacobi pressure reference and PBF diagnostics. **M27 Done** (KUMO device timing open) — versioned `sage_pressure` interface shared with M26: Jacobi, red–black Gauss–Seidel, SOR with an operator-derived ω, an in-house periodic FFT solver, CG with diagonal, MIC(0) or multigrid preconditioning, and a Vulkan-compute multigrid CG (fp32 on the GPU inside double-precision refinement, 7× faster than the CPU at 128³–256³); per-island gauges, monitored budgets and explicit failure policies. AUTO uses FFT where eligible, else the GPU path for large grids when given a device, else CPU multigrid CG, by measured time to tolerance. **M28 Done** — `SAGE_FLUID_CPU_FLIP` hybrid PIC/FLIP liquid behind the existing `sage_fluid` API: tent-weight transfers on a staggered grid, `sage_pressure` projection with a free surface, documented blend (pure PIC as baseline), gravity and collision impulses applied once on the grid, RK2 advection, extrapolation, a volume-drift divergence target, mass-neutral reseeding, moving M19 SDF colliders as a cut-cell boundary with reaction impulses, shown in the M20 demo (L switches PBF/FLIP/PIC); exact mass, ≤ 0.4% volume drift over 10 s, 54% vs 0.9% vortex energy kept against PIC, 0.9 to 209 ms per frame from 4k to 262k particles. **M29 Done** — conservative tiled shallow water, M9/M12 integration and SAGESWE1 checkpoints. **M30 Done** — shared limited field sampling, versioned Perlin/curl noise and bounded Vulkan distance updates. |
-| Production capability & shipping qualification | **M31 diagnostic foundation implemented; qualification gaps open. M32 scoped implementation complete (scheduler, ECS access/commands, async streaming); M33 scoped graph/RHI implementation delivered; M34 scoped host content builds delivered (qualification gaps open); M35 scoped managed scenes/saves delivered (qualification gaps open); M36–M60 planned** — no engine-wide parity claim |
+| Production capability & shipping qualification | **M31 diagnostic foundation implemented; qualification gaps open. M32 scoped implementation complete (scheduler, ECS access/commands, async streaming); M33 scoped graph/RHI implementation delivered; M34 scoped host content builds delivered (qualification gaps open); M35 scoped managed scenes/saves delivered (qualification gaps open); M36 scoped scripting contract/graphs/native bindings delivered (qualification gaps open); M37–M60 planned** — no engine-wide parity claim |
 
 ## RAGE feature map
 
@@ -2896,59 +2896,60 @@ qualification remain open. Exact revisions, checks and artifact hashes are in
 
 **Dependencies:** S4/S5, M34/M35.
 
-> **Proposed answer (adoption review pending): Waka** (和歌, compiler *fude* 筆),
-> tracked in [DR-W-0001-waka-adoption.md](decisions/DR-W-0001-waka-adoption.md)
-> with retained W0 evaluation evidence in [docs/evidence/W0/README.md](evidence/W0/README.md).
-> Waka is a Luau dialect (vendored in `vendor/waka/`) whose implementation plan
-> is maintained in [`waka/ROADMAP.md`](../../waka/ROADMAP.md), with the design
-> contract in [`waka/SEED.md`](../../waka/SEED.md).
-> Per `DR-W-0016`, the runtime (`Luau.VM`, `Luau.Common`, `waka_rt`, `sage_waka`)
-> remains strictly exception-free (`-fno-exceptions -fno-rtti`,
-> `LUA_USE_LONGJMP=1`, `-ffp-contract=off`). Desktop-only compiler/analyzer
-> targets (`libsage_waka_shared`, `fude`, `waka-lsp`) may use `-fexceptions`
-> behind guarded C99 APIs and never link into shipping bytecode-only or
-> cross-built runtime profiles. KUMO development integration is nonblocking;
-> qualification claims remain limited to recorded evidence. M11 `sage_script`
-> remains supported alongside `sage_waka` until adoption sign-off and parity
-> retirement are completed.
->
-> **SAGE-side Waka integration update (2026-12-13):** `vendor/waka/` is synced
-> to Waka v1.0.0 (W0–W9 including W8b component inheritance). `sage_waka.h` /
-> `sage_waka.c` provide host ops, `SAGE_PHASE_FIXED_UPDATE` stepping, W7 hot
-> reload (`sage_waka_reload`) and VM snapshots (`sage_waka_vm_snapshot` /
-> `sage_waka_vm_restore`), W8 profiling stats and debug hooks (`sage_waka_get_stats`,
-> `sage_waka_debug_*`), and W8b inheritance queries (`sage_waka_schema_is_derived_from`).
-> First-party `.wakabind` adapters (`bindings/*.wakabind`) now expose 34 functions
-> across 11 modules including expanded `sage.audio` adaptive music/stem APIs
-> (`music_set_tempo`, `music_start`, `music_pause`, `music_bar`, `music_beat`,
-> `music_beat_fraction`, `stem_fade`, `stem_fade_quantized`, `stinger_queue`,
-> `parameter_fade`, `bus_fade`). The versioned SDK zip ships `libsage_waka.a`,
-> `libsage_waka_shared.dylib`, `bin/fude`, `bin/waka-lsp`, `sage.digest.waka`,
-> `sage.symbols.json`, and `waka_abi_version` / `waka_language_version` /
-> `luau_bytecode_min..max` metadata in `sage-sdk.json`. Verified locally on
-> macOS arm64 via `sage_waka_test`, `sage_scene_test`, `sage_player_test`,
-> `sage_audio_test`, `sage_boundary_check`, and `sage_sdk_smoke_test`. Typed
-> graph assets, `SageSimState`/`sage_replay` wiring (Ω12), `sage_asset` reload
-> watcher chaining (Ω13), Lab companion work, and hosted CI sign-off remain open.
+**Language direction selected: Waka.** The engine integration is specified
+independently in [SAGE_SCRIPTING_CONTRACT.md](SAGE_SCRIPTING_CONTRACT.md), with a
+[generated binding reference](reference/SAGE_BINDINGS.md) and
+[machine-readable catalog](reference/SAGE_BINDINGS.json). Other language bindings
+must follow this contract rather than duplicate undocumented Waka-specific rules.
+M11 `sage_script` remains supported; production adoption/retirement requires the
+remaining review and platform evidence in
+[DR-W-0001](decisions/DR-W-0001-waka-adoption.md).
 
-- [ ] Decide and document the supported scripting-language direction:
-  Waka adoption record ([DR-W-0001-waka-adoption.md](decisions/DR-W-0001-waka-adoption.md))
-  and W0 evidence index landed; pending outside review and hosted CI sign-off.
-- [ ] Deliver modules, typed host bindings, diagnostics, debugger/source maps,
-  instruction/memory limits and deliberate hot-reload state migration,
-  following Waka's implementation milestones.
-- [ ] Typed graph assets, stable node/pin identity, subgraphs/functions,
-  validation, versioning and compiler diagnostics. Share editing/schema services
-  across domains, but keep gameplay, materials, animation, audio and VFX execution
-  semantics separate. A node canvas alone does not complete this milestone.
-- [ ] Engine debug protocol for breakpoints, stepping, watches and profiling;
-  Lab companion work provides searchable nodes, navigation, undo, previews and
-  readable error locations. Support text authors and headless graph compilation.
+**Scoped implementation:** [M36_SCRIPTING_AND_GRAPHS.md](M36_SCRIPTING_AND_GRAPHS.md).
+The existing Waka v1 runtime provides typed modules, component reflection,
+structured concurrency, transactions, reload, profiling and debugger hooks.
+M36 publishes all **63 host functions, two records and 11 modules** from the same
+IDL as compiled C thunks, with explicit C parameter/field metadata. Generated
+record codecs cover transform/raycast values; immediate-only writes are rejected
+before mutation inside a transaction. The exception-free/RTTI-free shipping
+runtime and desktop-only guarded compiler split in DR-W-0016 remains in force.
+
+- [x] Select Waka as the gameplay language direction and publish the versioned,
+  language-neutral host contract, generated JSON/Markdown reference and SDK copies.
+- [x] Retain modules, typed bindings, diagnostics, VM memory/instruction limits,
+  explicit reload/state policies and text authoring; add native-record round trips,
+  conditional breakpoints, stacks/locals/watches, source-location and stepping checks.
+- [x] Headless version-1 gameplay graph assets with stable function/node/pin IDs,
+  reusable typed functions, deterministic compilation to Waka, dataflow/dominance
+  validation, cycle/recursion rejection, version rejection and node source maps.
+  Graph and equivalent text containers execute the same branching/wait/event feature
+  through the same host contract. Other graph domains retain separate execution rules.
+- [x] **Odin second-language candidate:** generate clean `sage.odin` C foreign
+  declarations directly from `sage.symbols.json`, including explicit native types,
+  records, nullable/out parameters and symbols. Native smoke checks C sizes/offsets
+  and live clock/entity/transform/full-width GUID calls. This covers scripting host
+  adapters, not the whole SAGE C API or automatic Waka transaction/scheduler semantics.
+- [ ] Qualify additional target ABIs and hosted CI; complete outside adoption review,
+  Ω12 `SageSimState`/replay and M35 save/world replacement adapters, and Ω13 asset
+  reload watcher chaining. Tier A/pool snapshots are not complete game saves.
+  Luau print/GC debug objects still import stdio; the strict zero-stdio archive
+  gate in DR-W-0016 remains open independently of the passing exception/RTTI checks.
+- [ ] Lab companion: searchable nodes, navigation, undo, previews, readable stop/error
+  locations and a DAP/transport adapter over the synchronous engine debug API.
+- [ ] **TypeScript -> Luau/Waka feasibility:** SAGE/Waka has no bundled TypeScript
+  frontend. [TypeScriptToLua](https://typescripttolua.github.io/docs/configuration/)
+  lists a Luau target; pin/evaluate it, generate `.d.ts` from the host catalog,
+  qualify imports/lualib/native calling conventions, exact identities, effects/
+  transactions and composed source maps, then run the same packaged fixtures.
+  [roblox-ts](https://github.com/roblox-ts/roblox-ts) is Roblox-oriented and needs
+  platform adaptation. This is a follow-up gate, not supported TypeScript today.
 
 **Exit:** designers implement, debug, package and migrate a branching gameplay
 feature without editing engine code; equivalent text/graph cases obey the same
 host contract. Invalid/cyclic graphs and runaway scripts fail with actionable
-diagnostics. Untrusted mods require M55 isolation, not merely a language VM.
+diagnostics. The headless scoped exit is covered locally; Lab/product workflow,
+platform and persistence qualification remain open. Untrusted mods require M55
+isolation, not merely a language VM.
 
 ### M37 — Gameplay Framework, Input & Reusable Game Systems
 

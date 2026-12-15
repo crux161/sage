@@ -3,6 +3,7 @@
 name = "sage.phys"
 header = "sage_waka_bindings.h"
 version = 1
+api_version = 2
 doc = "Physics raycasts, overlap waits, and deferred impulses."
 
 [[type]]
@@ -28,10 +29,10 @@ stability = "stable"
 capability = "phys.raycast"
 
 [[fn]]
-waka = "await_overlap(trigger: EntityRef?): Entity"
+waka = "await_overlap(trigger: EntityRef?)"
 c = "sage_waka_phys_await_overlap"
 effect = "suspends"
-doc = "Suspend until an entity overlaps the trigger volume."
+doc = "Suspend until an entity overlaps the trigger volume. This wait returns no entrant value; the host signals the overlap."
 stability = "stable"
 capability = "phys.overlap"
 
